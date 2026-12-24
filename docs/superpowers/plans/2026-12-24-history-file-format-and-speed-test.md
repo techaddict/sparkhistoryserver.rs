@@ -28,7 +28,7 @@ It keeps only what the speed test needs. These parts of the spec come in later p
 | Plan | Delivers | Done when |
 | --- | --- | --- |
 | 1 (this one) | File format, conversion of jobs, stages and tasks, speed test | the targets above are met or a miss is explained |
-| 2 | All of Spark's replay rules, the other log codecs, compacted and unfinished logs, the row limits, the REST API | Spark's 61 saved API results match, then live API comparison |
+| 2 | All of Spark's replay rules, the other log codecs, compacted logs, logs cut off by a crash, tasks still running when the log ends, the row limits, the REST API | Spark's 61 saved API results match, then live API comparison |
 | 3 | The server and its pages, S3 and HDFS, background conversion | the HTML, table and browser comparisons match |
 | 4 | The Spark plugin for 4.0 to 4.4 | its files hold the same data as converted logs |
 | 5 | Full match run and the targets, on S3 and HDFS too | 100% match, apart from the reviewed list |
@@ -792,18 +792,18 @@ use std::io::Read;
 #[test]
 fn rolling_files_come_in_number_order() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["events_10_app", "events_9_app", "appstatus_app", "events_1_app.zstd"] {
+    for name in ["events_10_app", "events_9_app", "appstatus_app", "events_8_app.zstd"] {
         fs::write(dir.path().join(name), "").unwrap();
     }
     let names: Vec<_> =
         log::files(dir.path()).unwrap().iter().map(|p| p.file_name().unwrap().to_owned()).collect();
-    assert_eq!(names, ["events_1_app.zstd", "events_9_app", "events_10_app"]);
+    assert_eq!(names, ["events_8_app.zstd", "events_9_app", "events_10_app"]);
 }
 
 #[test]
 fn opens_plain_and_zstd_and_names_other_codecs() {
     let dir = tempfile::tempdir().unwrap();
-    let packed = zstd::encode_all(&b"hello"[..], 1).unwrap();
+    let packed = [&b"hel"[..], b"lo"].map(|part| zstd::encode_all(part, 1).unwrap()).concat();
     for (name, bytes) in [("app", &b"hello"[..]), ("app.zstd.inprogress", &packed)] {
         fs::write(dir.path().join(name), bytes).unwrap();
         let mut text = String::new();
@@ -817,7 +817,7 @@ fn opens_plain_and_zstd_and_names_other_codecs() {
 
 #[test]
 fn chunks_never_split_a_line() {
-    let text = b"aaaa\nbb\ncccccccc\nd";
+    let text = b"aaaa\nbb\ncccccccccccccccccccc\nd";
     let (mut input, mut carry, mut chunk) = (&text[..], Vec::new(), Vec::new());
     let mut chunks = Vec::new();
     while log::next_chunk(&mut input, &mut carry, &mut chunk, 6).unwrap() {
@@ -825,6 +825,22 @@ fn chunks_never_split_a_line() {
     }
     assert_eq!(chunks.concat().as_bytes(), text);
     assert!(chunks[..chunks.len() - 1].iter().all(|c| c.ends_with('\n')), "{chunks:?}");
+}
+
+#[test]
+fn rejects_missing_and_compacted_files() {
+    for (names, message) in [
+        (["events_1_app", "events_3_app"], "events_3 follows events_1"),
+        (["events_1_app", "events_1_app.zstd"], "events_1 follows events_1"),
+        (["events_1_app.compact", "events_2_app"], "compacted"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        for name in names {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        let error = log::files(dir.path()).unwrap_err().to_string();
+        assert!(error.contains(message), "{error}");
+    }
 }
 ```
 
@@ -863,6 +879,10 @@ pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
     }
     ensure!(!parts.is_empty(), "{} has no event files", path.display());
     parts.sort();
+    for pair in parts.windows(2) {
+        let (last, next) = (pair[0].0, pair[1].0);
+        ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
+    }
     Ok(parts.into_iter().map(|(_, path)| path).collect())
 }
 
@@ -887,11 +907,13 @@ pub fn next_chunk(
     chunk.clear();
     chunk.append(carry);
     loop {
+        let start = chunk.len();
         let read = input.take(target as u64).read_to_end(chunk)?;
         if read == 0 {
             return Ok(!chunk.is_empty());
         }
-        if let Some(end) = chunk.iter().rposition(|&byte| byte == b'\n') {
+        if let Some(end) = chunk[start..].iter().rposition(|&byte| byte == b'\n') {
+            let end = start + end;
             carry.extend_from_slice(&chunk[end + 1..]);
             chunk.truncate(end + 1);
             return Ok(true);
@@ -903,7 +925,7 @@ pub fn next_chunk(
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo test -p shs-replay`
-Expected: `3 passed`
+Expected: `4 passed`
 
 - [ ] **Step 6: Commit**
 
@@ -917,13 +939,13 @@ git commit -m "feat: read single and rolling event logs"
 **Files:**
 - Create: `crates/replay/src/events.rs`, `crates/replay/src/columns.rs`, `crates/replay/src/convert.rs`
 - Modify: `crates/replay/src/lib.rs`
-- Test: `crates/replay/tests/convert.rs`
+- Test: `crates/replay/tests/convert.rs`, `crates/replay/tests/convert_columns.rs`
 
 **Interfaces:**
 - Consumes: `Writer`, `BlockKind` (Task 1); `Column`, `StrBuilder`, `encode` (Task 2); `log::{files, open, next_chunk}` (Task 3).
 - Produces: `convert::convert(log_path: &Path, out_dir: &Path) -> Result<Stats>` with `Stats { bytes: u64, events: u64, tasks: u64 }`; `columns::TASK_ID`, `columns::GC_TIME`, `columns::all() -> Vec<u32>`. It writes one `Summary` block at key 0/0 and one `Tasks` block per stage attempt, at key stage ID/attempt. A task end with no matching start gets no row, and a stage is never written twice.
 
-- [ ] **Step 1: Write the failing test**
+- [ ] **Step 1: Write the failing tests**
 
 `crates/replay/tests/convert.rs`:
 
@@ -977,8 +999,11 @@ fn check(out: &Path) {
     let summary = Summary::decode(summary.as_slice()).unwrap();
     assert_eq!((summary.app_id.as_str(), summary.ended_ms), ("app-1", Some(40)));
     assert_eq!(summary.jobs[0].stage_ids, [0]);
-    assert!(summary.jobs[0].succeeded);
+    assert_eq!(summary.jobs.len(), 1);
+    let job = &summary.jobs[0];
+    assert_eq!((job.submitted_ms, job.completed_ms, job.succeeded), (Some(4), Some(31), true));
     let stage = &summary.stages[0];
+    assert_eq!(stage.submitted_ms, Some(5));
     assert_eq!((stage.completed_tasks, stage.failed_tasks, stage.completed_ms), (2, 1, Some(30)));
 
     let block = TaskBlock::parse(reader.read(BlockKind::Tasks, 0, 0).unwrap().unwrap()).unwrap();
@@ -1006,7 +1031,7 @@ fn converts_a_rolling_zstd_log_in_number_order() {
     fs::create_dir(&log).unwrap();
     fs::write(log.join("appstatus_app-1"), "").unwrap();
     let lines = lines();
-    for (number, part) in [(2, &lines[..5]), (10, &lines[5..])] {
+    for (number, part) in [(9, &lines[..5]), (10, &lines[5..])] {
         let text = part.join("\n") + "\n";
         let packed = zstd::encode_all(text.as_bytes(), 1).unwrap();
         fs::write(log.join(format!("events_{number}_app-1.zstd")), packed).unwrap();
@@ -1017,25 +1042,89 @@ fn converts_a_rolling_zstd_log_in_number_order() {
 
 #[test]
 fn bad_input_is_an_error_and_leaves_no_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("app-1");
-    fs::write(&log, "{\"Event\":\"SparkListenerTaskEnd\",\"Stage ID\":\n").unwrap();
-    assert!(convert(&log, &dir.path().join("out")).is_err());
-    assert!(Reader::open(&dir.path().join("out")).is_err());
+    let good = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":40}"#;
+    for bad in ["{\"Event\":\"SparkListenerTaskEnd\",\"Stage ID\":", "not an event"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app-1");
+        fs::write(&log, format!("{bad}\n{good}\n")).unwrap();
+        assert!(convert(&log, &dir.path().join("out")).is_err(), "{bad}");
+        assert!(Reader::open(&dir.path().join("out")).is_err());
+    }
 }
 
 #[test]
-fn a_task_end_without_its_start_is_skipped() {
+fn events_with_other_spacing_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("app-1");
+    let spaced: Vec<_> =
+        lines().iter().map(|l| l.replacen("{\"Event\":", "{ \"Event\" : ", 1)).collect();
+    fs::write(&log, spaced.join("\n")).unwrap();
+    convert(&log, &dir.path().join("out")).unwrap();
+    check(&dir.path().join("out"));
+}
+
+#[test]
+fn ends_without_a_start_are_skipped() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     let mut lines = lines();
     lines.insert(7, task_end(8, 1, false)); // while the stage is open
     let after_stage = lines.len() - 2;
     lines.insert(after_stage, task_end(9, 1, false)); // after the stage was written
+    lines.push(r#"{"Event":"SparkListenerJobEnd","Job ID":7,"Completion Time":9,"Job Result":{"Result":"JobSucceeded"}}"#.into());
     fs::write(&log, lines.join("\n")).unwrap();
     let stats = convert(&log, &dir.path().join("out")).unwrap();
     assert_eq!(stats.tasks, 3);
     check(&dir.path().join("out"));
+}
+```
+
+`crates/replay/tests/convert_columns.rs`:
+
+```rust
+use shs_format::container::{BlockKind, Reader};
+use shs_format::tasks::{Column, TaskBlock};
+use shs_replay::{columns, convert::convert};
+
+/// Every field has its own value, so a wrong JSON name or a swapped column shows up.
+#[test]
+fn every_field_lands_in_its_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |id: u64| {
+        format!(
+            r#"{{"Event":"SparkListenerTaskStart","Stage ID":3,"Stage Attempt ID":1,"Task Info":{{"Task ID":{id}}}}}"#
+        )
+    };
+    let stage = r#"{"Event":"SparkListenerStageCompleted","Stage Info":{"Stage ID":3,"Stage Attempt ID":1,"Stage Name":"s","Number of Tasks":3}}"#;
+    let end = r#"{"Event":"SparkListenerTaskEnd","Stage ID":3,"Stage Attempt ID":1,"Task Info":{"Task ID":1,"Index":2,"Attempt":3,"Partition ID":4,"Launch Time":5,"Executor ID":"e","Host":"h","Locality":"ANY","Speculative":true,"Getting Result Time":7,"Finish Time":6,"Failed":true,"Killed":false},"Task Metrics":{"Executor Deserialize Time":20,"Executor Deserialize CPU Time":21,"Executor Run Time":22,"Executor CPU Time":23,"Peak Execution Memory":24,"Result Size":25,"JVM GC Time":26,"Result Serialization Time":27,"Memory Bytes Spilled":28,"Disk Bytes Spilled":29,"Shuffle Read Metrics":{"Remote Blocks Fetched":34,"Local Blocks Fetched":35,"Fetch Wait Time":36,"Remote Bytes Read":37,"Remote Bytes Read To Disk":38,"Local Bytes Read":39,"Total Records Read":40,"Remote Requests Duration":41},"Shuffle Write Metrics":{"Shuffle Bytes Written":42,"Shuffle Write Time":43,"Shuffle Records Written":44},"Input Metrics":{"Bytes Read":30,"Records Read":31},"Output Metrics":{"Bytes Written":32,"Records Written":33}}}"#;
+    let old = r#"{"Event":"SparkListenerTaskEnd","Stage ID":3,"Stage Attempt ID":1,"Task Info":{"Task ID":2,"Index":0,"Launch Time":5,"Executor ID":"e","Host":"h","Locality":"ANY","Getting Result Time":0,"Finish Time":6,"Failed":false,"Killed":true}}"#;
+    // The last start comes after the stage was written, so it is ignored.
+    let log = [&start(1), &start(2), end, old, stage, &start(9)].map(|s| s.to_string()).join("\n");
+    std::fs::write(dir.path().join("log"), log).unwrap();
+    convert(&dir.path().join("log"), &dir.path().join("out")).unwrap();
+
+    let reader = Reader::open(&dir.path().join("out")).unwrap();
+    let block = TaskBlock::parse(reader.read(BlockKind::Tasks, 3, 1).unwrap().unwrap()).unwrap();
+    let text = |id| match block.column(id).unwrap() {
+        Column::Str { dict, codes } => {
+            codes.iter().map(|&c| dict[c as usize].clone()).collect::<Vec<_>>()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!([10, 11, 12].map(|id| text(id)[0].clone()), ["e", "h", "ANY"]);
+    assert_eq!(text(13), ["FAILED", "KILLED"]);
+    for id in columns::all().into_iter().filter(|id| !(10..=13).contains(id)) {
+        let first = if id == 8 || id == 9 { 1 } else { id as i64 };
+        let second = match id {
+            1 => 2,
+            3 => 1,
+            4 => -1,
+            5 => 5,
+            6 => 6,
+            _ => 0,
+        };
+        assert_eq!(block.column(id).unwrap(), Column::Int(vec![first, second]), "column {id}");
+    }
 }
 ```
 
@@ -1064,6 +1153,7 @@ pub mod log;
 //! The event log fields this step needs. Missing fields take the default Spark uses.
 use anyhow::Result;
 use serde::Deserialize;
+use std::borrow::Cow;
 
 #[derive(Debug)]
 pub enum Event {
@@ -1182,7 +1272,7 @@ pub struct TaskInfo {
     pub id: i64,
     #[serde(rename = "Index")]
     pub index: i64,
-    #[serde(rename = "Attempt", default)]
+    #[serde(rename = "Attempt", default = "unknown_attempt")]
     pub attempt: i64,
     #[serde(rename = "Partition ID", default = "unknown_partition")]
     pub partition: i64,
@@ -1204,6 +1294,10 @@ pub struct TaskInfo {
     pub failed: bool,
     #[serde(rename = "Killed", default)]
     pub killed: bool,
+}
+
+fn unknown_attempt() -> i64 {
+    1
 }
 
 fn unknown_partition() -> i64 {
@@ -1269,12 +1363,20 @@ metrics!(ShuffleWrite {
 metrics!(Input { bytes = "Bytes Read", records = "Records Read" });
 metrics!(Output { bytes = "Bytes Written", records = "Records Written" });
 
-/// Returns `None` for events this step ignores.
+#[derive(Deserialize)]
+struct Name {
+    #[serde(rename = "Event")]
+    event: String,
+}
+
+/// Returns `None` for events this step ignores. Spark puts the name first, so it is read cheaply.
 pub fn parse(line: &[u8]) -> Result<Option<Event>> {
     const PREFIX: &[u8] = b"{\"Event\":\"";
-    let Some(rest) = line.strip_prefix(PREFIX) else { return Ok(None) };
-    let name = rest.split(|&byte| byte == b'"').next().unwrap_or_default();
-    Ok(Some(match name {
+    let name = match line.strip_prefix(PREFIX) {
+        Some(rest) => Cow::Borrowed(rest.split(|&byte| byte == b'"').next().unwrap_or_default()),
+        None => Cow::Owned(serde_json::from_slice::<Name>(line)?.event.into_bytes()),
+    };
+    Ok(Some(match &*name {
         b"SparkListenerLogStart" => Event::LogStart(serde_json::from_slice(line)?),
         b"SparkListenerApplicationStart" => Event::AppStart(serde_json::from_slice(line)?),
         b"SparkListenerApplicationEnd" => Event::AppEnd(serde_json::from_slice(line)?),
@@ -1314,6 +1416,7 @@ const INFO: [Info; 9] = [
     (6, |t| t.info.finish),
     (7, |t| t.info.getting_result),
     (8, |t| t.info.speculative as i64),
+    // Whether the log had metrics. Spark shows zeros when it did not.
     (9, |t| t.metrics.is_some() as i64),
 ];
 
@@ -1510,7 +1613,7 @@ impl State {
                 self.jobs.insert(e.id, job);
             }
             Event::JobEnd(e) => {
-                let job = self.jobs.entry(e.id).or_default();
+                let Some(job) = self.jobs.get_mut(&e.id) else { return Ok(()) };
                 job.completed_ms = e.time;
                 job.succeeded = e.result.result == "JobSucceeded";
             }
@@ -1608,7 +1711,7 @@ impl Stage {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p shs-replay`
-Expected: `4 passed` and `3 passed`
+Expected: `5 passed`, `1 passed` and `4 passed`
 
 - [ ] **Step 7: Commit**
 
@@ -1743,7 +1846,7 @@ fn run_bench(dir: &Path) -> Result<()> {
 - [ ] **Step 2: Check the whole workspace**
 
 Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-Expected: no warnings, 15 tests pass
+Expected: no warnings, 18 tests pass
 
 - [ ] **Step 3: Check the usage message**
 
