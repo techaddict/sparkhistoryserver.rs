@@ -44,8 +44,17 @@ Until plan 3:
 
 Task blocks are still read whole. The 100,000-task page takes about a tenth of its target, so the spec's groups of 4,096 rows are not needed yet.
 
+Small differences from Spark that we accept:
+
+- An error that comes from Spark's web framework has the same status here, but not its HTML page.
+- `taskList` with a negative offset or length, or a length near the 32-bit limit, gives a plain result where Spark fails or overflows.
+- Dates with less common time zone names use only the day. Quantiles in hexadecimal are refused.
+- `lastUpdated` of an application that has not ended is the time we converted its log. Spark uses the time it scanned the log.
+- When a log lacks the start of some tasks, an executor's peak memory in a stage can be lower than Spark's.
+
 ## Rules that are easy to get wrong
 
+- Only running jobs may be searched when a stage starts. Searching all jobs makes a log with 100,000 jobs take minutes.
 - Spark saves most records when something ends, and what is still open once more when the log ends. Between the two, a page can show an older value. The code calls this `save`, and it is why some numbers look late.
 - Some API lists come in the order of Scala's hash tables. `scala_order.rs` reproduces that order.
 - Executor memory follows 4.4: a removed block gives its memory back. Spark 4.3 adds it a second time.
@@ -249,6 +258,16 @@ fn merged_rows_are_sorted_together() {
     let values: Vec<_> = codes.iter().map(|&code| dict[code as usize].as_str()).collect();
     assert_eq!(values, ["a", "c", "b", "b"]);
 }
+
+#[test]
+fn merging_uneven_or_missing_columns_is_an_error() {
+    let ints = |id, values: &[i64]| (id, Column::Int(values.to_vec()));
+    let old = encode(2, &[ints(1, &[1, 4]), ints(2, &[10, 40])]).unwrap();
+    let old = TaskBlock::parse(old).unwrap();
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5])], 1).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5, 6, 7])], 1).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2])], 1).is_err());
+}
 ```
 
 `crates/format/tests/json.rs`:
@@ -274,7 +293,43 @@ fn peaks_are_listed_by_name() {
     let peaks = Some(PeakMetrics { values });
     let summary = ExecutorStageSummary { peak_memory_metrics: peaks, ..Default::default() };
     let json = serde_json::to_value(&summary).unwrap();
-    assert_eq!(json["peakMemoryMetrics"]["JVMHeapMemory"], 7);
+    let peaks = json["peakMemoryMetrics"].as_object().unwrap();
+    assert_eq!(peaks["JVMHeapMemory"], 7);
+    let mut names: Vec<_> = peaks.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, NAMES);
+}
+
+/// Sorted, from Spark's `ExecutorMetricType`.
+const NAMES: [&str; 23] = [
+    "ConcurrentGCCount",
+    "ConcurrentGCTime",
+    "DirectPoolMemory",
+    "JVMHeapMemory",
+    "JVMOffHeapMemory",
+    "MajorGCCount",
+    "MajorGCTime",
+    "MappedPoolMemory",
+    "MinorGCCount",
+    "MinorGCTime",
+    "OffHeapExecutionMemory",
+    "OffHeapStorageMemory",
+    "OffHeapUnifiedMemory",
+    "OnHeapExecutionMemory",
+    "OnHeapStorageMemory",
+    "OnHeapUnifiedMemory",
+    "ProcessTreeJVMRSSMemory",
+    "ProcessTreeJVMVMemory",
+    "ProcessTreeOtherRSSMemory",
+    "ProcessTreeOtherVMemory",
+    "ProcessTreePythonRSSMemory",
+    "ProcessTreePythonVMemory",
+    "TotalGCTime",
+];
+
+#[test]
+fn a_time_that_is_not_known_yet_is_just_before_1970() {
+    assert_eq!(shs_format::json::format_date(-1), "1969-12-31T23:59:59.999GMT");
 }
 ```
 
@@ -297,6 +352,7 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 crc32c = "0.6"
 form_urlencoded = "1"
+percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
@@ -407,13 +463,15 @@ message App {
   optional string attempt_id = 3;
   int64 start_time = 4;
   int64 end_time = 5;
-  // When the event log last changed.
+  // When the event log last changed or, for an application that has not ended, when it was read.
   int64 last_updated = 6;
   int64 duration = 7;
   string spark_user = 8;
   bool completed = 9;
   string app_spark_version = 10;
   optional int32 exit_code = 11;
+  // When the event log last changed.
+  int64 log_modified = 12;
 }
 
 message Jobs {
@@ -1053,6 +1111,7 @@ impl Writer {
 
 /// Reads single blocks by key. Opening reads only the index.
 pub struct Reader {
+    path: PathBuf,
     file: File,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
 }
@@ -1083,8 +1142,10 @@ impl Reader {
         ensure!(crc32c::crc32c(&index) == crc, "{} has a damaged index", path.display());
 
         let index = Index::decode(index.as_slice())?;
+        let fits = |b: &BlockRef| b.offset.checked_add(b.len).is_some_and(|end| end <= size);
+        ensure!(index.blocks.iter().all(fits), "{} has a damaged index", path.display());
         let blocks = index.blocks.into_iter().map(|b| ((b.kind, b.key_a, b.key_b), b)).collect();
-        Ok(Self { file, blocks })
+        Ok(Self { path, file, blocks })
     }
 
     /// Returns `None` when the job has no such block.
@@ -1094,7 +1155,8 @@ impl Reader {
         self.file.read_exact_at(&mut bytes, block.offset)?;
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
-            "{kind:?} block {key_a}/{key_b} is damaged"
+            "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",
+            self.path.display()
         );
         Ok(Some(bytes))
     }
@@ -1203,6 +1265,8 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
 
 /// Adds rows to a block and sorts them all by the numeric column `sort`.
 pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<u8>> {
+    let missing = old.column_ids().find(|id| new.iter().all(|(new, _)| new != id));
+    ensure!(missing.is_none(), "task column {missing:?} is missing");
     let mut columns = Vec::with_capacity(new.len());
     for (id, new) in new {
         let column = match (old.column(id)?, new) {
@@ -1227,8 +1291,9 @@ pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<
     let keys = keys.with_context(|| format!("no numeric task column {sort}"))?;
     let mut order: Vec<usize> = (0..keys.len()).collect();
     order.sort_by_key(|&row| keys[row]);
-    for (_, column) in &mut columns {
+    for (id, column) in &mut columns {
         let (Column::Int(values) | Column::Str { codes: values, .. }) = column;
+        ensure!(values.len() == order.len(), "column {id} has {} rows", values.len());
         *values = order.iter().map(|&row| values[row]).collect();
     }
     encode(order.len(), &columns)
@@ -1256,6 +1321,7 @@ impl TaskBlock {
         let meta = self.header.columns.iter().find(|c| c.id == id);
         let meta = meta.with_context(|| format!("no task column {id}"))?;
         let packed = self.part(meta.offset, meta.len)?;
+        ensure!(meta.width <= 8, "column {id} has the wrong width");
         let raw = zstd::bulk::decompress(packed, self.rows() * meta.width as usize)?;
         let values = unpack(meta.base, meta.width, &raw, self.rows())?;
         if !meta.text {
@@ -1266,8 +1332,9 @@ impl TaskBlock {
     }
 
     fn part(&self, offset: u64, len: u64) -> Result<&[u8]> {
-        let start = self.body + offset as usize;
-        self.bytes.get(start..start + len as usize).context("column is cut off")
+        let body = &self.bytes[self.body..];
+        let end = offset.checked_add(len).context("column is cut off")?;
+        body.get(offset as usize..end as usize).context("column is cut off")
     }
 
     pub fn ints(&self, id: u32) -> Result<Vec<i64>> {
@@ -1322,7 +1389,7 @@ fn unpack(base: i64, width: u32, raw: &[u8], rows: usize) -> Result<Vec<i64>> {
         return Ok(vec![base; rows]);
     }
     let width = width as usize;
-    ensure!(width <= 8 && raw.len() == rows * width, "column has the wrong size");
+    ensure!(raw.len() == rows * width, "column has the wrong size");
     Ok(raw
         .chunks_exact(width)
         .map(|chunk| {
@@ -1337,7 +1404,7 @@ fn unpack(base: i64, width: u32, raw: &[u8], rows: usize) -> Result<Vec<i64>> {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p shs-format`
-Expected: PASS, 12 tests
+Expected: PASS, 14 tests
 
 - [ ] **Step 7: Commit**
 
@@ -1379,6 +1446,7 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 crc32c = "0.6"
 form_urlencoded = "1"
+percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
@@ -1458,6 +1526,10 @@ fn every_reason_has_sparks_text() {
         ),
         (
             r#"{"Reason":"FetchFailed","Shuffle ID":2,"Map ID":3,"Reduce ID":5,"Message":"m"}"#,
+            "FetchFailed(null, shuffleId=2, mapIndex=Unknown, mapId=3, reduceId=5, message=\nm\n)",
+        ),
+        (
+            r#"{"Reason":"FetchFailed","Shuffle ID":2,"Map ID":3,"Map Index":-2147483648,"Reduce ID":5,"Message":"m"}"#,
             "FetchFailed(null, shuffleId=2, mapIndex=Unknown, mapId=3, reduceId=5, message=\nm\n)",
         ),
         (
@@ -1548,9 +1620,16 @@ use crate::accumulables::Accumulables;
 use crate::metrics::{ExecutorMetrics, Metrics};
 use crate::reason::Reason;
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+/// Spark reads a `null` like a missing field.
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 pub type Text = BTreeMap<String, String>;
 
@@ -1614,17 +1693,17 @@ pub struct AppEnd {
 
 #[derive(Debug, Deserialize)]
 pub struct EnvironmentUpdate {
-    #[serde(rename = "JVM Information", default)]
+    #[serde(rename = "JVM Information", default, deserialize_with = "or_default")]
     pub jvm: Text,
-    #[serde(rename = "Spark Properties", default)]
+    #[serde(rename = "Spark Properties", default, deserialize_with = "or_default")]
     pub spark: Text,
     #[serde(rename = "Hadoop Properties")]
     pub hadoop: Option<Text>,
-    #[serde(rename = "System Properties", default)]
+    #[serde(rename = "System Properties", default, deserialize_with = "or_default")]
     pub system: Text,
     #[serde(rename = "Metrics Properties")]
     pub metrics: Option<Text>,
-    #[serde(rename = "Classpath Entries", default)]
+    #[serde(rename = "Classpath Entries", default, deserialize_with = "or_default")]
     pub classpath: Text,
 }
 
@@ -1632,9 +1711,9 @@ pub struct EnvironmentUpdate {
 pub struct ResourceProfile {
     #[serde(rename = "Resource Profile Id")]
     pub id: i32,
-    #[serde(rename = "Executor Resource Requests", default)]
+    #[serde(rename = "Executor Resource Requests", default, deserialize_with = "or_default")]
     pub executor: BTreeMap<String, ExecutorRequest>,
-    #[serde(rename = "Task Resource Requests", default)]
+    #[serde(rename = "Task Resource Requests", default, deserialize_with = "or_default")]
     pub task: BTreeMap<String, TaskRequest>,
 }
 
@@ -1644,9 +1723,9 @@ pub struct ExecutorRequest {
     pub name: String,
     #[serde(rename = "Amount")]
     pub amount: i64,
-    #[serde(rename = "Discovery Script", default)]
+    #[serde(rename = "Discovery Script", default, deserialize_with = "or_default")]
     pub discovery_script: String,
-    #[serde(rename = "Vendor", default)]
+    #[serde(rename = "Vendor", default, deserialize_with = "or_default")]
     pub vendor: String,
 }
 
@@ -1674,7 +1753,7 @@ pub struct ExecutorInfo {
     pub host: String,
     #[serde(rename = "Total Cores")]
     pub cores: i32,
-    #[serde(rename = "Log Urls", default)]
+    #[serde(rename = "Log Urls", default, deserialize_with = "or_default")]
     pub logs: Text,
     #[serde(rename = "Attributes")]
     pub attributes: Option<Text>,
@@ -1687,7 +1766,7 @@ pub struct ExecutorInfo {
 #[derive(Debug, Deserialize)]
 pub struct Resource {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub addresses: Vec<String>,
 }
 
@@ -1708,9 +1787,9 @@ pub struct ExecutorRemoved {
 pub struct Exclusion {
     pub executor_id: Option<String>,
     pub host_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub stage_id: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub stage_attempt_id: i32,
 }
 
@@ -1764,7 +1843,7 @@ pub struct StorageLevel {
     pub disk: bool,
     #[serde(rename = "Use Memory")]
     pub memory: bool,
-    #[serde(rename = "Use Off Heap", default)]
+    #[serde(rename = "Use Off Heap", default, deserialize_with = "or_default")]
     pub off_heap: bool,
     #[serde(rename = "Deserialized")]
     pub deserialized: bool,
@@ -1808,11 +1887,12 @@ pub struct ProcessAdded {
 pub struct ProcessInfo {
     pub host_port: String,
     pub cores: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub log_url_info: Text,
 }
 
-/// Spark leaves the task updates in this event empty when it writes a log, so they are not read.
+/// The task updates are not read. They are empty in logs, except those of a driver that runs tasks
+/// itself, where they could only add zeros to tasks still running at the end of the log.
 #[derive(Debug, Deserialize)]
 pub struct MetricsUpdate {
     #[serde(rename = "Executor ID")]
@@ -1906,13 +1986,13 @@ pub struct StageCompleted {
 pub struct StageInfo {
     #[serde(rename = "Stage ID")]
     pub id: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Stage Name")]
     pub name: String,
     #[serde(rename = "Number of Tasks")]
     pub tasks: i32,
-    #[serde(rename = "RDD Info", default)]
+    #[serde(rename = "RDD Info", default, deserialize_with = "or_default")]
     pub rdds: Vec<RddInfo>,
     #[serde(rename = "Details")]
     pub details: Option<String>,
@@ -1948,7 +2028,7 @@ pub struct RddInfo {
 pub struct TaskStart {
     #[serde(rename = "Stage ID")]
     pub stage: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Task Info")]
     pub info: TaskInfo,
@@ -1958,7 +2038,7 @@ pub struct TaskStart {
 pub struct TaskEnd {
     #[serde(rename = "Stage ID")]
     pub stage: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Task End Reason")]
     pub reason: Reason,
@@ -1992,11 +2072,11 @@ pub struct TaskInfo {
     pub host: String,
     #[serde(rename = "Locality")]
     pub locality: String,
-    #[serde(rename = "Speculative", default)]
+    #[serde(rename = "Speculative", default, deserialize_with = "or_default")]
     pub speculative: bool,
     #[serde(rename = "Failed")]
     pub failed: bool,
-    #[serde(rename = "Killed", default)]
+    #[serde(rename = "Killed", default, deserialize_with = "or_default")]
     pub killed: bool,
     #[serde(rename = "Accumulables", default)]
     pub accumulables: Accumulables,
@@ -2508,7 +2588,8 @@ impl Reason {
             Some(id) => format!("BlockManagerId({}, {}, {}, None)", id.executor, id.host, id.port),
             None => "null".into(),
         };
-        let index = self.map_index.map_or("Unknown".into(), |index| index.to_string());
+        let index = self.map_index.filter(|&index| index != i64::from(i32::MIN));
+        let index = index.map_or("Unknown".into(), |index| index.to_string());
         format!(
             "FetchFailed({address}, shuffleId={}, mapIndex={index}, mapId={}, reduceId={}, message=\n{}\n)",
             self.shuffle,
@@ -2564,7 +2645,8 @@ impl Default for Table {
 }
 
 impl Table {
-    /// Call before adding a new key to a map that has `len` entries.
+    /// Call before adding a new key to a map that has `len` entries. Scala can also grow a map when
+    /// `update` changes a key it already has, which this does not cover.
     pub fn grow(&mut self, len: usize) {
         if len + 1 >= self.buckets * 3 / 4 {
             self.buckets *= 2;
@@ -3033,7 +3115,7 @@ mod common;
 use common::*;
 use shs_format::columns::{STATUS, TASK_ID};
 use shs_format::container::BlockKind;
-use shs_format::proto::{ExecutorSummary, Executors, Jobs, Rdds, StageData, Stages};
+use shs_format::proto::{App, ExecutorSummary, Executors, Jobs, Rdds, StageData, Stages};
 
 fn executor(history: &History, id: &str) -> ExecutorSummary {
     let all: Executors = history.message(BlockKind::Executors);
@@ -3205,6 +3287,41 @@ fn only_a_driver_that_runs_tasks_has_off_heap_memory() {
     let local = [app_start(), executor_added("driver"), block_manager_added("driver", 9)];
     assert_eq!(off_heap(&local), 9);
 }
+
+/// PySpark writes `null` for a vendor that was not given, and Spark ignores a profile's `cpus` that
+/// makes no sense.
+#[test]
+fn an_odd_resource_profile_is_read_as_in_spark() {
+    let environment = r#"{"Event":"SparkListenerEnvironmentUpdate","JVM Information":{},"Spark Properties":{"spark.task.cpus":"2"},"System Properties":{},"Classpath Entries":{}}"#;
+    let profile = r#"{"Event":"SparkListenerResourceProfileAdded","Resource Profile Id":0,"Executor Resource Requests":{"gpu":{"Resource Name":"gpu","Amount":1,"Discovery Script":null,"Vendor":null}},"Task Resource Requests":{"cpus":{"Resource Name":"cpus","Amount":0}}}"#;
+    let lines = [app_start(), environment.into(), profile.into(), executor_added("1")];
+    assert_eq!(executor(&history(&lines), "1").max_tasks, 2);
+}
+
+/// A job that ended must not take part in a stage that starts later.
+#[test]
+fn only_running_jobs_count_a_new_stage() {
+    let lines = [
+        app_start(),
+        job_start(0, &[0]),
+        job_end(0),
+        job_start(1, &[0]),
+        stage_start(0, ""),
+        task_start(0, 0),
+        task_end(0, 0),
+    ];
+    let jobs: Jobs = history(&lines).message(BlockKind::Jobs);
+    let tasks: Vec<_> = jobs.jobs.iter().map(|job| job.num_completed_tasks).collect();
+    assert_eq!(tasks, [0, 1]);
+}
+
+#[test]
+fn an_unfinished_application_was_updated_when_it_was_read() {
+    let ended: App = history(&[app_start(), app_end()]).message(BlockKind::App);
+    assert_eq!(ended.last_updated, ended.log_modified);
+    let running: App = history(&[app_start()]).message(BlockKind::App);
+    assert!(running.last_updated >= running.log_modified && !running.completed);
+}
 ```
 
 - [ ] **Step 2: Run them to make sure they fail**
@@ -3244,7 +3361,7 @@ mod tasks;
 use crate::events::*;
 use crate::metrics::ExecutorMetrics;
 use anyhow::{Context, Result, ensure};
-use executors::{DRIVER, Executor, parse_cpus, task_slots};
+use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
     App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, Jobs, ProcessSummary,
@@ -3252,7 +3369,8 @@ use shs_format::proto::{
     TaskResourceRequest,
 };
 use stages::{Job, PENDING, SKIPPED, Stage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
 pub use tasks::TaskRow;
 use tasks::Tasks;
@@ -3269,6 +3387,8 @@ pub struct State {
     profiles: BTreeMap<i32, ResourceProfileInfo>,
     cpus_per_task: f64,
     jobs: BTreeMap<i32, Job>,
+    /// So that a new stage needn't look at every job there ever was.
+    running_jobs: BTreeSet<i32>,
     /// Stages that have not ended, or still have tasks running.
     stages: BTreeMap<StageKey, Stage>,
     ended_stages: BTreeMap<StageKey, StageData>,
@@ -3293,6 +3413,7 @@ impl State {
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
             jobs: BTreeMap::new(),
+            running_jobs: BTreeSet::new(),
             stages: BTreeMap::new(),
             ended_stages: BTreeMap::new(),
             executors: BTreeMap::new(),
@@ -3427,6 +3548,7 @@ impl State {
     fn executor_added(&mut self, e: ExecutorAdded) {
         let profile = self.profiles.get(&e.info.profile.unwrap_or(0));
         let cpus = profile.and_then(|p| p.task_resources.get("cpus")).map(|r| r.amount);
+        let cpus = cpus.filter(|cpus| is_usable(*cpus));
         let max_tasks = task_slots(e.info.cores, cpus.unwrap_or(self.cpus_per_task));
         self.executor(&e.id, e.time).added(e, max_tasks);
     }
@@ -3575,6 +3697,7 @@ impl State {
             e.stage_ids.iter().map(unknown).collect()
         });
         self.jobs.insert(e.id, Job::new(&e, &stages));
+        self.running_jobs.insert(e.id);
         for info in stages {
             self.stage(info).add_job(e.id);
         }
@@ -3595,6 +3718,7 @@ impl State {
 
     fn job_end(&mut self, e: &JobEnd) -> Result<()> {
         let Some(job) = self.jobs.get_mut(&e.id).filter(|job| job.running) else { return Ok(()) };
+        self.running_jobs.remove(&e.id);
         let mut skipped = Vec::new();
         for (key, stage) in &mut self.stages {
             if stage.status == PENDING && job.has_stage(key.0) {
@@ -3614,11 +3738,12 @@ impl State {
                 self.rdds.entry(rdd.id).or_insert_with(|| Rdd::new(rdd));
             }
         }
-        let running = self.jobs.iter_mut().filter(|(_, job)| job.running && job.has_stage(id));
         let mut jobs = Vec::new();
-        for (job_id, job) in running {
-            job.stage_submitted(id);
-            jobs.push(*job_id);
+        for job_id in &self.running_jobs {
+            if let Some(job) = self.jobs.get_mut(job_id).filter(|job| job.has_stage(id)) {
+                job.stage_submitted(id);
+                jobs.push(*job_id);
+            }
         }
         let properties = e.properties.unwrap_or_default();
         self.stage(e.info).submitted(jobs, properties.description, properties.pool);
@@ -3726,7 +3851,11 @@ impl State {
         let mut app = self.app.context("the log has no application start")?;
         ensure!(!app.id.is_empty(), "the application has no ID");
         app.app_spark_version = self.spark_version;
-        app.last_updated = self.log_modified;
+        app.log_modified = self.log_modified;
+        app.last_updated = match app.completed {
+            true => self.log_modified,
+            false => SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
+        };
 
         let mut jobs = Vec::new();
         for mut job in self.jobs.into_values() {
@@ -3906,9 +4035,13 @@ fn billionths(cpus: f64) -> Option<i64> {
     valid.then(|| (cpus * BILLION as f64).round() as i64)
 }
 
-/// A usable `spark.task.cpus`, or `None` when Spark would ignore it.
+/// Spark ignores other values, in a resource profile as in `spark.task.cpus`.
+pub fn is_usable(cpus: f64) -> bool {
+    billionths(cpus).is_some()
+}
+
 pub fn parse_cpus(text: &str) -> Option<f64> {
-    text.parse().ok().filter(|cpus| billionths(*cpus).is_some())
+    text.parse().ok().filter(|cpus| is_usable(*cpus))
 }
 ```
 
@@ -4781,11 +4914,23 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
         });
         scope.spawn(move || {
             while let Ok(first) = chunks.recv() {
-                let batch: Result<Vec<Chunk>> =
-                    std::iter::once(first).chain(chunks.iter().take(threads - 1)).collect();
-                let failed = batch.is_err();
-                let batch = batch.map(|batch| batch.into_par_iter().map(parse_chunk).collect());
-                if send_parsed.send(batch).is_err() || failed {
+                // Chunks before a read error are still parsed, as they may have an earlier error.
+                let (mut batch, mut failed) = (Vec::new(), None);
+                for chunk in std::iter::once(first).chain(chunks.iter().take(threads - 1)) {
+                    match chunk {
+                        Ok(chunk) => batch.push(chunk),
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
+                let batch = batch.into_par_iter().map(parse_chunk).collect();
+                if send_parsed.send(Ok(batch)).is_err() {
+                    return;
+                }
+                if let Some(error) = failed {
+                    let _ = send_parsed.send(Err(error));
                     return;
                 }
             }
@@ -4862,7 +5007,7 @@ fn parse_lines(text: &[u8], lines: &mut usize) -> Result<Vec<Event>> {
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo test -p shs-replay`
-Expected: PASS, 25 tests
+Expected: PASS, 28 tests
 
 - [ ] **Step 6: Commit**
 
@@ -4991,6 +5136,7 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 crc32c = "0.6"
 form_urlencoded = "1"
+percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
@@ -5020,6 +5166,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 form_urlencoded.workspace = true
+percent-encoding.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -5186,6 +5333,59 @@ fn bad_requests_get_sparks_answers() {
         assert_eq!((response.status, text.as_str()), (status, message), "{path}");
     }
 }
+
+/// Spark reads these loosely. What it answers was checked on a Spark 4.3.0 server.
+#[test]
+fn unusual_requests_get_sparks_answers() {
+    let (_store, library) = open("spark/logs");
+    let ask = |request: &str| {
+        let (path, query) = request.split_once('?').unwrap_or((request, ""));
+        let response = shs_api::get(&library, &format!("/api/v1/{path}"), query);
+        (response.status, serde_json::from_slice::<Value>(&response.body).unwrap_or_default())
+    };
+    let app = "applications/local-1422981780767";
+    for (odd, usual) in [
+        ("applications/local%2D1422981780767/jobs/0".to_owned(), format!("{app}/jobs/0")),
+        ("applications?limit=&minDate=&maxDate=&minEndDate=".into(), "applications".into()),
+        (
+            format!("{app}/stages/0/0/taskList?offset=&length=&sortBy="),
+            format!("{app}/stages/0/0/taskList"),
+        ),
+        (format!("{app}/stages/0?details="), format!("{app}/stages/0")),
+        ("applications?status=completed&status=".into(), "applications?status=completed".into()),
+    ] {
+        assert_eq!(ask(&odd), ask(&usual), "{odd}");
+        assert_eq!(ask(&odd).0, 200, "{odd}");
+    }
+    assert_eq!(ask("applications?status="), (200, serde_json::json!([])));
+    let (status, summary) = ask(&format!("{app}/stages/0/0/taskSummary?quantiles=0.5f,Infinity"));
+    assert_eq!((status, &summary["quantiles"]), (200, &serde_json::json!([0.5, "Infinity"])));
+    assert_eq!(ask(&format!("{app}/stages/0/0/taskSummary?quantiles=nan")).0, 400);
+}
+
+/// Spark starts with the newest log, so the older of two copies is what it shows in the end.
+#[test]
+fn the_older_of_two_logs_of_one_attempt_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let now = std::time::SystemTime::now();
+    for (file, age, attempt) in [("a", 20, 1), ("b", 90, 1), ("c", 50, 2)] {
+        let line = format!(
+            r#"{{"Event":"SparkListenerApplicationStart","App Name":"{file}","App ID":"x y","Timestamp":1,"User":"u","App Attempt ID":"{attempt}"}}"#
+        );
+        std::fs::write(logs.join(file), line).unwrap();
+        let log = std::fs::File::options().write(true).open(logs.join(file)).unwrap();
+        log.set_modified(now - std::time::Duration::from_secs(age)).unwrap();
+    }
+    let library = Library::open(&logs, &dir.path().join("store"), |text| panic!("{text}")).unwrap();
+    let response = shs_api::get(&library, "/api/v1/applications/x%20y", "");
+    let app: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(app["name"], "b");
+    // They started at the same time, so the one read last comes last.
+    let attempts = app["attempts"].as_array().unwrap().iter();
+    assert_eq!(attempts.map(|attempt| &attempt["attemptId"]).collect::<Vec<_>>(), ["2", "1"]);
+}
 ```
 
 - [ ] **Step 3: Run it to make sure it fails**
@@ -5218,7 +5418,12 @@ pub type Reply = Result<Response, Failure>;
 
 pub fn json(value: &impl Serialize) -> Reply {
     let body = serde_json::to_vec(value).map_err(|error| Failure(500, error.to_string()))?;
-    Ok(Response { status: 200, content_type: "application/json", body })
+    Ok(json_text(body))
+}
+
+/// An answer that is JSON already.
+pub fn json_text(body: Vec<u8>) -> Response {
+    Response { status: 200, content_type: "application/json", body }
 }
 
 pub fn not_found(message: impl Into<String>) -> Failure {
@@ -5265,16 +5470,21 @@ impl Query {
         self.0.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
+    /// Like `first`, but an empty value counts as missing.
+    pub fn given(&self, name: &str) -> Option<&str> {
+        self.first(name).filter(|value| !value.is_empty())
+    }
+
     pub fn flag(&self, name: &str, default: bool) -> bool {
-        self.first(name).map_or(default, |value| value.eq_ignore_ascii_case("true"))
+        self.given(name).map_or(default, |value| value.eq_ignore_ascii_case("true"))
     }
 
     pub fn number<T: FromStr>(&self, name: &str) -> Result<Option<T>, Failure> {
-        self.first(name).map(|value| value.parse().map_err(|_| not_found(""))).transpose()
+        self.given(name).map(|value| value.parse().map_err(|_| not_found(""))).transpose()
     }
 
     /// Every value of a parameter that takes one of `allowed`, in any case. Gives them as in
-    /// `allowed`.
+    /// `allowed`. An empty value fits nothing.
     pub fn choices(
         &self,
         name: &str,
@@ -5283,6 +5493,9 @@ impl Query {
         let values = self.0.iter().filter(|(key, _)| key == name);
         values
             .map(|(_, value)| {
+                if value.is_empty() {
+                    return Ok("");
+                }
                 let found = allowed.iter().find(|known| known.eq_ignore_ascii_case(value));
                 found.copied().ok_or_else(|| not_found(""))
             })
@@ -5294,61 +5507,96 @@ impl Query {
 `crates/api/src/dates.rs`:
 
 ```rust
-//! Reads the dates in a query, after Spark's `SimpleDateParam`.
+//! Reads the dates in a query, after Spark's `SimpleDateParam`. Java is lenient here: numbers can
+//! have any length, too large ones roll over, and what follows a complete date is ignored.
+
+const DAY: i64 = 86_400_000;
 
 /// Accepts `2015-02-03T16:42:40.000GMT` and `2015-02-03`. Milliseconds since 1970.
 pub fn parse(text: &str) -> Option<i64> {
-    let day = parse_day(text.get(..10)?)?;
-    let Some(rest) = text[10..].strip_prefix('T') else { return Some(day) };
-    // Like Spark, take only the day when the time is not complete.
-    let Some(time) = parse_time(rest) else { return Some(day) };
-    Some(day + time - parse_zone(rest.get(12..)?)?)
+    let mut rest = text;
+    let year = number(&mut rest)?;
+    let month = after(&mut rest, '-')?;
+    let day = days(year, month)? + after(&mut rest, '-')? - 1;
+    let day = day.checked_mul(DAY)?;
+    // Like Spark, take only the day when the rest is not a time with a zone.
+    Some(day.wrapping_add(time(rest).unwrap_or(0)))
 }
 
-fn parse_day(text: &str) -> Option<i64> {
-    let mut parts = text.split('-').map(number);
-    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days since 1970, after Howard Hinnant's `days_from_civil`.
-    let year = if month <= 2 { year - 1 } else { year };
-    let shifted = if month > 2 { month - 3 } else { month + 9 }; // months since March
-    let day_of_year = (153 * shifted + 2) / 5 + day - 1;
+/// Days from 1970 to the start of a month, after Howard Hinnant's `days_from_civil`.
+fn days(year: i64, month: i64) -> Option<i64> {
+    let months = year.checked_mul(12)? + month - 3; // counted from March
+    let (year, shifted) = (months.div_euclid(12), months.rem_euclid(12));
     let era = year.div_euclid(400);
     let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * shifted + 2) / 5;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some((era * 146_097 + day_of_era - 719_468) * 86_400_000)
+    Some(era * 146_097 + day_of_era - 719_468)
 }
 
-/// `16:42:40.000`
-fn parse_time(text: &str) -> Option<i64> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 12 || bytes[2] != b':' || bytes[5] != b':' || bytes[8] != b'.' {
+/// `T16:42:40.000GMT`, in milliseconds since the start of the day in GMT.
+fn time(mut rest: &str) -> Option<i64> {
+    let hours = after(&mut rest, 'T')?;
+    let minutes = hours * 60 + after(&mut rest, ':')?;
+    let seconds = minutes * 60 + after(&mut rest, ':')?;
+    let millis = seconds * 1000 + after(&mut rest, '.')?;
+    Some(millis - zone(rest)?)
+}
+
+/// `+0100`, `GMT`, `GMT+1:00` or a common name, in milliseconds. Java knows more names. For those,
+/// only the day counts here.
+fn zone(text: &str) -> Option<i64> {
+    let text = text.trim_start().to_ascii_uppercase();
+    if text.starts_with(['+', '-']) {
+        return offset(&text, text.get(1..3)?, text.get(3..5)?);
+    }
+    if let Some(rest) = text.strip_prefix("GMT") {
+        let given = rest.strip_prefix(['+', '-']).and_then(|rest| rest.split_once(':'));
+        let Some((hours, minutes)) = given else { return Some(0) };
+        return offset(rest, hours, minutes.get(..2)?);
+    }
+    let names = [
+        ("UTC", 0),
+        ("EST", -5),
+        ("EDT", -4),
+        ("CST", -6),
+        ("CDT", -5),
+        ("MST", -7),
+        ("MDT", -6),
+        ("PST", -8),
+        ("PDT", -7),
+        ("CEST", 2),
+        ("CET", 1),
+    ];
+    let named = names.iter().find(|(name, _)| text.starts_with(name));
+    named.map(|(_, hours)| hours * 3_600_000)
+}
+
+fn offset(signed: &str, hours: &str, minutes: &str) -> Option<i64> {
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    if !digits(hours) || !digits(minutes) {
         return None;
     }
-    let part = |range| number(text.get(range)?);
-    Some(((part(0..2)? * 60 + part(3..5)?) * 60 + part(6..8)?) * 1000 + part(9..12)?)
+    let (hours, minutes): (i64, i64) = (hours.parse().ok()?, minutes.parse().ok()?);
+    let size = (hours * 60 + minutes) * 60_000;
+    let size = if signed.starts_with('-') { -size } else { size };
+    (hours < 24 && minutes < 60).then_some(size)
 }
 
-/// `GMT`, `UTC`, `+0100` or `GMT+01:00`, in milliseconds. Other zone names are not supported.
-fn parse_zone(text: &str) -> Option<i64> {
-    let offset = text.strip_prefix("GMT").or(text.strip_prefix("UTC")).unwrap_or(text);
-    if offset.is_empty() {
-        return (!text.is_empty()).then_some(0);
-    }
-    let sign = match offset.as_bytes()[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let digits = number(&offset[1..].replacen(':', "", 1))?;
-    (offset.len() >= 5).then_some(sign * (digits / 100 * 60 + digits % 100) * 60_000)
+/// The number that follows a sign.
+fn after(rest: &mut &str, sign: char) -> Option<i64> {
+    *rest = rest.strip_prefix(sign)?;
+    number(rest)
 }
 
-fn number(text: &str) -> Option<i64> {
-    let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    digits.then(|| text.parse().ok()).flatten()
+fn number(rest: &mut &str) -> Option<i64> {
+    let text = rest.trim_start_matches([' ', '\t']);
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let count = digits.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, after) = text.split_at(text.len() - digits.len() + count);
+    *rest = after;
+    // Java's own limit is higher, but no such date matters.
+    number.parse().ok().filter(|_| count <= 9)
 }
 
 #[cfg(test)]
@@ -5365,8 +5613,21 @@ mod tests {
             ("2015-02-03T16:42:40.000GMT-01:00", Some(1_422_985_360_000)),
             ("2015-02-03T16:42", Some(1_422_921_600_000)),
             ("3000-01-01", Some(32_503_680_000_000)),
-            ("2015-02-03T16:42:40.000PST", None),
-            ("2015-13-01", None),
+            ("2015-02-03T16:42:40.000PST", Some(1_423_010_560_000)),
+            ("2015-02-03T16:42:40.000 GMT", Some(1_422_981_760_000)),
+            ("2015-02-03T16:42:40.0GMT", Some(1_422_981_760_000)),
+            ("2015-02-03T16:42:40.000", Some(1_422_921_600_000)),
+            ("2015-02-03T16:42:40.000 0100", Some(1_422_921_600_000)),
+            ("2015-02-03T16:42:40.000+01:00", Some(1_422_921_600_000)),
+            ("2015-02-03T16:42:40.000+2500", Some(1_422_921_600_000)),
+            ("2015-02-03T16:42:40.000GMT+1:30", Some(1_422_976_360_000)),
+            ("2015-02-03T16:42:40.000gmt", Some(1_422_981_760_000)),
+            ("2015-02-03T16:42:40.000é", Some(1_422_921_600_000)),
+            ("292278994-08-17T999999999:0:0.0GMT", Some(-9_219_772_036_884_351_616)),
+            (" 2015-2-3x", Some(1_422_921_600_000)),
+            ("2015-13-01", Some(1_451_606_400_000)),
+            ("2015-02-30", Some(1_425_254_400_000)),
+            ("2015-02", None),
             ("yesterday", None),
             ("", None),
         ] {
@@ -5383,15 +5644,17 @@ mod tests {
 use crate::response::{Failure, bad_request};
 use serde::{Serialize, Serializer};
 
-/// Java writes a missing number as the text `NaN`, which JSON has no number for.
+/// Java writes `NaN` and the infinities as text, because JSON has no numbers for them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Double(pub f64);
 
 impl Serialize for Double {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.is_nan() {
-            true => serializer.serialize_str("NaN"),
-            false => serializer.serialize_f64(self.0),
+        match self.0 {
+            value if value.is_nan() => serializer.serialize_str("NaN"),
+            f64::INFINITY => serializer.serialize_str("Infinity"),
+            f64::NEG_INFINITY => serializer.serialize_str("-Infinity"),
+            value => serializer.serialize_f64(value),
         }
     }
 }
@@ -5401,8 +5664,12 @@ pub type Doubles = Vec<Double>;
 /// Reads `0.25,0.5` and sorts it.
 pub fn parse(text: &str) -> Result<Vec<f64>, Failure> {
     let mut quantiles = Vec::new();
-    for part in text.trim_end_matches(',').split(',') {
-        let quantile = part.trim().parse().map_err(|_| {
+    let parts = text.trim_end_matches(',');
+    if parts.is_empty() && !text.is_empty() {
+        return Ok(quantiles);
+    }
+    for part in parts.split(',') {
+        let quantile = double(part.trim()).ok_or_else(|| {
             let message = "Bad value for parameter \"quantiles\".  Expected a double, got";
             bad_request(format!("{message} \"{part}\""))
         })?;
@@ -5410,6 +5677,15 @@ pub fn parse(text: &str) -> Result<Vec<f64>, Failure> {
     }
     quantiles.sort_by(f64::total_cmp);
     Ok(quantiles)
+}
+
+/// Reads a number as Java does, which takes a type letter and only these names.
+fn double(text: &str) -> Option<f64> {
+    match text.trim_start_matches(['+', '-']) {
+        "NaN" | "Infinity" => text.parse().ok(),
+        name if name.starts_with(|c: char| c.is_ascii_alphabetic()) => None,
+        _ => text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text).parse().ok(),
+    }
 }
 
 pub fn doubles(values: &[f64]) -> Doubles {
@@ -5446,6 +5722,7 @@ mod stages;
 mod tasks;
 
 use library::Library;
+use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
 use response::{Reply, json, not_found};
@@ -5467,7 +5744,10 @@ pub fn get(library: &Library, path: &str, query: &str) -> Response {
 }
 
 fn route(library: &Library, path: &str, query: &Query) -> Reply {
-    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let raw: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let decoded: Vec<_> =
+        raw.iter().map(|part| percent_decode_str(part).decode_utf8_lossy()).collect();
+    let segments: Vec<&str> = decoded.iter().map(|part| part.as_ref()).collect();
     let ["api", "v1", rest @ ..] = &segments[..] else { return Err(not_found("")) };
     match rest {
         ["version"] => json(&Version { spark: SPARK_VERSION }),
@@ -5475,7 +5755,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
         ["applications", id] => library.one(id),
         ["applications", id, tail @ ..] => {
             // An attempt ID comes before the page's name, and no page has a name like an ID.
-            let (attempt, page) = match PAGES.contains(&tail[0]) {
+            let (attempt, page) = match PAGES.contains(&raw[4]) {
                 true => (None, tail),
                 false => (Some(tail[0]), &tail[1..]),
             };
@@ -5524,9 +5804,16 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[derive(Default)]
+struct Application {
+    name: String,
+    /// The newest is first.
+    attempts: Vec<OpenApp>,
+}
+
 pub struct Library {
-    /// By application ID. The newest attempt is first.
-    apps: BTreeMap<String, Vec<OpenApp>>,
+    /// By application ID.
+    apps: BTreeMap<String, Application>,
     log_dir: String,
 }
 
@@ -5534,29 +5821,34 @@ impl Library {
     /// Converts the logs that are new or changed since the last time, then opens all of them.
     /// A log that can't be read is skipped, and `report` is told why.
     pub fn open(logs: &Path, store: &Path, mut report: impl FnMut(&str)) -> Result<Self> {
-        let mut apps: BTreeMap<String, Vec<OpenApp>> = BTreeMap::new();
+        let mut apps: BTreeMap<String, Application> = BTreeMap::new();
         let entries =
             std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
-        let mut names = Vec::new();
+        let mut found = Vec::new();
         for entry in entries {
-            names.push(entry?.file_name());
-        }
-        names.sort();
-        for name in names {
+            let name = entry?.file_name();
             if name.to_string_lossy().starts_with(['.', '_']) {
                 continue; // Spark skips hidden files too
             }
-            match open_one(&logs.join(&name), &store.join(&name)) {
-                Ok(app) => {
-                    let attempts = apps.entry(app.info.id.clone()).or_default();
-                    attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
-                    attempts.push(app);
-                }
+            match log::files(&logs.join(&name)).and_then(|files| log::modified(&files)) {
+                Ok(modified) => found.push((Reverse(modified), name)),
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
         }
-        for attempts in apps.values_mut() {
-            attempts.sort_by_key(|app| Reverse(app.info.start_time));
+        // Spark starts with the newest log. When two have the same attempt, the last one stays, and
+        // the last one also gives the application its name.
+        found.sort();
+        for (Reverse(modified), name) in found {
+            match open_one(&logs.join(&name), &store.join(&name), modified) {
+                Ok(app) => {
+                    let entry = apps.entry(app.info.id.clone()).or_default();
+                    entry.name = app.info.name.clone();
+                    entry.attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
+                    entry.attempts.push(app);
+                    entry.attempts.sort_by_key(|app| Reverse(app.info.start_time));
+                }
+                Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
+            }
         }
         let log_dir = std::fs::canonicalize(logs)?.display().to_string();
         Ok(Self { apps, log_dir })
@@ -5564,7 +5856,7 @@ impl Library {
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
     pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
-        self.apps.get(id)?.iter().find(|app| app.attempt() == attempt)
+        self.apps.get(id)?.attempts.iter().find(|app| app.attempt() == attempt)
     }
 
     pub fn len(&self) -> usize {
@@ -5582,8 +5874,9 @@ impl Library {
             (day(query, "minEndDate", "2010-01-01")?, day(query, "maxEndDate", "3000-01-01")?);
         let limit: Option<i32> = query.number("limit")?;
         let mut apps: Vec<_> = self.apps.iter().collect();
-        apps.sort_by_key(|(id, attempts)| Reverse((attempts[0].info.end_time, *id)));
-        let shown = apps.into_iter().filter(|(_, attempts)| {
+        apps.sort_by_key(|(id, app)| Reverse((app.attempts[0].info.end_time, *id)));
+        let shown = apps.into_iter().filter(|(_, app)| {
+            let attempts = &app.attempts;
             let running = !attempts[0].info.completed;
             let status = if running { "RUNNING" } else { "COMPLETED" };
             (statuses.is_empty() || statuses.contains(&status))
@@ -5596,12 +5889,12 @@ impl Library {
                 })
         });
         let limit = limit.map_or(usize::MAX, |limit| limit.max(0) as usize);
-        json(&shown.take(limit).map(|(_, attempts)| self.view(attempts)).collect::<Vec<_>>())
+        json(&shown.take(limit).map(|(_, app)| self.view(app)).collect::<Vec<_>>())
     }
 
     pub fn one(&self, id: &str) -> Reply {
-        let attempts = self.apps.get(id);
-        json(&self.view(attempts.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
+        let app = self.apps.get(id);
+        json(&self.view(app.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
     }
 
     pub fn one_attempt(&self, id: &str, attempt: &str) -> Reply {
@@ -5610,12 +5903,11 @@ impl Library {
         json(&self.attempt_view(&app.info))
     }
 
-    fn view<'a>(&'a self, attempts: &'a [OpenApp]) -> AppView<'a> {
-        let first = &attempts[0].info;
+    fn view<'a>(&'a self, app: &'a Application) -> AppView<'a> {
         AppView {
-            id: &first.id,
-            name: &first.name,
-            attempts: attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
+            id: &app.attempts[0].info.id,
+            name: &app.name,
+            attempts: app.attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
         }
     }
 
@@ -5639,10 +5931,9 @@ impl Library {
     }
 }
 
-fn open_one(log_path: &Path, dir: &Path) -> Result<OpenApp> {
-    let modified = log::modified(&log::files(log_path)?)?;
+fn open_one(log_path: &Path, dir: &Path, modified: i64) -> Result<OpenApp> {
     if let Ok(app) = OpenApp::open(dir)
-        && app.info.last_updated == modified
+        && app.info.log_modified == modified
     {
         return Ok(app);
     }
@@ -5651,7 +5942,7 @@ fn open_one(log_path: &Path, dir: &Path) -> Result<OpenApp> {
 }
 
 fn day(query: &Query, name: &str, default: &str) -> Result<i64, Failure> {
-    let text = query.first(name).unwrap_or(default);
+    let text = query.given(name).unwrap_or(default);
     dates::parse(text).ok_or_else(|| bad_request(format!("Couldn't parse date: {text}")))
 }
 
@@ -5930,7 +6221,7 @@ fn redact(properties: BTreeMap<String, String>) -> Vec<(String, String)> {
 use crate::app::OpenApp;
 use crate::quantiles::{self, Double, Doubles, doubles, pick};
 use crate::query::Query;
-use crate::response::{Failure, Reply, json, not_found};
+use crate::response::{Failure, Reply, json, json_text, not_found};
 use crate::tasks::{Logs, STATUSES, Sort, TaskSummary, Tasks, TasksById};
 use serde::Serialize;
 use shs_format::peaks;
@@ -5995,9 +6286,7 @@ pub fn list(app: &OpenApp, query: &Query) -> Reply {
     if options.details && !options.task_statuses.is_empty() {
         stages.retain(|stage| options.task_statuses.iter().any(|status| has_task(stage, status)));
     }
-    let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?)
+    write_list(app, &stages, &options)
 }
 
 fn has_task(stage: &StageData, status: &str) -> bool {
@@ -6022,9 +6311,7 @@ pub fn attempts(app: &OpenApp, id: i32, query: &Query) -> Reply {
     if stages.is_empty() {
         return Err(not_found(format!("unknown stage: {id}")));
     }
-    let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?)
+    write_list(app, &stages, &options)
 }
 
 pub fn attempt(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
@@ -6041,60 +6328,62 @@ pub fn attempt(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
             }
         }));
     }
+    let mut body = Vec::new();
+    write_stage(app, &stages[0], &options, &app.executor_logs()?, &mut body)?;
+    Ok(json_text(body))
+}
+
+/// One stage at a time, because all tasks of an application can be a lot to hold.
+fn write_list(app: &OpenApp, stages: &[StageData], options: &Options) -> Reply {
     let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?[0])
-}
-
-type Blocks = Vec<(StageDetail, Option<shs_format::tasks::TaskBlock>)>;
-
-fn read_blocks(app: &OpenApp, stages: &[StageData], options: &Options) -> Result<Blocks, Failure> {
-    let read = |stage: &StageData| {
-        if !options.details && !options.summaries {
-            return Ok((StageDetail::default(), None));
+    let mut body = vec![b'['];
+    for (position, stage) in stages.iter().enumerate() {
+        if position > 0 {
+            body.push(b',');
         }
-        let (id, attempt) = (stage.stage_id, stage.attempt_id);
-        Ok((app.stage_detail(id, attempt)?, app.task_block(id, attempt)?))
-    };
-    stages.iter().map(read).collect()
-}
-
-fn views<'a>(
-    app: &OpenApp,
-    stages: &'a [StageData],
-    blocks: &'a Blocks,
-    options: &Options,
-    logs: &'a Logs,
-) -> Result<Vec<StageView<'a>>, Failure> {
-    let mut views = Vec::with_capacity(stages.len());
-    for (stage, (detail, block)) in stages.iter().zip(blocks) {
-        let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
-        let mut view = StageView {
-            stage,
-            tasks: None,
-            executor_summary: None,
-            speculation_summary: None,
-            task_metrics_distributions: None,
-            executor_metrics_distributions: None,
-        };
-        if options.details {
-            let rows = tasks.page(Sort::Id, &options.task_statuses, 0, usize::MAX)?;
-            view.tasks = Some(TasksById(tasks.view(rows, logs)?));
-            let executors = detail.executors.iter().map(|(id, summary)| {
-                let is_blacklisted_for_stage = summary.is_excluded_for_stage;
-                (id.clone(), ExecutorView { is_blacklisted_for_stage, summary: summary.clone() })
-            });
-            view.executor_summary = Some(executors.collect());
-            view.speculation_summary = detail.speculation;
-        }
-        if options.summaries {
-            view.task_metrics_distributions = tasks.summary(&options.quantiles)?;
-            view.executor_metrics_distributions =
-                ExecutorDistributions::new(detail, &options.quantiles);
-        }
-        views.push(view);
+        write_stage(app, stage, options, &logs, &mut body)?;
     }
-    Ok(views)
+    body.push(b']');
+    Ok(json_text(body))
+}
+
+fn write_stage(
+    app: &OpenApp,
+    stage: &StageData,
+    options: &Options,
+    logs: &Logs,
+    body: &mut Vec<u8>,
+) -> Result<(), Failure> {
+    let (mut detail, mut block) = (StageDetail::default(), None);
+    if options.details || options.summaries {
+        detail = app.stage_detail(stage.stage_id, stage.attempt_id)?;
+        block = app.task_block(stage.stage_id, stage.attempt_id)?;
+    }
+    let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
+    let mut view = StageView {
+        stage,
+        tasks: None,
+        executor_summary: None,
+        speculation_summary: None,
+        task_metrics_distributions: None,
+        executor_metrics_distributions: None,
+    };
+    if options.summaries {
+        view.task_metrics_distributions = tasks.summary(&options.quantiles)?;
+        view.executor_metrics_distributions =
+            ExecutorDistributions::new(&detail, &options.quantiles);
+    }
+    if options.details {
+        let rows = tasks.page(Sort::Id, &options.task_statuses, 0, usize::MAX)?;
+        view.tasks = Some(TasksById(tasks.view(rows, logs)?));
+        let executors = detail.executors.into_iter().map(|(id, summary)| {
+            let is_blacklisted_for_stage = summary.is_excluded_for_stage;
+            (id, ExecutorView { is_blacklisted_for_stage, summary })
+        });
+        view.executor_summary = Some(executors.collect());
+        view.speculation_summary = detail.speculation;
+    }
+    serde_json::to_writer(body, &view).map_err(|error| Failure(500, error.to_string()))
 }
 
 pub fn task_summary(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
@@ -6111,7 +6400,7 @@ pub fn task_summary(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Repl
 pub fn task_list(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
     let offset: i32 = query.number("offset")?.unwrap_or(0);
     let length: i32 = query.number("length")?.unwrap_or(20);
-    let sort = match query.first("sortBy") {
+    let sort = match query.given("sortBy") {
         Some(name) => Sort::parse(name).ok_or_else(|| not_found(""))?,
         None => Sort::Id,
     };
@@ -6648,7 +6937,7 @@ impl Serialize for TasksById<'_> {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p shs-api`
-Expected: PASS, 4 tests. One compares Spark's 61 saved answers, another the 59 in `tests/rules`
+Expected: PASS, 6 tests. One compares Spark's 61 saved answers, another the 59 in `tests/rules`
 
 - [ ] **Step 7: Make sure that the comparison can fail**
 
@@ -6722,6 +7011,7 @@ mod stages;
 mod tasks;
 
 use library::Library;
+use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
 use response::{Reply, json, not_found};
@@ -6743,7 +7033,10 @@ pub fn get(library: &Library, path: &str, query: &str) -> Response {
 }
 
 fn route(library: &Library, path: &str, query: &Query) -> Reply {
-    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let raw: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let decoded: Vec<_> =
+        raw.iter().map(|part| percent_decode_str(part).decode_utf8_lossy()).collect();
+    let segments: Vec<&str> = decoded.iter().map(|part| part.as_ref()).collect();
     let ["api", "v1", rest @ ..] = &segments[..] else { return Err(not_found("")) };
     match rest {
         ["version"] => json(&Version { spark: SPARK_VERSION }),
@@ -6751,7 +7044,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
         ["applications", id] => library.one(id),
         ["applications", id, tail @ ..] => {
             // An attempt ID comes before the page's name, and no page has a name like an ID.
-            let (attempt, page) = match PAGES.contains(&tail[0]) {
+            let (attempt, page) = match PAGES.contains(&raw[4]) {
                 true => (None, tail),
                 false => (Some(tail[0]), &tail[1..]),
             };
@@ -6802,6 +7095,7 @@ anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 crc32c = "0.6"
 form_urlencoded = "1"
+percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
@@ -6923,7 +7217,7 @@ Run: `cargo clippy --workspace --all-targets -- -D warnings`
 Expected: PASS
 
 Run: `cargo test --workspace`
-Expected: PASS, 41 tests
+Expected: PASS, 48 tests
 
 - [ ] **Step 4: Ask the server something**
 
@@ -7355,7 +7649,7 @@ Times from the trial run of this code on 4 cores:
 
 | Measure | Target | Trial run |
 | --- | --- | --- |
-| Convert 33.9 GB of JSON, 5,408,640 tasks | under 423 s | 39 to 43 s, 87 to 93 MB peak memory |
+| Convert 33.9 GB of JSON, 5,408,640 tasks | under 423 s | 38 to 40 s, 88 to 90 MB peak memory |
 | Stored size | under 775 MB | 123.7 MB |
 | Open the job | under 500 ms | about 3 ms |
 | Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 25 to 40 ms, or 31 ms as an HTTP request for one sorted page |
@@ -7380,7 +7674,7 @@ Also link this plan below plan 1.
 - [ ] **Step 5: Check everything once more and commit**
 
 Run: `cargo test --workspace`
-Expected: PASS, 41 tests
+Expected: PASS, 48 tests
 
 ```bash
 git add -A && git commit -m "feat: compare with a running Spark server, and measure again"
