@@ -161,7 +161,7 @@ message Index {
 }
 
 // value = base + unsigned little-endian integer of `width` bytes (0, 1, 2, 4 or 8).
-// When dict is not empty, value is a position in dict.
+// In a text column, value is a position in dict.
 message ColumnMeta {
   uint32 id = 1;
   sint64 base = 2;
@@ -169,6 +169,7 @@ message ColumnMeta {
   uint64 offset = 4;
   uint64 len = 5;
   repeated string dict = 6;
+  bool text = 7;
 }
 
 message TaskHeader {
@@ -470,13 +471,19 @@ use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode};
 fn columns_round_trip_at_every_width() {
     let mut hosts = StrBuilder::default();
     ["a", "b", "a"].iter().for_each(|h| hosts.push(h));
+    let hosts = hosts.finish();
+    assert_eq!(hosts, Column::Str { dict: vec!["a".into(), "b".into()], codes: vec![0, 1, 0] });
     let columns = vec![
         (1, Column::Int(vec![5, 5, 5])),
         (2, Column::Int(vec![-1, 0, 254])),
         (3, Column::Int(vec![0, 65_535, 1])),
         (4, Column::Int(vec![0, 4_294_967_295, 1])),
         (5, Column::Int(vec![i64::MIN, 0, i64::MAX])),
-        (6, hosts.finish()),
+        (6, hosts),
+        (7, Column::Int(vec![0, 256, 1])),
+        (8, Column::Int(vec![0, 65_536, 1])),
+        (9, Column::Int(vec![0, 4_294_967_296, 1])),
+        (10, Column::Str { dict: vec!["x".into()], codes: vec![0, 0, 0] }),
     ];
     let block = TaskBlock::parse(encode(3, &columns).unwrap()).unwrap();
     assert_eq!(block.rows(), 3);
@@ -486,12 +493,20 @@ fn columns_round_trip_at_every_width() {
 }
 
 #[test]
+fn a_text_column_without_rows_stays_text() {
+    let columns = vec![(1, StrBuilder::default().finish())];
+    let block = TaskBlock::parse(encode(0, &columns).unwrap()).unwrap();
+    assert_eq!(block.column(1).unwrap(), columns[0].1);
+}
+
+#[test]
 fn pages_sort_both_ways_with_task_id_ties() {
     let columns = vec![(1, Column::Int(vec![13, 11, 12, 10])), (2, Column::Int(vec![7, 9, 7, 1]))];
     let block = TaskBlock::parse(encode(4, &columns).unwrap()).unwrap();
     assert_eq!(block.page(2, 1, false, 0, 4).unwrap(), [3, 2, 0, 1]);
     assert_eq!(block.page(2, 1, true, 0, 4).unwrap(), [1, 0, 2, 3]);
     assert_eq!(block.page(2, 1, false, 2, 1).unwrap(), [0]);
+    assert_eq!(block.page(2, 1, true, 0, 1).unwrap(), [1]);
 }
 
 #[test]
@@ -574,15 +589,15 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut metas = Vec::with_capacity(columns.len());
     for (id, column) in columns {
-        let (values, dict) = match column {
-            Column::Int(values) => (values, Vec::new()),
-            Column::Str { dict, codes } => (codes, dict.clone()),
+        let (values, dict, text) = match column {
+            Column::Int(values) => (values, Vec::new(), false),
+            Column::Str { dict, codes } => (codes, dict.clone(), true),
         };
         ensure!(values.len() == rows, "column {id} has {} rows, expected {rows}", values.len());
         let (base, width, raw) = pack(values);
         let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)?;
         let (offset, len) = (body.len() as u64, packed.len() as u64);
-        metas.push(ColumnMeta { id: *id, base, width, offset, len, dict });
+        metas.push(ColumnMeta { id: *id, base, width, offset, len, dict, text });
         body.extend_from_slice(&packed);
     }
     let header = TaskHeader { rows: rows as u32, columns: metas }.encode_to_vec();
@@ -619,10 +634,10 @@ impl TaskBlock {
             self.bytes.get(start..start + meta.len as usize).context("column is cut off")?;
         let raw = zstd::bulk::decompress(packed, self.rows() * meta.width as usize)?;
         let values = unpack(meta.base, meta.width, &raw, self.rows())?;
-        Ok(if meta.dict.is_empty() {
-            Column::Int(values)
-        } else {
+        Ok(if meta.text {
             Column::Str { dict: meta.dict.clone(), codes: values }
+        } else {
+            Column::Int(values)
         })
     }
 
@@ -684,7 +699,7 @@ fn unpack(base: i64, width: u32, raw: &[u8], rows: usize) -> Result<Vec<i64>> {
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p shs-format`
-Expected: `4 passed` and `3 passed`
+Expected: `4 passed` twice
 
 - [ ] **Step 5: Commit**
 
@@ -1728,7 +1743,7 @@ fn run_bench(dir: &Path) -> Result<()> {
 - [ ] **Step 2: Check the whole workspace**
 
 Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-Expected: no warnings, 14 tests pass
+Expected: no warnings, 15 tests pass
 
 - [ ] **Step 3: Check the usage message**
 
