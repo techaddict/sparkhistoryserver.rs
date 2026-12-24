@@ -1,18 +1,37 @@
-//! The event log fields this step needs. Missing fields take the default Spark uses.
+//! The event log fields the replay needs. Missing fields take the default Spark uses.
+use crate::accumulables::Accumulables;
+use crate::metrics::{ExecutorMetrics, Metrics};
+use crate::reason::Reason;
 use anyhow::Result;
 use serde::Deserialize;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+pub type Text = BTreeMap<String, String>;
 
 #[derive(Debug)]
 pub enum Event {
     LogStart(LogStart),
     AppStart(AppStart),
     AppEnd(AppEnd),
+    Environment(Box<EnvironmentUpdate>),
+    ResourceProfile(ResourceProfile),
+    ExecutorAdded(ExecutorAdded),
+    ExecutorRemoved(ExecutorRemoved),
+    /// The flag says whether the executor or node is excluded or back in use.
+    Excluded(Exclusion, bool),
+    ExcludedForStage(Exclusion),
+    BlockManagerAdded(BlockManagerAdded),
+    BlockUpdated(BlockUpdated),
+    Unpersist(Unpersist),
+    ProcessAdded(ProcessAdded),
+    MetricsUpdate(MetricsUpdate),
+    StageMetrics(Box<StageMetrics>),
     JobStart(JobStart),
     JobEnd(JobEnd),
-    StageSubmitted(StageEvent),
-    StageCompleted(StageEvent),
-    TaskStart(TaskStart),
+    StageSubmitted(StageSubmitted),
+    StageCompleted(StageCompleted),
+    TaskStart(Box<TaskStart>),
     TaskEnd(Box<TaskEnd>),
 }
 
@@ -30,28 +49,288 @@ pub struct AppStart {
     pub id: Option<String>,
     #[serde(rename = "Timestamp")]
     pub time: i64,
+    #[serde(rename = "User")]
+    pub user: Option<String>,
+    #[serde(rename = "App Attempt ID")]
+    pub attempt: Option<String>,
+    #[serde(rename = "Driver Logs")]
+    pub driver_logs: Option<Text>,
+    #[serde(rename = "Driver Attributes")]
+    pub driver_attributes: Option<Text>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct AppEnd {
     #[serde(rename = "Timestamp")]
     pub time: i64,
+    #[serde(rename = "ExitCode")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EnvironmentUpdate {
+    #[serde(rename = "JVM Information", default)]
+    pub jvm: Text,
+    #[serde(rename = "Spark Properties", default)]
+    pub spark: Text,
+    #[serde(rename = "Hadoop Properties")]
+    pub hadoop: Option<Text>,
+    #[serde(rename = "System Properties", default)]
+    pub system: Text,
+    #[serde(rename = "Metrics Properties")]
+    pub metrics: Option<Text>,
+    #[serde(rename = "Classpath Entries", default)]
+    pub classpath: Text,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResourceProfile {
+    #[serde(rename = "Resource Profile Id")]
+    pub id: i32,
+    #[serde(rename = "Executor Resource Requests", default)]
+    pub executor: BTreeMap<String, ExecutorRequest>,
+    #[serde(rename = "Task Resource Requests", default)]
+    pub task: BTreeMap<String, TaskRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutorRequest {
+    #[serde(rename = "Resource Name")]
+    pub name: String,
+    #[serde(rename = "Amount")]
+    pub amount: i64,
+    #[serde(rename = "Discovery Script", default)]
+    pub discovery_script: String,
+    #[serde(rename = "Vendor", default)]
+    pub vendor: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskRequest {
+    #[serde(rename = "Resource Name")]
+    pub name: String,
+    #[serde(rename = "Amount")]
+    pub amount: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutorAdded {
+    #[serde(rename = "Timestamp")]
+    pub time: i64,
+    #[serde(rename = "Executor ID")]
+    pub id: String,
+    #[serde(rename = "Executor Info")]
+    pub info: ExecutorInfo,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutorInfo {
+    #[serde(rename = "Host")]
+    pub host: String,
+    #[serde(rename = "Total Cores")]
+    pub cores: i32,
+    #[serde(rename = "Log Urls", default)]
+    pub logs: Text,
+    #[serde(rename = "Attributes")]
+    pub attributes: Option<Text>,
+    #[serde(rename = "Resources")]
+    pub resources: Option<BTreeMap<String, Resource>>,
+    #[serde(rename = "Resource Profile Id")]
+    pub profile: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Resource {
+    pub name: String,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExecutorRemoved {
+    #[serde(rename = "Timestamp")]
+    pub time: i64,
+    #[serde(rename = "Executor ID")]
+    pub id: String,
+    #[serde(rename = "Removed Reason")]
+    pub reason: Option<String>,
+}
+
+/// Spark renamed "blacklisted" to "excluded" in 3.1. Both names have the same fields, and the
+/// events for a node have a host in place of an executor.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Exclusion {
+    pub executor_id: Option<String>,
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub stage_id: i32,
+    #[serde(default)]
+    pub stage_attempt_id: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlockManagerId {
+    #[serde(rename = "Executor ID")]
+    pub executor: String,
+    #[serde(rename = "Host")]
+    pub host: String,
+    #[serde(rename = "Port")]
+    pub port: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlockManagerAdded {
+    #[serde(rename = "Block Manager ID")]
+    pub manager: BlockManagerId,
+    #[serde(rename = "Maximum Memory")]
+    pub memory: i64,
+    #[serde(rename = "Timestamp")]
+    pub time: Option<i64>,
+    #[serde(rename = "Maximum Onheap Memory")]
+    pub on_heap: Option<i64>,
+    #[serde(rename = "Maximum Offheap Memory")]
+    pub off_heap: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlockUpdated {
+    #[serde(rename = "Block Updated Info")]
+    pub info: BlockInfo,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlockInfo {
+    #[serde(rename = "Block Manager ID")]
+    pub manager: BlockManagerId,
+    #[serde(rename = "Block ID")]
+    pub block: String,
+    #[serde(rename = "Storage Level")]
+    pub level: StorageLevel,
+    #[serde(rename = "Memory Size")]
+    pub memory: i64,
+    #[serde(rename = "Disk Size")]
+    pub disk: i64,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+pub struct StorageLevel {
+    #[serde(rename = "Use Disk")]
+    pub disk: bool,
+    #[serde(rename = "Use Memory")]
+    pub memory: bool,
+    #[serde(rename = "Use Off Heap", default)]
+    pub off_heap: bool,
+    #[serde(rename = "Deserialized")]
+    pub deserialized: bool,
+    #[serde(rename = "Replication")]
+    pub replication: i32,
+}
+
+impl StorageLevel {
+    pub fn is_valid(&self) -> bool {
+        (self.memory || self.disk) && self.replication > 0
+    }
+
+    pub fn description(&self) -> String {
+        let disk = if self.disk { "Disk " } else { "" };
+        let memory = match (self.memory, self.off_heap) {
+            (true, true) => "Memory (off heap) ",
+            (true, false) => "Memory ",
+            _ => "",
+        };
+        let form = if self.deserialized { "Deserialized" } else { "Serialized" };
+        format!("{disk}{memory}{form} {}x Replicated", self.replication)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Unpersist {
+    #[serde(rename = "RDD ID")]
+    pub rdd: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessAdded {
+    pub time: i64,
+    pub process_id: String,
+    pub info: ProcessInfo,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessInfo {
+    pub host_port: String,
+    pub cores: i32,
+    #[serde(default)]
+    pub log_url_info: Text,
+}
+
+/// Spark leaves the task updates in this event empty when it writes a log, so they are not read.
+#[derive(Debug, Deserialize)]
+pub struct MetricsUpdate {
+    #[serde(rename = "Executor ID")]
+    pub executor: String,
+    #[serde(rename = "Executor Metrics Updated")]
+    pub updates: Option<Vec<StagePeaks>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StagePeaks {
+    #[serde(rename = "Stage ID")]
+    pub stage: i32,
+    #[serde(rename = "Stage Attempt ID")]
+    pub attempt: i32,
+    #[serde(rename = "Executor Metrics", default)]
+    pub metrics: ExecutorMetrics,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StageMetrics {
+    #[serde(rename = "Executor ID")]
+    pub executor: String,
+    #[serde(rename = "Stage ID")]
+    pub stage: i32,
+    #[serde(rename = "Stage Attempt ID")]
+    pub attempt: i32,
+    #[serde(rename = "Executor Metrics", default)]
+    pub metrics: ExecutorMetrics,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Properties {
+    #[serde(rename = "spark.job.description")]
+    pub description: Option<String>,
+    #[serde(rename = "spark.jobGroup.id")]
+    pub group: Option<String>,
+    #[serde(rename = "spark.job.tags")]
+    pub tags: Option<String>,
+    #[serde(rename = "spark.sql.execution.id")]
+    pub sql_execution: Option<String>,
+    #[serde(rename = "spark.scheduler.pool")]
+    pub pool: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct JobStart {
     #[serde(rename = "Job ID")]
-    pub id: u64,
+    pub id: i32,
     #[serde(rename = "Submission Time")]
     pub time: Option<i64>,
-    #[serde(rename = "Stage IDs", default)]
-    pub stages: Vec<u64>,
+    #[serde(rename = "Stage IDs")]
+    pub stage_ids: Vec<i32>,
+    #[serde(rename = "Stage Infos")]
+    pub stages: Option<Vec<StageInfo>>,
+    #[serde(rename = "Properties")]
+    pub properties: Option<Properties>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct JobEnd {
     #[serde(rename = "Job ID")]
-    pub id: u64,
+    pub id: i32,
     #[serde(rename = "Completion Time")]
     pub time: Option<i64>,
     #[serde(rename = "Job Result")]
@@ -65,53 +344,85 @@ pub struct JobResult {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct StageEvent {
+pub struct StageSubmitted {
+    #[serde(rename = "Stage Info")]
+    pub info: StageInfo,
+    #[serde(rename = "Properties")]
+    pub properties: Option<Properties>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StageCompleted {
     #[serde(rename = "Stage Info")]
     pub info: StageInfo,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct StageInfo {
     #[serde(rename = "Stage ID")]
-    pub id: u64,
+    pub id: i32,
     #[serde(rename = "Stage Attempt ID", default)]
-    pub attempt: u64,
+    pub attempt: i32,
     #[serde(rename = "Stage Name")]
     pub name: String,
     #[serde(rename = "Number of Tasks")]
-    pub tasks: u32,
+    pub tasks: i32,
+    #[serde(rename = "RDD Info", default)]
+    pub rdds: Vec<RddInfo>,
+    #[serde(rename = "Details")]
+    pub details: Option<String>,
     #[serde(rename = "Submission Time")]
     pub submitted: Option<i64>,
     #[serde(rename = "Completion Time")]
     pub completed: Option<i64>,
+    #[serde(rename = "Failure Reason")]
+    pub failure: Option<String>,
+    #[serde(rename = "Accumulables", default)]
+    pub accumulables: Accumulables,
+    #[serde(rename = "Shuffle Push Enabled")]
+    pub push_enabled: Option<bool>,
+    #[serde(rename = "Shuffle Push Mergers Count")]
+    pub push_mergers: Option<i32>,
+    #[serde(rename = "Resource Profile Id")]
+    pub profile: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RddInfo {
+    #[serde(rename = "RDD ID")]
+    pub id: i32,
+    #[serde(rename = "Name")]
+    pub name: String,
+    #[serde(rename = "Number of Partitions")]
+    pub partitions: i32,
+    #[serde(rename = "Storage Level")]
+    pub level: StorageLevel,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TaskStart {
     #[serde(rename = "Stage ID")]
-    pub stage: u64,
+    pub stage: i32,
     #[serde(rename = "Stage Attempt ID", default)]
-    pub attempt: u64,
+    pub attempt: i32,
     #[serde(rename = "Task Info")]
-    pub info: StartedTask,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct StartedTask {
-    #[serde(rename = "Task ID")]
-    pub id: i64,
+    pub info: TaskInfo,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TaskEnd {
     #[serde(rename = "Stage ID")]
-    pub stage: u64,
+    pub stage: i32,
     #[serde(rename = "Stage Attempt ID", default)]
-    pub attempt: u64,
+    pub attempt: i32,
+    #[serde(rename = "Task End Reason")]
+    pub reason: Reason,
     #[serde(rename = "Task Info")]
     pub info: TaskInfo,
+    #[serde(rename = "Task Executor Metrics", default)]
+    pub peaks: ExecutorMetrics,
     #[serde(rename = "Task Metrics", default)]
-    pub metrics: Option<TaskMetrics>,
+    pub metrics: Metrics,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,7 +430,7 @@ pub struct TaskInfo {
     #[serde(rename = "Task ID")]
     pub id: i64,
     #[serde(rename = "Index")]
-    pub index: i64,
+    pub index: u32,
     #[serde(rename = "Attempt", default = "unknown_attempt")]
     pub attempt: i64,
     #[serde(rename = "Partition ID", default = "unknown_partition")]
@@ -128,7 +439,7 @@ pub struct TaskInfo {
     pub launch: i64,
     #[serde(rename = "Finish Time")]
     pub finish: i64,
-    #[serde(rename = "Getting Result Time", default)]
+    #[serde(rename = "Getting Result Time")]
     pub getting_result: i64,
     #[serde(rename = "Executor ID")]
     pub executor: String,
@@ -138,10 +449,12 @@ pub struct TaskInfo {
     pub locality: String,
     #[serde(rename = "Speculative", default)]
     pub speculative: bool,
-    #[serde(rename = "Failed", default)]
+    #[serde(rename = "Failed")]
     pub failed: bool,
     #[serde(rename = "Killed", default)]
     pub killed: bool,
+    #[serde(rename = "Accumulables", default)]
+    pub accumulables: Accumulables,
 }
 
 fn unknown_attempt() -> i64 {
@@ -152,64 +465,17 @@ fn unknown_partition() -> i64 {
     -1
 }
 
-macro_rules! metrics {
-    ($name:ident { $($field:ident = $key:literal),* $(,)? }) => {
-        #[derive(Debug, Default, Deserialize)]
-        #[serde(default)]
-        pub struct $name { $(#[serde(rename = $key)] pub $field: i64),* }
-    };
+impl TaskInfo {
+    pub fn status(&self) -> &'static str {
+        match (self.finish != 0, self.failed, self.killed) {
+            (false, _, _) if self.getting_result != 0 => "GET RESULT",
+            (false, _, _) => "RUNNING",
+            (_, true, _) => "FAILED",
+            (_, _, true) => "KILLED",
+            _ => "SUCCESS",
+        }
+    }
 }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct TaskMetrics {
-    #[serde(rename = "Executor Deserialize Time")]
-    pub deserialize_time: i64,
-    #[serde(rename = "Executor Deserialize CPU Time")]
-    pub deserialize_cpu_time: i64,
-    #[serde(rename = "Executor Run Time")]
-    pub run_time: i64,
-    #[serde(rename = "Executor CPU Time")]
-    pub cpu_time: i64,
-    #[serde(rename = "Peak Execution Memory")]
-    pub peak_memory: i64,
-    #[serde(rename = "Result Size")]
-    pub result_size: i64,
-    #[serde(rename = "JVM GC Time")]
-    pub gc_time: i64,
-    #[serde(rename = "Result Serialization Time")]
-    pub serialization_time: i64,
-    #[serde(rename = "Memory Bytes Spilled")]
-    pub memory_spilled: i64,
-    #[serde(rename = "Disk Bytes Spilled")]
-    pub disk_spilled: i64,
-    #[serde(rename = "Shuffle Read Metrics")]
-    pub shuffle_read: ShuffleRead,
-    #[serde(rename = "Shuffle Write Metrics")]
-    pub shuffle_write: ShuffleWrite,
-    #[serde(rename = "Input Metrics")]
-    pub input: Input,
-    #[serde(rename = "Output Metrics")]
-    pub output: Output,
-}
-
-metrics!(ShuffleRead {
-    remote_blocks = "Remote Blocks Fetched",
-    local_blocks = "Local Blocks Fetched",
-    fetch_wait = "Fetch Wait Time",
-    remote_bytes = "Remote Bytes Read",
-    remote_to_disk = "Remote Bytes Read To Disk",
-    local_bytes = "Local Bytes Read",
-    records = "Total Records Read",
-    remote_requests = "Remote Requests Duration",
-});
-metrics!(ShuffleWrite {
-    bytes = "Shuffle Bytes Written",
-    time = "Shuffle Write Time",
-    records = "Shuffle Records Written",
-});
-metrics!(Input { bytes = "Bytes Read", records = "Records Read" });
-metrics!(Output { bytes = "Bytes Written", records = "Records Written" });
 
 #[derive(Deserialize)]
 struct Name {
@@ -217,23 +483,46 @@ struct Name {
     event: String,
 }
 
-/// Returns `None` for events this step ignores. Spark puts the name first, so it is read cheaply.
-pub fn parse(line: &[u8]) -> Result<Option<Event>> {
-    const PREFIX: &[u8] = b"{\"Event\":\"";
+/// Returns `None` for events the replay ignores. Spark puts the name first, so it is read cheaply.
+pub fn parse(line: &str) -> Result<Option<Event>> {
+    const PREFIX: &str = "{\"Event\":\"";
     let name = match line.strip_prefix(PREFIX) {
-        Some(rest) => Cow::Borrowed(rest.split(|&byte| byte == b'"').next().unwrap_or_default()),
-        None => Cow::Owned(serde_json::from_slice::<Name>(line)?.event.into_bytes()),
+        Some(rest) => Cow::Borrowed(rest.split('"').next().unwrap_or_default()),
+        None => Cow::Owned(serde_json::from_str::<Name>(line)?.event),
     };
-    Ok(Some(match &*name {
-        b"SparkListenerLogStart" => Event::LogStart(serde_json::from_slice(line)?),
-        b"SparkListenerApplicationStart" => Event::AppStart(serde_json::from_slice(line)?),
-        b"SparkListenerApplicationEnd" => Event::AppEnd(serde_json::from_slice(line)?),
-        b"SparkListenerJobStart" => Event::JobStart(serde_json::from_slice(line)?),
-        b"SparkListenerJobEnd" => Event::JobEnd(serde_json::from_slice(line)?),
-        b"SparkListenerStageSubmitted" => Event::StageSubmitted(serde_json::from_slice(line)?),
-        b"SparkListenerStageCompleted" => Event::StageCompleted(serde_json::from_slice(line)?),
-        b"SparkListenerTaskStart" => Event::TaskStart(serde_json::from_slice(line)?),
-        b"SparkListenerTaskEnd" => Event::TaskEnd(serde_json::from_slice(line)?),
+    // Newer events have the full class name.
+    let name = name.strip_prefix("org.apache.spark.scheduler.").unwrap_or(&name);
+    let Some(name) = name.strip_prefix("SparkListener") else { return Ok(None) };
+    Ok(Some(match name {
+        "TaskStart" => Event::TaskStart(serde_json::from_str(line)?),
+        "TaskEnd" => Event::TaskEnd(serde_json::from_str(line)?),
+        "LogStart" => Event::LogStart(serde_json::from_str(line)?),
+        "ApplicationStart" => Event::AppStart(serde_json::from_str(line)?),
+        "ApplicationEnd" => Event::AppEnd(serde_json::from_str(line)?),
+        "EnvironmentUpdate" => Event::Environment(serde_json::from_str(line)?),
+        "ResourceProfileAdded" => Event::ResourceProfile(serde_json::from_str(line)?),
+        "ExecutorAdded" => Event::ExecutorAdded(serde_json::from_str(line)?),
+        "ExecutorRemoved" => Event::ExecutorRemoved(serde_json::from_str(line)?),
+        "ExecutorBlacklisted" | "ExecutorExcluded" | "NodeBlacklisted" | "NodeExcluded" => {
+            Event::Excluded(serde_json::from_str(line)?, true)
+        }
+        "ExecutorUnblacklisted" | "ExecutorUnexcluded" | "NodeUnblacklisted" | "NodeUnexcluded" => {
+            Event::Excluded(serde_json::from_str(line)?, false)
+        }
+        "ExecutorBlacklistedForStage"
+        | "ExecutorExcludedForStage"
+        | "NodeBlacklistedForStage"
+        | "NodeExcludedForStage" => Event::ExcludedForStage(serde_json::from_str(line)?),
+        "BlockManagerAdded" => Event::BlockManagerAdded(serde_json::from_str(line)?),
+        "BlockUpdated" => Event::BlockUpdated(serde_json::from_str(line)?),
+        "UnpersistRDD" => Event::Unpersist(serde_json::from_str(line)?),
+        "MiscellaneousProcessAdded" => Event::ProcessAdded(serde_json::from_str(line)?),
+        "ExecutorMetricsUpdate" => Event::MetricsUpdate(serde_json::from_str(line)?),
+        "StageExecutorMetrics" => Event::StageMetrics(serde_json::from_str(line)?),
+        "JobStart" => Event::JobStart(serde_json::from_str(line)?),
+        "JobEnd" => Event::JobEnd(serde_json::from_str(line)?),
+        "StageSubmitted" => Event::StageSubmitted(serde_json::from_str(line)?),
+        "StageCompleted" => Event::StageCompleted(serde_json::from_str(line)?),
         _ => return Ok(None),
     }))
 }

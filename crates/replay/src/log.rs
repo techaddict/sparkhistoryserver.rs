@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 /// The log's files in write order. A rolling log is a folder of `events_<n>_<app>` files.
 pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -28,6 +29,13 @@ pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
         ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
     }
     Ok(parts.into_iter().map(|(_, path)| path).collect())
+}
+
+/// When the log last changed, in milliseconds since 1970.
+pub fn modified(files: &[PathBuf]) -> Result<i64> {
+    let last = files.last().context("the log has no files")?;
+    let time = std::fs::metadata(last)?.modified()?;
+    Ok(time.duration_since(UNIX_EPOCH)?.as_millis() as i64)
 }
 
 pub fn open(path: &Path) -> Result<Box<dyn Read + Send>> {
