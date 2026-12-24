@@ -1,0 +1,77 @@
+{"Event":"SparkListenerLogStart","Spark Version":"4.3.0"}
+{"Event":"SparkListenerApplicationStart","App Name":"thrift","App ID":"local-thrift","Timestamp":100,"User":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.0","sessionId":"s0","userName":"u0","startTime":110}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.1","sessionId":"s1","userName":"u1","startTime":111}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.2","sessionId":"s2","userName":"u0","startTime":112}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.3","sessionId":"s3","userName":"u1","startTime":113}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.4","sessionId":"s4","userName":"u0","startTime":114}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionCreated","ip":"10.0.0.5","sessionId":"s5","userName":"u1","startTime":115}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o0","sessionId":"s0","statement":"select 0","groupId":"g0","startTime":120,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o0","executionPlan":"plan 0"}
+{"Event":"SparkListenerJobStart","Job ID":0,"Submission Time":200,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g0"}}
+{"Event":"SparkListenerJobEnd","Job ID":0,"Completion Time":300,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationFinish","id":"o0","finishTime":150}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o0","closeTime":160}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o1","sessionId":"s1","statement":"select 1","groupId":"g1","startTime":121,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o1","executionPlan":"plan 1"}
+{"Event":"SparkListenerJobStart","Job ID":1,"Submission Time":201,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g1"}}
+{"Event":"SparkListenerJobEnd","Job ID":1,"Completion Time":301,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationFinish","id":"o1","finishTime":149}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o1","closeTime":161}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o2","sessionId":"s2","statement":"select 2","groupId":"g2","startTime":122,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o2","executionPlan":"plan 2"}
+{"Event":"SparkListenerJobStart","Job ID":2,"Submission Time":202,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g2"}}
+{"Event":"SparkListenerJobEnd","Job ID":2,"Completion Time":302,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationError","id":"o2","errorMsg":"bad","errorTrace":"tr","finishTime":140}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o2","closeTime":162}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o3","sessionId":"s3","statement":"select 3","groupId":"g3","startTime":123,"userName":"u"}
+{"Event":"SparkListenerJobStart","Job ID":3,"Submission Time":203,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g3"}}
+{"Event":"SparkListenerJobEnd","Job ID":3,"Completion Time":303,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationCanceled","id":"o3","finishTime":141}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o3","closeTime":163}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o4","sessionId":"s4","statement":"select 4","groupId":"g4","startTime":124,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o4","executionPlan":"plan 4"}
+{"Event":"SparkListenerJobStart","Job ID":4,"Submission Time":204,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g4"}}
+{"Event":"SparkListenerJobEnd","Job ID":4,"Completion Time":304,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationTimeout","id":"o4","finishTime":142}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o4","closeTime":164}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o5","sessionId":"s5","statement":"select 5","groupId":"g5","startTime":125,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o5","executionPlan":"plan 5"}
+{"Event":"SparkListenerJobStart","Job ID":5,"Submission Time":205,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g5"}}
+{"Event":"SparkListenerJobEnd","Job ID":5,"Completion Time":305,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationFinish","id":"o5","finishTime":145}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o6","sessionId":"s0","statement":"select 6","groupId":"g6","startTime":126,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o6","executionPlan":"plan 6"}
+{"Event":"SparkListenerJobStart","Job ID":6,"Submission Time":206,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g6"}}
+{"Event":"SparkListenerJobEnd","Job ID":6,"Completion Time":306,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationFinish","id":"o6","finishTime":144}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o6","closeTime":166}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o7","sessionId":"s1","statement":"select 7","groupId":"g7","startTime":127,"userName":"u"}
+{"Event":"SparkListenerJobStart","Job ID":7,"Submission Time":207,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g7"}}
+{"Event":"SparkListenerJobEnd","Job ID":7,"Completion Time":307,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationFinish","id":"o7","finishTime":143}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o7","closeTime":167}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationStart","id":"o8","sessionId":"s2","statement":"select 8","groupId":"g8","startTime":128,"userName":"u"}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationParsed","id":"o8","executionPlan":"plan 8"}
+{"Event":"SparkListenerJobStart","Job ID":8,"Submission Time":208,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g8"}}
+{"Event":"SparkListenerJobEnd","Job ID":8,"Completion Time":308,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerOperationClosed","id":"o8","closeTime":168}
+{"Event":"SparkListenerJobStart","Job ID":20,"Submission Time":220,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g1"}}
+{"Event":"SparkListenerJobEnd","Job ID":20,"Completion Time":320,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"SparkListenerJobStart","Job ID":21,"Submission Time":221,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"g5"}}
+{"Event":"SparkListenerJobEnd","Job ID":21,"Completion Time":321,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"SparkListenerJobStart","Job ID":22,"Submission Time":222,"Stage Infos":[],"Stage IDs":[],"Properties":{"spark.jobGroup.id":"nope"}}
+{"Event":"SparkListenerJobEnd","Job ID":22,"Completion Time":322,"Job Result":{"Result":"JobSucceeded"}}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionClosed","sessionId":"s4","finishTime":196}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionClosed","sessionId":"s1","finishTime":199}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionClosed","sessionId":"s0","finishTime":200}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionClosed","sessionId":"s2","finishTime":198}
+{"Event":"org.apache.spark.sql.hive.thriftserver.ui.SparkListenerThriftServerSessionClosed","sessionId":"zz","finishTime":2}
+{"Event":"SparkListenerBlockManagerAdded","Block Manager ID":{"Executor ID":"0","Host":"h","Port":7000},"Maximum Memory":100,"Timestamp":101}
+{"Event":"SparkListenerBlockManagerAdded","Block Manager ID":{"Executor ID":"1","Host":"h","Port":7001},"Maximum Memory":100,"Timestamp":101}
+{"Event":"SparkListenerBlockManagerAdded","Block Manager ID":{"Executor ID":"2","Host":"h","Port":7002},"Maximum Memory":100,"Timestamp":101}
+{"Event":"SparkListenerBlockUpdated","Block Updated Info":{"Block Manager ID":{"Executor ID":"1","Host":"h","Port":7001},"Block ID":"input-0-5","Storage Level":{"Use Disk":false,"Use Memory":true,"Use Off Heap":false,"Deserialized":false,"Replication":1},"Memory Size":10,"Disk Size":0}}
+{"Event":"SparkListenerBlockUpdated","Block Updated Info":{"Block Manager ID":{"Executor ID":"2","Host":"h","Port":7001},"Block ID":"input-0-5","Storage Level":{"Use Disk":true,"Use Memory":false,"Use Off Heap":false,"Deserialized":false,"Replication":2},"Memory Size":0,"Disk Size":12}}
+{"Event":"SparkListenerBlockUpdated","Block Updated Info":{"Block Manager ID":{"Executor ID":"1","Host":"h","Port":7001},"Block ID":"input-0-6","Storage Level":{"Use Disk":false,"Use Memory":true,"Use Off Heap":false,"Deserialized":false,"Replication":1},"Memory Size":10,"Disk Size":0}}
+{"Event":"SparkListenerBlockUpdated","Block Updated Info":{"Block Manager ID":{"Executor ID":"1","Host":"h","Port":7001},"Block ID":"input-0-6","Storage Level":{"Use Disk":false,"Use Memory":false,"Use Off Heap":false,"Deserialized":false,"Replication":1},"Memory Size":0,"Disk Size":0}}
+{"Event":"SparkListenerApplicationEnd","Timestamp":900}
