@@ -24,6 +24,9 @@ def main(source, target):
     ends = events("TaskEnd")
     stage = Counter(STAGE_ID.search(line)[1] for line in ends).most_common(1)[0][0]
     start = next(line for line in events("TaskStart") if STAGE_ID.search(line)[1] == stage)
+    submitted = next(
+        line for line in events("StageSubmitted") if STAGE_ID.search(line)[1] == stage
+    )
     done = next(line for line in events("StageCompleted") if STAGE_ID.search(line)[1] == stage)
 
     with open(target, "wb") as raw, zstandard.ZstdCompressor().stream_writer(raw) as out:
@@ -33,6 +36,7 @@ def main(source, target):
 
         for line in events("LogStart") + events("ApplicationStart"):
             write(line)
+        write(submitted)
         for task in range(TASKS):
             ids = f'"Task ID":{task},"Index":{task}'
             write(TASK_IDS.sub(ids, start, count=1))

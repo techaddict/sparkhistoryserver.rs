@@ -29,36 +29,53 @@ cargo build --release
 ./target/release/shs bench /tmp/shs-out-wide
 ```
 
+Time a request over HTTP:
+
+```bash
+mkdir /tmp/shs-wide-logs && cp /tmp/shs-wide.zstd /tmp/shs-wide-logs/
+./target/release/shs serve /tmp/shs-wide-logs /tmp/shs-store 127.0.0.1:18081
+```
+
+The wide log keeps the number of the stage that it was made from. In another terminal, find that number as `stageId`, then use it in place of `<id>`:
+
+```bash
+api=http://127.0.0.1:18081/api/v1/applications/app-bigbench-0001
+curl -s $api/stages
+curl -s -o /dev/null -w '%{time_total}\n' "$api/stages/<id>/0/taskList?sortBy=-runtime&length=20"
+```
+
 ## Results
 
-Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 15 GB of memory and nothing else running. Every target was met.
+Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 16 GB of memory and nothing else running. Every target was met.
 
 | Measure | Target | Result |
 | --- | --- | --- |
-| Convert 33.91 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 28.0 to 31.0 s |
-| Stored size | no larger than the zstd log, 779.0 MB | 123.1 MB |
-| Open the large job (index and summary) | under 500 ms | 0.4 to 0.6 ms cached, 0.7 to 1.2 ms cold |
-| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 23.0 to 23.4 ms cached, 23.3 to 24.5 ms cold |
+| Convert 33.91 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 38.4 to 40.1 s |
+| Stored size | no larger than the zstd log, 779.0 MB | 123.7 MB |
+| Open the large job (index and summary) | under 500 ms | 2.9 to 4.6 ms cached, 3.4 to 5.2 ms cold |
+| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 25.3 to 35.8 ms cached, 29.8 to 33.5 ms cold |
+| The same stage as an HTTP request for one sorted page of 20 tasks | under 200 ms | 31.7 to 36.5 ms |
 
 What each command printed:
 
 | Command | Output |
 | --- | --- |
-| Convert the large log | 5,408,640 tasks, 10,820,567 events, 33.91 GB of JSON; 29.1, 28.0 and 31.0 s with the log cached, 28.3 s cold; `app.shs` is 123.1 MB |
-| Bench the large job | open: 0.4 to 0.6 ms cached, 0.7 to 1.2 ms cold (1,080 stages); sorted page of 10,000 tasks: 2.6 to 2.8 ms cached, 2.9 to 3.4 ms cold |
-| Convert the wide log | 100,000 tasks, 200,003 events, 0.63 GB of JSON; 0.6 s; `app.shs` is 2.3 MB |
-| Bench the wide job | open: 0.1 ms cached, 0.3 to 0.5 ms cold (1 stage); sorted page of 100,000 tasks: 23.0 to 23.4 ms cached, 23.3 to 24.5 ms cold |
+| Convert the large log | 5,408,640 tasks, 10,820,571 events, 33.91 GB of JSON; 40.1, 38.4 and 39.9 s; `app.shs` is 123.7 MB |
+| Bench the large job | open: 2.9 to 4.6 ms cached, 3.4 to 5.2 ms cold (1,080 stages); sorted page of 10,000 tasks: 2.8 to 4.0 ms cached, 3.1 to 3.8 ms cold |
+| Convert the wide log | 100,000 tasks, 200,004 events, 0.63 GB of JSON; 0.9 s; `app.shs` is 2.3 MB |
+| Bench the wide job | open: 0.2 to 0.3 ms cached, 0.5 to 0.9 ms cold (1 stage); sorted page of 100,000 tasks: 25.3 to 35.8 ms cached, 29.8 to 33.5 ms cold |
 
 | Conversion | Peak memory | Processor time |
 | --- | --- | --- |
-| Large log, 4 runs | 80 to 83 MB | 69 to 79 s |
-| Wide log, 1 run | 118 MB | 1.4 s |
+| Large log, 3 runs | 88 to 90 MB | 119 to 124 s |
+| Wide log, 1 run | 113 MB | 2 s |
 
 How these were measured:
 
-- Each `bench` command ran five times cached and five times cold. The large log was converted four times, the wide log once. Later runs on this machine took 27 to 33 s.
+- Each `bench` command ran five times cached and five times cold. The large log was converted three times and the wide log once, with the logs cached.
 - Cold means the file was dropped from the system's cache first, with `os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)` after a sync. We checked that none of it was left in the cache. The machine under the virtual machine may still have had it cached.
-- Peak memory is `ru_maxrss` from Python's `resource.getrusage(resource.RUSAGE_CHILDREN)`, with `convert` run as a child process. Processor time is user plus system time from the same call.
+- The HTTP request ran five times, with `curl` on the same machine and the file cached. The time is curl's `time_total`.
+- Peak memory is `ru_maxrss` from Python's `resource.getrusage(resource.RUSAGE_CHILDREN)`, with `convert` run as a child process. Processor time is `ru_utime` from the same call, so it leaves out system time.
 
 ## Spark baseline
 
@@ -75,8 +92,9 @@ Spark's saved copy takes 1,660 MB. Once the job is open, its pages take up to 0.
 
 ## How to read the numbers
 
-- "Events" counts only the kinds this step uses, so it is lower than the number of lines in the log.
-- The converter does less than Spark here. SQL plans, per-operator metrics, executors and the environment come in plan 2, and will add time and size.
-- It used 69 to 79 s of processor time across several cores, so part of the gain over Spark is parallel work.
-- The read times leave out HTTP and page building.
+- "Events" counts only the kinds that the converter uses, so it is lower than the number of lines in the log.
+- Executors, storage and the environment are now included. The converter still does less than Spark, because SQL plans and metrics by operator come in plan 3. They will add time and size.
+- Several cores read the log in parallel, but the events are applied one after another, in log order. That now takes part of the time.
+- The conversion used about 120 s of processor time across several cores, so part of the gain over Spark is parallel work.
+- The `bench` times leave out HTTP and building the answer. The HTTP request includes both. There are no web pages to time yet.
 - The logs repeat one small job. Real logs may compress less well, which also makes reading slower.
