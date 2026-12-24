@@ -1,0 +1,19 @@
+[package]
+name = "shs-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+form_urlencoded.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shs-format = { path = "../format" }
+shs-replay = { path = "../replay" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

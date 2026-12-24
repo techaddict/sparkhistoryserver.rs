@@ -1,0 +1,71 @@
+//! Spark's REST API over history files. `get` answers a request without any network, so tests can
+//! call it directly.
+mod app;
+mod dates;
+pub mod library;
+mod quantiles;
+mod query;
+mod response;
+mod stages;
+mod tasks;
+
+use library::Library;
+use query::Query;
+pub use response::Response;
+use response::{Reply, json, not_found};
+use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The Spark version whose API this is: branch-4.4 at 972cdf7a.
+const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
+
+#[derive(Serialize)]
+struct Version {
+    spark: &'static str,
+}
+
+/// `path` starts after the host, such as `/api/v1/applications`.
+pub fn get(library: &Library, path: &str, query: &str) -> Response {
+    let query = Query::parse(query);
+    route(library, path, &query).unwrap_or_else(Response::from)
+}
+
+fn route(library: &Library, path: &str, query: &Query) -> Reply {
+    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let ["api", "v1", rest @ ..] = &segments[..] else { return Err(not_found("")) };
+    match rest {
+        ["version"] => json(&Version { spark: SPARK_VERSION }),
+        ["applications"] => library.list(query),
+        ["applications", id] => library.one(id),
+        ["applications", id, tail @ ..] => {
+            // An attempt ID comes before the page's name, and no page has a name like an ID.
+            let (attempt, page) = match PAGES.contains(&tail[0]) {
+                true => (None, tail),
+                false => (Some(tail[0]), &tail[1..]),
+            };
+            if let (Some(attempt), []) = (attempt, page) {
+                return library.one_attempt(id, attempt);
+            }
+            let app = library.attempt(id, attempt).ok_or_else(|| app::no_such_app(id, attempt))?;
+            app::handle(app, page, path, query)
+        }
+        _ => Err(not_found("")),
+    }
+}
+
+const PAGES: [&str; 9] = [
+    "jobs",
+    "stages",
+    "executors",
+    "allexecutors",
+    "allmiscellaneousprocess",
+    "storage",
+    "environment",
+    "holdstatus",
+    "threads",
+];
+
+/// Milliseconds since 1970.
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}

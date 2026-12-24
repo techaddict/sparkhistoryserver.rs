@@ -1,0 +1,175 @@
+//! The applications in a folder of event logs, and the history files made from them.
+use crate::app::OpenApp;
+use crate::dates;
+use crate::query::Query;
+use crate::response::{Failure, Reply, bad_request, json, not_found};
+use anyhow::{Context, Result};
+use serde::Serialize;
+use shs_format::json::date;
+use shs_format::proto::App;
+use shs_replay::{convert::convert, log};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub struct Library {
+    /// By application ID. The newest attempt is first.
+    apps: BTreeMap<String, Vec<OpenApp>>,
+    log_dir: String,
+}
+
+impl Library {
+    /// Converts the logs that are new or changed since the last time, then opens all of them.
+    /// A log that can't be read is skipped, and `report` is told why.
+    pub fn open(logs: &Path, store: &Path, mut report: impl FnMut(&str)) -> Result<Self> {
+        let mut apps: BTreeMap<String, Vec<OpenApp>> = BTreeMap::new();
+        let entries =
+            std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            names.push(entry?.file_name());
+        }
+        names.sort();
+        for name in names {
+            if name.to_string_lossy().starts_with(['.', '_']) {
+                continue; // Spark skips hidden files too
+            }
+            match open_one(&logs.join(&name), &store.join(&name)) {
+                Ok(app) => {
+                    let attempts = apps.entry(app.info.id.clone()).or_default();
+                    attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
+                    attempts.push(app);
+                }
+                Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
+            }
+        }
+        for attempts in apps.values_mut() {
+            attempts.sort_by_key(|app| Reverse(app.info.start_time));
+        }
+        let log_dir = std::fs::canonicalize(logs)?.display().to_string();
+        Ok(Self { apps, log_dir })
+    }
+
+    /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
+    pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
+        self.apps.get(id)?.iter().find(|app| app.attempt() == attempt)
+    }
+
+    pub fn len(&self) -> usize {
+        self.apps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.apps.is_empty()
+    }
+
+    pub fn list(&self, query: &Query) -> Reply {
+        let statuses = query.choices("status", &["COMPLETED", "RUNNING"])?;
+        let started = (day(query, "minDate", "2010-01-01")?, day(query, "maxDate", "3000-01-01")?);
+        let ended =
+            (day(query, "minEndDate", "2010-01-01")?, day(query, "maxEndDate", "3000-01-01")?);
+        let limit: Option<i32> = query.number("limit")?;
+        let mut apps: Vec<_> = self.apps.iter().collect();
+        apps.sort_by_key(|(id, attempts)| Reverse((attempts[0].info.end_time, *id)));
+        let shown = apps.into_iter().filter(|(_, attempts)| {
+            let running = !attempts[0].info.completed;
+            let status = if running { "RUNNING" } else { "COMPLETED" };
+            (statuses.is_empty() || statuses.contains(&status))
+                && attempts.iter().any(|app| {
+                    let end_fits = match running {
+                        true => ended.1 > crate::now(),
+                        false => (ended.0..=ended.1).contains(&app.info.end_time),
+                    };
+                    (started.0..=started.1).contains(&app.info.start_time) && end_fits
+                })
+        });
+        let limit = limit.map_or(usize::MAX, |limit| limit.max(0) as usize);
+        json(&shown.take(limit).map(|(_, attempts)| self.view(attempts)).collect::<Vec<_>>())
+    }
+
+    pub fn one(&self, id: &str) -> Reply {
+        let attempts = self.apps.get(id);
+        json(&self.view(attempts.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
+    }
+
+    pub fn one_attempt(&self, id: &str, attempt: &str) -> Reply {
+        let app = self.attempt(id, Some(attempt));
+        let app = app.ok_or_else(|| not_found(format!("unknown app {id}, attempt {attempt}")))?;
+        json(&self.attempt_view(&app.info))
+    }
+
+    fn view<'a>(&'a self, attempts: &'a [OpenApp]) -> AppView<'a> {
+        let first = &attempts[0].info;
+        AppView {
+            id: &first.id,
+            name: &first.name,
+            attempts: attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
+        }
+    }
+
+    fn attempt_view<'a>(&'a self, app: &'a App) -> AttemptView<'a> {
+        AttemptView {
+            attempt_id: app.attempt_id.as_deref(),
+            start_time: app.start_time,
+            end_time: app.end_time,
+            last_updated: app.last_updated,
+            duration: app.duration,
+            spark_user: &app.spark_user,
+            completed: app.completed,
+            app_spark_version: &app.app_spark_version,
+            exit_code: app.exit_code,
+            log_source_name: &self.log_dir,
+            log_source_full_path: &self.log_dir,
+            start_time_epoch: app.start_time,
+            end_time_epoch: app.end_time,
+            last_updated_epoch: app.last_updated,
+        }
+    }
+}
+
+fn open_one(log_path: &Path, dir: &Path) -> Result<OpenApp> {
+    let modified = log::modified(&log::files(log_path)?)?;
+    if let Ok(app) = OpenApp::open(dir)
+        && app.info.last_updated == modified
+    {
+        return Ok(app);
+    }
+    convert(log_path, dir)?;
+    OpenApp::open(dir)
+}
+
+fn day(query: &Query, name: &str, default: &str) -> Result<i64, Failure> {
+    let text = query.first(name).unwrap_or(default);
+    dates::parse(text).ok_or_else(|| bad_request(format!("Couldn't parse date: {text}")))
+}
+
+#[derive(Serialize)]
+struct AppView<'a> {
+    id: &'a str,
+    name: &'a str,
+    attempts: Vec<AttemptView<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AttemptView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt_id: Option<&'a str>,
+    #[serde(serialize_with = "date")]
+    start_time: i64,
+    #[serde(serialize_with = "date")]
+    end_time: i64,
+    #[serde(serialize_with = "date")]
+    last_updated: i64,
+    duration: i64,
+    spark_user: &'a str,
+    completed: bool,
+    app_spark_version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i32>,
+    log_source_name: &'a str,
+    log_source_full_path: &'a str,
+    start_time_epoch: i64,
+    end_time_epoch: i64,
+    last_updated_epoch: i64,
+}
