@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-prost.workspace = true
+shs-api = { path = "../api" }
 shs-format = { path = "../format" }
 shs-replay = { path = "../replay" }
+tokio.workspace = true
