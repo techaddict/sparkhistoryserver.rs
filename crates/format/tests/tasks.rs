@@ -67,3 +67,13 @@ fn merged_rows_are_sorted_together() {
     let values: Vec<_> = codes.iter().map(|&code| dict[code as usize].as_str()).collect();
     assert_eq!(values, ["a", "c", "b", "b"]);
 }
+
+#[test]
+fn merging_uneven_or_missing_columns_is_an_error() {
+    let ints = |id, values: &[i64]| (id, Column::Int(values.to_vec()));
+    let old = encode(2, &[ints(1, &[1, 4]), ints(2, &[10, 40])]).unwrap();
+    let old = TaskBlock::parse(old).unwrap();
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5])], 1).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5, 6, 7])], 1).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2])], 1).is_err());
+}

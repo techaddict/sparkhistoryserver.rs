@@ -12,9 +12,16 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+#[derive(Default)]
+struct Application {
+    name: String,
+    /// The newest is first.
+    attempts: Vec<OpenApp>,
+}
+
 pub struct Library {
-    /// By application ID. The newest attempt is first.
-    apps: BTreeMap<String, Vec<OpenApp>>,
+    /// By application ID.
+    apps: BTreeMap<String, Application>,
     log_dir: String,
 }
 
@@ -22,29 +29,34 @@ impl Library {
     /// Converts the logs that are new or changed since the last time, then opens all of them.
     /// A log that can't be read is skipped, and `report` is told why.
     pub fn open(logs: &Path, store: &Path, mut report: impl FnMut(&str)) -> Result<Self> {
-        let mut apps: BTreeMap<String, Vec<OpenApp>> = BTreeMap::new();
+        let mut apps: BTreeMap<String, Application> = BTreeMap::new();
         let entries =
             std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
-        let mut names = Vec::new();
+        let mut found = Vec::new();
         for entry in entries {
-            names.push(entry?.file_name());
-        }
-        names.sort();
-        for name in names {
+            let name = entry?.file_name();
             if name.to_string_lossy().starts_with(['.', '_']) {
                 continue; // Spark skips hidden files too
             }
-            match open_one(&logs.join(&name), &store.join(&name)) {
-                Ok(app) => {
-                    let attempts = apps.entry(app.info.id.clone()).or_default();
-                    attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
-                    attempts.push(app);
-                }
+            match log::files(&logs.join(&name)).and_then(|files| log::modified(&files)) {
+                Ok(modified) => found.push((Reverse(modified), name)),
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
         }
-        for attempts in apps.values_mut() {
-            attempts.sort_by_key(|app| Reverse(app.info.start_time));
+        // Spark starts with the newest log. When two have the same attempt, the last one stays, and
+        // the last one also gives the application its name.
+        found.sort();
+        for (Reverse(modified), name) in found {
+            match open_one(&logs.join(&name), &store.join(&name), modified) {
+                Ok(app) => {
+                    let entry = apps.entry(app.info.id.clone()).or_default();
+                    entry.name = app.info.name.clone();
+                    entry.attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
+                    entry.attempts.insert(0, app);
+                    entry.attempts.sort_by_key(|app| Reverse(app.info.start_time));
+                }
+                Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
+            }
         }
         let log_dir = std::fs::canonicalize(logs)?.display().to_string();
         Ok(Self { apps, log_dir })
@@ -52,7 +64,7 @@ impl Library {
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
     pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
-        self.apps.get(id)?.iter().find(|app| app.attempt() == attempt)
+        self.apps.get(id)?.attempts.iter().find(|app| app.attempt() == attempt)
     }
 
     pub fn len(&self) -> usize {
@@ -70,8 +82,9 @@ impl Library {
             (day(query, "minEndDate", "2010-01-01")?, day(query, "maxEndDate", "3000-01-01")?);
         let limit: Option<i32> = query.number("limit")?;
         let mut apps: Vec<_> = self.apps.iter().collect();
-        apps.sort_by_key(|(id, attempts)| Reverse((attempts[0].info.end_time, *id)));
-        let shown = apps.into_iter().filter(|(_, attempts)| {
+        apps.sort_by_key(|(id, app)| Reverse((app.attempts[0].info.end_time, *id)));
+        let shown = apps.into_iter().filter(|(_, app)| {
+            let attempts = &app.attempts;
             let running = !attempts[0].info.completed;
             let status = if running { "RUNNING" } else { "COMPLETED" };
             (statuses.is_empty() || statuses.contains(&status))
@@ -84,12 +97,12 @@ impl Library {
                 })
         });
         let limit = limit.map_or(usize::MAX, |limit| limit.max(0) as usize);
-        json(&shown.take(limit).map(|(_, attempts)| self.view(attempts)).collect::<Vec<_>>())
+        json(&shown.take(limit).map(|(_, app)| self.view(app)).collect::<Vec<_>>())
     }
 
     pub fn one(&self, id: &str) -> Reply {
-        let attempts = self.apps.get(id);
-        json(&self.view(attempts.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
+        let app = self.apps.get(id);
+        json(&self.view(app.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
     }
 
     pub fn one_attempt(&self, id: &str, attempt: &str) -> Reply {
@@ -98,12 +111,11 @@ impl Library {
         json(&self.attempt_view(&app.info))
     }
 
-    fn view<'a>(&'a self, attempts: &'a [OpenApp]) -> AppView<'a> {
-        let first = &attempts[0].info;
+    fn view<'a>(&'a self, app: &'a Application) -> AppView<'a> {
         AppView {
-            id: &first.id,
-            name: &first.name,
-            attempts: attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
+            id: &app.attempts[0].info.id,
+            name: &app.name,
+            attempts: app.attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
         }
     }
 
@@ -127,10 +139,9 @@ impl Library {
     }
 }
 
-fn open_one(log_path: &Path, dir: &Path) -> Result<OpenApp> {
-    let modified = log::modified(&log::files(log_path)?)?;
+fn open_one(log_path: &Path, dir: &Path, modified: i64) -> Result<OpenApp> {
     if let Ok(app) = OpenApp::open(dir)
-        && app.info.last_updated == modified
+        && app.info.log_modified == modified
     {
         return Ok(app);
     }
@@ -139,7 +150,7 @@ fn open_one(log_path: &Path, dir: &Path) -> Result<OpenApp> {
 }
 
 fn day(query: &Query, name: &str, default: &str) -> Result<i64, Failure> {
-    let text = query.first(name).unwrap_or(default);
+    let text = query.given(name).unwrap_or(default);
     dates::parse(text).ok_or_else(|| bad_request(format!("Couldn't parse date: {text}")))
 }
 

@@ -143,7 +143,8 @@ impl Reason {
             Some(id) => format!("BlockManagerId({}, {}, {}, None)", id.executor, id.host, id.port),
             None => "null".into(),
         };
-        let index = self.map_index.map_or("Unknown".into(), |index| index.to_string());
+        let index = self.map_index.filter(|&index| index != i64::from(i32::MIN));
+        let index = index.map_or("Unknown".into(), |index| index.to_string());
         format!(
             "FetchFailed({address}, shuffleId={}, mapIndex={index}, mapId={}, reduceId={}, message=\n{}\n)",
             self.shuffle,

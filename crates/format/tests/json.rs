@@ -18,5 +18,41 @@ fn peaks_are_listed_by_name() {
     let peaks = Some(PeakMetrics { values });
     let summary = ExecutorStageSummary { peak_memory_metrics: peaks, ..Default::default() };
     let json = serde_json::to_value(&summary).unwrap();
-    assert_eq!(json["peakMemoryMetrics"]["JVMHeapMemory"], 7);
+    let peaks = json["peakMemoryMetrics"].as_object().unwrap();
+    assert_eq!(peaks["JVMHeapMemory"], 7);
+    let mut names: Vec<_> = peaks.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, NAMES);
+}
+
+/// Sorted, from Spark's `ExecutorMetricType`.
+const NAMES: [&str; 23] = [
+    "ConcurrentGCCount",
+    "ConcurrentGCTime",
+    "DirectPoolMemory",
+    "JVMHeapMemory",
+    "JVMOffHeapMemory",
+    "MajorGCCount",
+    "MajorGCTime",
+    "MappedPoolMemory",
+    "MinorGCCount",
+    "MinorGCTime",
+    "OffHeapExecutionMemory",
+    "OffHeapStorageMemory",
+    "OffHeapUnifiedMemory",
+    "OnHeapExecutionMemory",
+    "OnHeapStorageMemory",
+    "OnHeapUnifiedMemory",
+    "ProcessTreeJVMRSSMemory",
+    "ProcessTreeJVMVMemory",
+    "ProcessTreeOtherRSSMemory",
+    "ProcessTreeOtherVMemory",
+    "ProcessTreePythonRSSMemory",
+    "ProcessTreePythonVMemory",
+    "TotalGCTime",
+];
+
+#[test]
+fn a_time_that_is_not_known_yet_is_just_before_1970() {
+    assert_eq!(shs_format::json::format_date(-1), "1969-12-31T23:59:59.999GMT");
 }

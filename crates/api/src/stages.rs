@@ -2,7 +2,7 @@
 use crate::app::OpenApp;
 use crate::quantiles::{self, Double, Doubles, doubles, pick};
 use crate::query::Query;
-use crate::response::{Failure, Reply, json, not_found};
+use crate::response::{Failure, Reply, json, json_text, not_found};
 use crate::tasks::{Logs, STATUSES, Sort, TaskSummary, Tasks, TasksById};
 use serde::Serialize;
 use shs_format::peaks;
@@ -67,9 +67,7 @@ pub fn list(app: &OpenApp, query: &Query) -> Reply {
     if options.details && !options.task_statuses.is_empty() {
         stages.retain(|stage| options.task_statuses.iter().any(|status| has_task(stage, status)));
     }
-    let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?)
+    write_list(app, &stages, &options)
 }
 
 fn has_task(stage: &StageData, status: &str) -> bool {
@@ -94,9 +92,7 @@ pub fn attempts(app: &OpenApp, id: i32, query: &Query) -> Reply {
     if stages.is_empty() {
         return Err(not_found(format!("unknown stage: {id}")));
     }
-    let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?)
+    write_list(app, &stages, &options)
 }
 
 pub fn attempt(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
@@ -113,60 +109,62 @@ pub fn attempt(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
             }
         }));
     }
+    let mut body = Vec::new();
+    write_stage(app, &stages[0], &options, &app.executor_logs()?, &mut body)?;
+    Ok(json_text(body))
+}
+
+/// One stage at a time, because all tasks of an application can be a lot to hold.
+fn write_list(app: &OpenApp, stages: &[StageData], options: &Options) -> Reply {
     let logs = app.executor_logs()?;
-    let blocks = read_blocks(app, &stages, &options)?;
-    json(&views(app, &stages, &blocks, &options, &logs)?[0])
-}
-
-type Blocks = Vec<(StageDetail, Option<shs_format::tasks::TaskBlock>)>;
-
-fn read_blocks(app: &OpenApp, stages: &[StageData], options: &Options) -> Result<Blocks, Failure> {
-    let read = |stage: &StageData| {
-        if !options.details && !options.summaries {
-            return Ok((StageDetail::default(), None));
+    let mut body = vec![b'['];
+    for (position, stage) in stages.iter().enumerate() {
+        if position > 0 {
+            body.push(b',');
         }
-        let (id, attempt) = (stage.stage_id, stage.attempt_id);
-        Ok((app.stage_detail(id, attempt)?, app.task_block(id, attempt)?))
-    };
-    stages.iter().map(read).collect()
-}
-
-fn views<'a>(
-    app: &OpenApp,
-    stages: &'a [StageData],
-    blocks: &'a Blocks,
-    options: &Options,
-    logs: &'a Logs,
-) -> Result<Vec<StageView<'a>>, Failure> {
-    let mut views = Vec::with_capacity(stages.len());
-    for (stage, (detail, block)) in stages.iter().zip(blocks) {
-        let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
-        let mut view = StageView {
-            stage,
-            tasks: None,
-            executor_summary: None,
-            speculation_summary: None,
-            task_metrics_distributions: None,
-            executor_metrics_distributions: None,
-        };
-        if options.details {
-            let rows = tasks.page(Sort::Id, &options.task_statuses, 0, usize::MAX)?;
-            view.tasks = Some(TasksById(tasks.view(rows, logs)?));
-            let executors = detail.executors.iter().map(|(id, summary)| {
-                let is_blacklisted_for_stage = summary.is_excluded_for_stage;
-                (id.clone(), ExecutorView { is_blacklisted_for_stage, summary: summary.clone() })
-            });
-            view.executor_summary = Some(executors.collect());
-            view.speculation_summary = detail.speculation;
-        }
-        if options.summaries {
-            view.task_metrics_distributions = tasks.summary(&options.quantiles)?;
-            view.executor_metrics_distributions =
-                ExecutorDistributions::new(detail, &options.quantiles);
-        }
-        views.push(view);
+        write_stage(app, stage, options, &logs, &mut body)?;
     }
-    Ok(views)
+    body.push(b']');
+    Ok(json_text(body))
+}
+
+fn write_stage(
+    app: &OpenApp,
+    stage: &StageData,
+    options: &Options,
+    logs: &Logs,
+    body: &mut Vec<u8>,
+) -> Result<(), Failure> {
+    let (mut detail, mut block) = (StageDetail::default(), None);
+    if options.details || options.summaries {
+        detail = app.stage_detail(stage.stage_id, stage.attempt_id)?;
+        block = app.task_block(stage.stage_id, stage.attempt_id)?;
+    }
+    let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
+    let mut view = StageView {
+        stage,
+        tasks: None,
+        executor_summary: None,
+        speculation_summary: None,
+        task_metrics_distributions: None,
+        executor_metrics_distributions: None,
+    };
+    if options.summaries {
+        view.task_metrics_distributions = tasks.summary(&options.quantiles)?;
+        view.executor_metrics_distributions =
+            ExecutorDistributions::new(&detail, &options.quantiles);
+    }
+    if options.details {
+        let rows = tasks.page(Sort::Id, &options.task_statuses, 0, usize::MAX)?;
+        view.tasks = Some(TasksById(tasks.view(rows, logs)?));
+        let executors = detail.executors.into_iter().map(|(id, summary)| {
+            let is_blacklisted_for_stage = summary.is_excluded_for_stage;
+            (id, ExecutorView { is_blacklisted_for_stage, summary })
+        });
+        view.executor_summary = Some(executors.collect());
+        view.speculation_summary = detail.speculation;
+    }
+    serde_json::to_writer(body, &view).map_err(|error| Failure(500, error.to_string()))
 }
 
 pub fn task_summary(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
@@ -183,7 +181,7 @@ pub fn task_summary(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Repl
 pub fn task_list(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
     let offset: i32 = query.number("offset")?.unwrap_or(0);
     let length: i32 = query.number("length")?.unwrap_or(20);
-    let sort = match query.first("sortBy") {
+    let sort = match query.given("sortBy") {
         Some(name) => Sort::parse(name).ok_or_else(|| not_found(""))?,
         None => Sort::Id,
     };

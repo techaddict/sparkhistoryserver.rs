@@ -11,6 +11,7 @@ mod stages;
 mod tasks;
 
 use library::Library;
+use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
 use response::{Reply, json, not_found};
@@ -32,7 +33,10 @@ pub fn get(library: &Library, path: &str, query: &str) -> Response {
 }
 
 fn route(library: &Library, path: &str, query: &Query) -> Reply {
-    let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let raw: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let decoded: Vec<_> =
+        raw.iter().map(|part| percent_decode_str(part).decode_utf8_lossy()).collect();
+    let segments: Vec<&str> = decoded.iter().map(|part| part.as_ref()).collect();
     let ["api", "v1", rest @ ..] = &segments[..] else { return Err(not_found("")) };
     match rest {
         ["version"] => json(&Version { spark: SPARK_VERSION }),
@@ -40,7 +44,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
         ["applications", id] => library.one(id),
         ["applications", id, tail @ ..] => {
             // An attempt ID comes before the page's name, and no page has a name like an ID.
-            let (attempt, page) = match PAGES.contains(&tail[0]) {
+            let (attempt, page) = match PAGES.contains(&raw[4]) {
                 true => (None, tail),
                 false => (Some(tail[0]), &tail[1..]),
             };

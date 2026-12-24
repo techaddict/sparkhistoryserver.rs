@@ -79,6 +79,8 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
 
 /// Adds rows to a block and sorts them all by the numeric column `sort`.
 pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<u8>> {
+    let missing = old.column_ids().find(|id| new.iter().all(|(new, _)| new != id));
+    ensure!(missing.is_none(), "task column {missing:?} is missing");
     let mut columns = Vec::with_capacity(new.len());
     for (id, new) in new {
         let column = match (old.column(id)?, new) {
@@ -103,8 +105,9 @@ pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<
     let keys = keys.with_context(|| format!("no numeric task column {sort}"))?;
     let mut order: Vec<usize> = (0..keys.len()).collect();
     order.sort_by_key(|&row| keys[row]);
-    for (_, column) in &mut columns {
+    for (id, column) in &mut columns {
         let (Column::Int(values) | Column::Str { codes: values, .. }) = column;
+        ensure!(values.len() == order.len(), "column {id} has {} rows", values.len());
         *values = order.iter().map(|&row| values[row]).collect();
     }
     encode(order.len(), &columns)
@@ -132,6 +135,7 @@ impl TaskBlock {
         let meta = self.header.columns.iter().find(|c| c.id == id);
         let meta = meta.with_context(|| format!("no task column {id}"))?;
         let packed = self.part(meta.offset, meta.len)?;
+        ensure!(meta.width <= 8, "column {id} has the wrong width");
         let raw = zstd::bulk::decompress(packed, self.rows() * meta.width as usize)?;
         let values = unpack(meta.base, meta.width, &raw, self.rows())?;
         if !meta.text {
@@ -142,8 +146,9 @@ impl TaskBlock {
     }
 
     fn part(&self, offset: u64, len: u64) -> Result<&[u8]> {
-        let start = self.body + offset as usize;
-        self.bytes.get(start..start + len as usize).context("column is cut off")
+        let body = &self.bytes[self.body..];
+        let end = offset.checked_add(len).context("column is cut off")?;
+        body.get(offset as usize..end as usize).context("column is cut off")
     }
 
     pub fn ints(&self, id: u32) -> Result<Vec<i64>> {
@@ -198,7 +203,7 @@ fn unpack(base: i64, width: u32, raw: &[u8], rows: usize) -> Result<Vec<i64>> {
         return Ok(vec![base; rows]);
     }
     let width = width as usize;
-    ensure!(width <= 8 && raw.len() == rows * width, "column has the wrong size");
+    ensure!(raw.len() == rows * width, "column has the wrong size");
     Ok(raw
         .chunks_exact(width)
         .map(|chunk| {

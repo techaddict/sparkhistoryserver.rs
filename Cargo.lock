@@ -820,6 +820,7 @@ dependencies = [
  "anyhow",
  "axum",
  "form_urlencoded",
+ "percent-encoding",
  "regex",
  "serde",
  "serde_json",

@@ -150,3 +150,53 @@ fn bad_requests_get_sparks_answers() {
         assert_eq!((response.status, text.as_str()), (status, message), "{path}");
     }
 }
+
+/// Spark reads these loosely. What it answers was checked on a Spark 4.3.0 server.
+#[test]
+fn unusual_requests_get_sparks_answers() {
+    let (_store, library) = open("spark/logs");
+    let ask = |request: &str| {
+        let (path, query) = request.split_once('?').unwrap_or((request, ""));
+        let response = shs_api::get(&library, &format!("/api/v1/{path}"), query);
+        (response.status, serde_json::from_slice::<Value>(&response.body).unwrap_or_default())
+    };
+    let app = "applications/local-1422981780767";
+    for (odd, usual) in [
+        ("applications/local%2D1422981780767/jobs/0".to_owned(), format!("{app}/jobs/0")),
+        ("applications?limit=&minDate=&maxDate=&minEndDate=".into(), "applications".into()),
+        (
+            format!("{app}/stages/0/0/taskList?offset=&length=&sortBy="),
+            format!("{app}/stages/0/0/taskList"),
+        ),
+        (format!("{app}/stages/0?details="), format!("{app}/stages/0")),
+        ("applications?status=completed&status=".into(), "applications?status=completed".into()),
+    ] {
+        assert_eq!(ask(&odd), ask(&usual), "{odd}");
+        assert_eq!(ask(&odd).0, 200, "{odd}");
+    }
+    assert_eq!(ask("applications?status="), (200, serde_json::json!([])));
+    let (status, summary) = ask(&format!("{app}/stages/0/0/taskSummary?quantiles=0.5f,Infinity"));
+    assert_eq!((status, &summary["quantiles"]), (200, &serde_json::json!([0.5, "Infinity"])));
+    assert_eq!(ask(&format!("{app}/stages/0/0/taskSummary?quantiles=nan")).0, 400);
+}
+
+/// Spark starts with the newest log, so the older of two copies is what it shows in the end.
+#[test]
+fn the_older_of_two_logs_of_one_attempt_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    let now = std::time::SystemTime::now();
+    for (file, age) in [("a", 20), ("b", 90), ("c", 50)] {
+        let line = format!(
+            r#"{{"Event":"SparkListenerApplicationStart","App Name":"{file}","App ID":"x y","Timestamp":1,"User":"u"}}"#
+        );
+        std::fs::write(logs.join(file), line).unwrap();
+        let log = std::fs::File::options().write(true).open(logs.join(file)).unwrap();
+        log.set_modified(now - std::time::Duration::from_secs(age)).unwrap();
+    }
+    let library = Library::open(&logs, &dir.path().join("store"), |text| panic!("{text}")).unwrap();
+    let response = shs_api::get(&library, "/api/v1/applications/x%20y", "");
+    let app: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!((&app["name"], app["attempts"].as_array().unwrap().len()), (&"b".into(), 1));
+}

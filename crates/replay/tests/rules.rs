@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use shs_format::columns::{STATUS, TASK_ID};
 use shs_format::container::BlockKind;
-use shs_format::proto::{ExecutorSummary, Executors, Jobs, Rdds, StageData, Stages};
+use shs_format::proto::{App, ExecutorSummary, Executors, Jobs, Rdds, StageData, Stages};
 
 fn executor(history: &History, id: &str) -> ExecutorSummary {
     let all: Executors = history.message(BlockKind::Executors);
@@ -175,4 +175,39 @@ fn only_a_driver_that_runs_tasks_has_off_heap_memory() {
     assert_eq!(off_heap(&[app_start(), block_manager_added("driver", 9)]), 0);
     let local = [app_start(), executor_added("driver"), block_manager_added("driver", 9)];
     assert_eq!(off_heap(&local), 9);
+}
+
+/// PySpark writes `null` for a vendor that was not given, and Spark ignores a profile's `cpus` that
+/// makes no sense.
+#[test]
+fn an_odd_resource_profile_is_read_as_in_spark() {
+    let environment = r#"{"Event":"SparkListenerEnvironmentUpdate","JVM Information":{},"Spark Properties":{"spark.task.cpus":"2"},"System Properties":{},"Classpath Entries":{}}"#;
+    let profile = r#"{"Event":"SparkListenerResourceProfileAdded","Resource Profile Id":0,"Executor Resource Requests":{"gpu":{"Resource Name":"gpu","Amount":1,"Discovery Script":null,"Vendor":null}},"Task Resource Requests":{"cpus":{"Resource Name":"cpus","Amount":0}}}"#;
+    let lines = [app_start(), environment.into(), profile.into(), executor_added("1")];
+    assert_eq!(executor(&history(&lines), "1").max_tasks, 2);
+}
+
+/// A job that ended must not take part in a stage that starts later.
+#[test]
+fn only_running_jobs_count_a_new_stage() {
+    let lines = [
+        app_start(),
+        job_start(0, &[0]),
+        job_end(0),
+        job_start(1, &[0]),
+        stage_start(0, ""),
+        task_start(0, 0),
+        task_end(0, 0),
+    ];
+    let jobs: Jobs = history(&lines).message(BlockKind::Jobs);
+    let tasks: Vec<_> = jobs.jobs.iter().map(|job| job.num_completed_tasks).collect();
+    assert_eq!(tasks, [0, 1]);
+}
+
+#[test]
+fn an_unfinished_application_was_updated_when_it_was_read() {
+    let ended: App = history(&[app_start(), app_end()]).message(BlockKind::App);
+    assert_eq!(ended.last_updated, ended.log_modified);
+    let running: App = history(&[app_start()]).message(BlockKind::App);
+    assert!(running.last_updated >= running.log_modified && !running.completed);
 }

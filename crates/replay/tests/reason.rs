@@ -37,6 +37,10 @@ fn every_reason_has_sparks_text() {
             "FetchFailed(null, shuffleId=2, mapIndex=Unknown, mapId=3, reduceId=5, message=\nm\n)",
         ),
         (
+            r#"{"Reason":"FetchFailed","Shuffle ID":2,"Map ID":3,"Map Index":-2147483648,"Reduce ID":5,"Message":"m"}"#,
+            "FetchFailed(null, shuffleId=2, mapIndex=Unknown, mapId=3, reduceId=5, message=\nm\n)",
+        ),
+        (
             r#"{"Reason":"ExceptionFailure","Class Name":"E","Description":"d","Full Stack Trace":"full"}"#,
             "full",
         ),

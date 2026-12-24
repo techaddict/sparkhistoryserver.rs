@@ -133,7 +133,11 @@ fn billionths(cpus: f64) -> Option<i64> {
     valid.then(|| (cpus * BILLION as f64).round() as i64)
 }
 
-/// A usable `spark.task.cpus`, or `None` when Spark would ignore it.
+/// Spark ignores other values, in a resource profile as in `spark.task.cpus`.
+pub fn is_usable(cpus: f64) -> bool {
+    billionths(cpus).is_some()
+}
+
 pub fn parse_cpus(text: &str) -> Option<f64> {
-    text.parse().ok().filter(|cpus| billionths(*cpus).is_some())
+    text.parse().ok().filter(|cpus| is_usable(*cpus))
 }

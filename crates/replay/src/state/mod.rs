@@ -8,7 +8,7 @@ mod tasks;
 use crate::events::*;
 use crate::metrics::ExecutorMetrics;
 use anyhow::{Context, Result, ensure};
-use executors::{DRIVER, Executor, parse_cpus, task_slots};
+use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
     App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, Jobs, ProcessSummary,
@@ -16,7 +16,8 @@ use shs_format::proto::{
     TaskResourceRequest,
 };
 use stages::{Job, PENDING, SKIPPED, Stage};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
 pub use tasks::TaskRow;
 use tasks::Tasks;
@@ -33,6 +34,8 @@ pub struct State {
     profiles: BTreeMap<i32, ResourceProfileInfo>,
     cpus_per_task: f64,
     jobs: BTreeMap<i32, Job>,
+    /// So that a new stage needn't look at every job there ever was.
+    running_jobs: BTreeSet<i32>,
     /// Stages that have not ended, or still have tasks running.
     stages: BTreeMap<StageKey, Stage>,
     ended_stages: BTreeMap<StageKey, StageData>,
@@ -57,6 +60,7 @@ impl State {
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
             jobs: BTreeMap::new(),
+            running_jobs: BTreeSet::new(),
             stages: BTreeMap::new(),
             ended_stages: BTreeMap::new(),
             executors: BTreeMap::new(),
@@ -191,6 +195,7 @@ impl State {
     fn executor_added(&mut self, e: ExecutorAdded) {
         let profile = self.profiles.get(&e.info.profile.unwrap_or(0));
         let cpus = profile.and_then(|p| p.task_resources.get("cpus")).map(|r| r.amount);
+        let cpus = cpus.filter(|cpus| is_usable(*cpus));
         let max_tasks = task_slots(e.info.cores, cpus.unwrap_or(self.cpus_per_task));
         self.executor(&e.id, e.time).added(e, max_tasks);
     }
@@ -339,6 +344,7 @@ impl State {
             e.stage_ids.iter().map(unknown).collect()
         });
         self.jobs.insert(e.id, Job::new(&e, &stages));
+        self.running_jobs.insert(e.id);
         for info in stages {
             self.stage(info).add_job(e.id);
         }
@@ -359,6 +365,7 @@ impl State {
 
     fn job_end(&mut self, e: &JobEnd) -> Result<()> {
         let Some(job) = self.jobs.get_mut(&e.id).filter(|job| job.running) else { return Ok(()) };
+        self.running_jobs.remove(&e.id);
         let mut skipped = Vec::new();
         for (key, stage) in &mut self.stages {
             if stage.status == PENDING && job.has_stage(key.0) {
@@ -378,11 +385,12 @@ impl State {
                 self.rdds.entry(rdd.id).or_insert_with(|| Rdd::new(rdd));
             }
         }
-        let running = self.jobs.iter_mut().filter(|(_, job)| job.running && job.has_stage(id));
         let mut jobs = Vec::new();
-        for (job_id, job) in running {
-            job.stage_submitted(id);
-            jobs.push(*job_id);
+        for job_id in &self.running_jobs {
+            if let Some(job) = self.jobs.get_mut(job_id).filter(|job| job.has_stage(id)) {
+                job.stage_submitted(id);
+                jobs.push(*job_id);
+            }
         }
         let properties = e.properties.unwrap_or_default();
         self.stage(e.info).submitted(jobs, properties.description, properties.pool);
@@ -490,7 +498,11 @@ impl State {
         let mut app = self.app.context("the log has no application start")?;
         ensure!(!app.id.is_empty(), "the application has no ID");
         app.app_spark_version = self.spark_version;
-        app.last_updated = self.log_modified;
+        app.log_modified = self.log_modified;
+        app.last_updated = match app.completed {
+            true => self.log_modified,
+            false => SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
+        };
 
         let mut jobs = Vec::new();
         for mut job in self.jobs.into_values() {

@@ -14,7 +14,8 @@ impl Default for Table {
 }
 
 impl Table {
-    /// Call before adding a new key to a map that has `len` entries.
+    /// Call before adding a new key to a map that has `len` entries. Scala can also grow a map when
+    /// `update` changes a key it already has, which this does not cover.
     pub fn grow(&mut self, len: usize) {
         if len + 1 >= self.buckets * 3 / 4 {
             self.buckets *= 2;

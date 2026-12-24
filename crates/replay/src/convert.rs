@@ -45,11 +45,23 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
         });
         scope.spawn(move || {
             while let Ok(first) = chunks.recv() {
-                let batch: Result<Vec<Chunk>> =
-                    std::iter::once(first).chain(chunks.iter().take(threads - 1)).collect();
-                let failed = batch.is_err();
-                let batch = batch.map(|batch| batch.into_par_iter().map(parse_chunk).collect());
-                if send_parsed.send(batch).is_err() || failed {
+                // Chunks before a read error are still parsed, as they may have an earlier error.
+                let (mut batch, mut failed) = (Vec::new(), None);
+                for chunk in std::iter::once(first).chain(chunks.iter().take(threads - 1)) {
+                    match chunk {
+                        Ok(chunk) => batch.push(chunk),
+                        Err(error) => {
+                            failed = Some(error);
+                            break;
+                        }
+                    }
+                }
+                let batch = batch.into_par_iter().map(parse_chunk).collect();
+                if send_parsed.send(Ok(batch)).is_err() {
+                    return;
+                }
+                if let Some(error) = failed {
+                    let _ = send_parsed.send(Err(error));
                     return;
                 }
             }

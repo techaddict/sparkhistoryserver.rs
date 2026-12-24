@@ -16,7 +16,12 @@ pub type Reply = Result<Response, Failure>;
 
 pub fn json(value: &impl Serialize) -> Reply {
     let body = serde_json::to_vec(value).map_err(|error| Failure(500, error.to_string()))?;
-    Ok(Response { status: 200, content_type: "application/json", body })
+    Ok(json_text(body))
+}
+
+/// An answer that is JSON already.
+pub fn json_text(body: Vec<u8>) -> Response {
+    Response { status: 200, content_type: "application/json", body }
 }
 
 pub fn not_found(message: impl Into<String>) -> Failure {

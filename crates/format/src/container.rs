@@ -117,6 +117,7 @@ impl Writer {
 
 /// Reads single blocks by key. Opening reads only the index.
 pub struct Reader {
+    path: PathBuf,
     file: File,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
 }
@@ -147,8 +148,10 @@ impl Reader {
         ensure!(crc32c::crc32c(&index) == crc, "{} has a damaged index", path.display());
 
         let index = Index::decode(index.as_slice())?;
+        let fits = |b: &BlockRef| b.offset.checked_add(b.len).is_some_and(|end| end <= size);
+        ensure!(index.blocks.iter().all(fits), "{} has a damaged index", path.display());
         let blocks = index.blocks.into_iter().map(|b| ((b.kind, b.key_a, b.key_b), b)).collect();
-        Ok(Self { file, blocks })
+        Ok(Self { path, file, blocks })
     }
 
     /// Returns `None` when the job has no such block.
@@ -158,7 +161,8 @@ impl Reader {
         self.file.read_exact_at(&mut bytes, block.offset)?;
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
-            "{kind:?} block {key_a}/{key_b} is damaged"
+            "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",
+            self.path.display()
         );
         Ok(Some(bytes))
     }

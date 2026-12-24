@@ -2,15 +2,17 @@
 use crate::response::{Failure, bad_request};
 use serde::{Serialize, Serializer};
 
-/// Java writes a missing number as the text `NaN`, which JSON has no number for.
+/// Java writes `NaN` and the infinities as text, because JSON has no numbers for them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Double(pub f64);
 
 impl Serialize for Double {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0.is_nan() {
-            true => serializer.serialize_str("NaN"),
-            false => serializer.serialize_f64(self.0),
+        match self.0 {
+            value if value.is_nan() => serializer.serialize_str("NaN"),
+            f64::INFINITY => serializer.serialize_str("Infinity"),
+            f64::NEG_INFINITY => serializer.serialize_str("-Infinity"),
+            value => serializer.serialize_f64(value),
         }
     }
 }
@@ -20,8 +22,12 @@ pub type Doubles = Vec<Double>;
 /// Reads `0.25,0.5` and sorts it.
 pub fn parse(text: &str) -> Result<Vec<f64>, Failure> {
     let mut quantiles = Vec::new();
-    for part in text.trim_end_matches(',').split(',') {
-        let quantile = part.trim().parse().map_err(|_| {
+    let parts = text.trim_end_matches(',');
+    if parts.is_empty() && !text.is_empty() {
+        return Ok(quantiles);
+    }
+    for part in parts.split(',') {
+        let quantile = double(part.trim()).ok_or_else(|| {
             let message = "Bad value for parameter \"quantiles\".  Expected a double, got";
             bad_request(format!("{message} \"{part}\""))
         })?;
@@ -29,6 +35,15 @@ pub fn parse(text: &str) -> Result<Vec<f64>, Failure> {
     }
     quantiles.sort_by(f64::total_cmp);
     Ok(quantiles)
+}
+
+/// Reads a number as Java does, which takes a type letter and only these names.
+fn double(text: &str) -> Option<f64> {
+    match text.trim_start_matches(['+', '-']) {
+        "NaN" | "Infinity" => text.parse().ok(),
+        name if name.starts_with(|c: char| c.is_ascii_alphabetic()) => None,
+        _ => text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text).parse().ok(),
+    }
 }
 
 pub fn doubles(values: &[f64]) -> Doubles {

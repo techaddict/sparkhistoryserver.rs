@@ -54,13 +54,15 @@ message App {
   optional string attempt_id = 3;
   int64 start_time = 4;
   int64 end_time = 5;
-  // When the event log last changed.
+  // When the event log last changed or, for an application that has not ended, when it was read.
   int64 last_updated = 6;
   int64 duration = 7;
   string spark_user = 8;
   bool completed = 9;
   string app_spark_version = 10;
   optional int32 exit_code = 11;
+  // When the event log last changed.
+  int64 log_modified = 12;
 }
 
 message Jobs {

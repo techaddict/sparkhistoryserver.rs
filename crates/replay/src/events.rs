@@ -3,9 +3,16 @@ use crate::accumulables::Accumulables;
 use crate::metrics::{ExecutorMetrics, Metrics};
 use crate::reason::Reason;
 use anyhow::Result;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+/// Spark reads a `null` like a missing field.
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 pub type Text = BTreeMap<String, String>;
 
@@ -69,17 +76,17 @@ pub struct AppEnd {
 
 #[derive(Debug, Deserialize)]
 pub struct EnvironmentUpdate {
-    #[serde(rename = "JVM Information", default)]
+    #[serde(rename = "JVM Information", default, deserialize_with = "or_default")]
     pub jvm: Text,
-    #[serde(rename = "Spark Properties", default)]
+    #[serde(rename = "Spark Properties", default, deserialize_with = "or_default")]
     pub spark: Text,
     #[serde(rename = "Hadoop Properties")]
     pub hadoop: Option<Text>,
-    #[serde(rename = "System Properties", default)]
+    #[serde(rename = "System Properties", default, deserialize_with = "or_default")]
     pub system: Text,
     #[serde(rename = "Metrics Properties")]
     pub metrics: Option<Text>,
-    #[serde(rename = "Classpath Entries", default)]
+    #[serde(rename = "Classpath Entries", default, deserialize_with = "or_default")]
     pub classpath: Text,
 }
 
@@ -87,9 +94,9 @@ pub struct EnvironmentUpdate {
 pub struct ResourceProfile {
     #[serde(rename = "Resource Profile Id")]
     pub id: i32,
-    #[serde(rename = "Executor Resource Requests", default)]
+    #[serde(rename = "Executor Resource Requests", default, deserialize_with = "or_default")]
     pub executor: BTreeMap<String, ExecutorRequest>,
-    #[serde(rename = "Task Resource Requests", default)]
+    #[serde(rename = "Task Resource Requests", default, deserialize_with = "or_default")]
     pub task: BTreeMap<String, TaskRequest>,
 }
 
@@ -99,9 +106,9 @@ pub struct ExecutorRequest {
     pub name: String,
     #[serde(rename = "Amount")]
     pub amount: i64,
-    #[serde(rename = "Discovery Script", default)]
+    #[serde(rename = "Discovery Script", default, deserialize_with = "or_default")]
     pub discovery_script: String,
-    #[serde(rename = "Vendor", default)]
+    #[serde(rename = "Vendor", default, deserialize_with = "or_default")]
     pub vendor: String,
 }
 
@@ -129,7 +136,7 @@ pub struct ExecutorInfo {
     pub host: String,
     #[serde(rename = "Total Cores")]
     pub cores: i32,
-    #[serde(rename = "Log Urls", default)]
+    #[serde(rename = "Log Urls", default, deserialize_with = "or_default")]
     pub logs: Text,
     #[serde(rename = "Attributes")]
     pub attributes: Option<Text>,
@@ -142,7 +149,7 @@ pub struct ExecutorInfo {
 #[derive(Debug, Deserialize)]
 pub struct Resource {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub addresses: Vec<String>,
 }
 
@@ -163,9 +170,9 @@ pub struct ExecutorRemoved {
 pub struct Exclusion {
     pub executor_id: Option<String>,
     pub host_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub stage_id: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub stage_attempt_id: i32,
 }
 
@@ -219,7 +226,7 @@ pub struct StorageLevel {
     pub disk: bool,
     #[serde(rename = "Use Memory")]
     pub memory: bool,
-    #[serde(rename = "Use Off Heap", default)]
+    #[serde(rename = "Use Off Heap", default, deserialize_with = "or_default")]
     pub off_heap: bool,
     #[serde(rename = "Deserialized")]
     pub deserialized: bool,
@@ -263,11 +270,12 @@ pub struct ProcessAdded {
 pub struct ProcessInfo {
     pub host_port: String,
     pub cores: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub log_url_info: Text,
 }
 
-/// Spark leaves the task updates in this event empty when it writes a log, so they are not read.
+/// The task updates are not read. They are empty in logs, except those of a driver that runs tasks
+/// itself, where they could only add zeros to tasks still running at the end of the log.
 #[derive(Debug, Deserialize)]
 pub struct MetricsUpdate {
     #[serde(rename = "Executor ID")]
@@ -361,13 +369,13 @@ pub struct StageCompleted {
 pub struct StageInfo {
     #[serde(rename = "Stage ID")]
     pub id: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Stage Name")]
     pub name: String,
     #[serde(rename = "Number of Tasks")]
     pub tasks: i32,
-    #[serde(rename = "RDD Info", default)]
+    #[serde(rename = "RDD Info", default, deserialize_with = "or_default")]
     pub rdds: Vec<RddInfo>,
     #[serde(rename = "Details")]
     pub details: Option<String>,
@@ -403,7 +411,7 @@ pub struct RddInfo {
 pub struct TaskStart {
     #[serde(rename = "Stage ID")]
     pub stage: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Task Info")]
     pub info: TaskInfo,
@@ -413,7 +421,7 @@ pub struct TaskStart {
 pub struct TaskEnd {
     #[serde(rename = "Stage ID")]
     pub stage: i32,
-    #[serde(rename = "Stage Attempt ID", default)]
+    #[serde(rename = "Stage Attempt ID", default, deserialize_with = "or_default")]
     pub attempt: i32,
     #[serde(rename = "Task End Reason")]
     pub reason: Reason,
@@ -447,11 +455,11 @@ pub struct TaskInfo {
     pub host: String,
     #[serde(rename = "Locality")]
     pub locality: String,
-    #[serde(rename = "Speculative", default)]
+    #[serde(rename = "Speculative", default, deserialize_with = "or_default")]
     pub speculative: bool,
     #[serde(rename = "Failed")]
     pub failed: bool,
-    #[serde(rename = "Killed", default)]
+    #[serde(rename = "Killed", default, deserialize_with = "or_default")]
     pub killed: bool,
     #[serde(rename = "Accumulables", default)]
     pub accumulables: Accumulables,
