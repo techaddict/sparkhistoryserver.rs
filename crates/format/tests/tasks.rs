@@ -1,0 +1,38 @@
+use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode};
+
+#[test]
+fn columns_round_trip_at_every_width() {
+    let mut hosts = StrBuilder::default();
+    ["a", "b", "a"].iter().for_each(|h| hosts.push(h));
+    let columns = vec![
+        (1, Column::Int(vec![5, 5, 5])),
+        (2, Column::Int(vec![-1, 0, 254])),
+        (3, Column::Int(vec![0, 65_535, 1])),
+        (4, Column::Int(vec![0, 4_294_967_295, 1])),
+        (5, Column::Int(vec![i64::MIN, 0, i64::MAX])),
+        (6, hosts.finish()),
+    ];
+    let block = TaskBlock::parse(encode(3, &columns).unwrap()).unwrap();
+    assert_eq!(block.rows(), 3);
+    for (id, column) in &columns {
+        assert_eq!(&block.column(*id).unwrap(), column, "column {id}");
+    }
+}
+
+#[test]
+fn pages_sort_both_ways_with_task_id_ties() {
+    let columns = vec![(1, Column::Int(vec![13, 11, 12, 10])), (2, Column::Int(vec![7, 9, 7, 1]))];
+    let block = TaskBlock::parse(encode(4, &columns).unwrap()).unwrap();
+    assert_eq!(block.page(2, 1, false, 0, 4).unwrap(), [3, 2, 0, 1]);
+    assert_eq!(block.page(2, 1, true, 0, 4).unwrap(), [1, 0, 2, 3]);
+    assert_eq!(block.page(2, 1, false, 2, 1).unwrap(), [0]);
+}
+
+#[test]
+fn rejects_uneven_and_cut_off_data() {
+    assert!(encode(2, &[(1, Column::Int(vec![1]))]).is_err());
+    let bytes = encode(2, &[(1, Column::Int(vec![1, 2]))]).unwrap();
+    let block = TaskBlock::parse(bytes[..bytes.len() - 1].to_vec()).unwrap();
+    assert!(block.column(1).is_err());
+    assert!(TaskBlock::parse(vec![1, 2]).is_err());
+}
