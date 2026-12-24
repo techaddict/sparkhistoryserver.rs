@@ -1,6 +1,6 @@
 //! One stage's tasks, stored by column so a page decodes only the columns it needs.
-use crate::proto::{ColumnMeta, TaskHeader};
-use anyhow::{Context, Result, ensure};
+use crate::proto::{ColumnMeta, Dictionary, TaskHeader};
+use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::collections::HashMap;
 
@@ -44,16 +44,30 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut metas = Vec::with_capacity(columns.len());
     for (id, column) in columns {
-        let (values, dict, text) = match column {
-            Column::Int(values) => (values, Vec::new(), false),
-            Column::Str { dict, codes } => (codes, dict.clone(), true),
+        let (values, dict) = match column {
+            Column::Int(values) => (values, None),
+            Column::Str { dict, codes } => (codes, Some(dict)),
         };
         ensure!(values.len() == rows, "column {id} has {} rows, expected {rows}", values.len());
         let (base, width, raw) = pack(values);
         let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)?;
         let (offset, len) = (body.len() as u64, packed.len() as u64);
-        metas.push(ColumnMeta { id: *id, base, width, offset, len, dict, text });
         body.extend_from_slice(&packed);
+        let dict_offset = body.len() as u64;
+        if let Some(values) = dict {
+            let values = Dictionary { values: values.clone() }.encode_to_vec();
+            body.extend_from_slice(&zstd::encode_all(&values[..], ZSTD_LEVEL)?);
+        }
+        metas.push(ColumnMeta {
+            id: *id,
+            base,
+            width,
+            offset,
+            len,
+            text: dict.is_some(),
+            dict_offset,
+            dict_len: body.len() as u64 - dict_offset,
+        });
     }
     let header = TaskHeader { rows: rows as u32, columns: metas }.encode_to_vec();
     let mut out = Vec::with_capacity(4 + header.len() + body.len());
@@ -61,6 +75,39 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
     out.extend_from_slice(&header);
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+/// Adds rows to a block and sorts them all by the numeric column `sort`.
+pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<u8>> {
+    let mut columns = Vec::with_capacity(new.len());
+    for (id, new) in new {
+        let column = match (old.column(id)?, new) {
+            (Column::Int(mut values), Column::Int(more)) => {
+                values.extend(more);
+                Column::Int(values)
+            }
+            (Column::Str { mut dict, mut codes }, Column::Str { dict: more, codes: rows }) => {
+                let first = dict.len() as i64;
+                dict.extend(more);
+                codes.extend(rows.into_iter().map(|code| first + code));
+                Column::Str { dict, codes }
+            }
+            _ => bail!("task column {id} changed its type"),
+        };
+        columns.push((id, column));
+    }
+    let keys = columns.iter().find_map(|(id, column)| match column {
+        Column::Int(keys) if *id == sort => Some(keys),
+        _ => None,
+    });
+    let keys = keys.with_context(|| format!("no numeric task column {sort}"))?;
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&row| keys[row]);
+    for (_, column) in &mut columns {
+        let (Column::Int(values) | Column::Str { codes: values, .. }) = column;
+        *values = order.iter().map(|&row| values[row]).collect();
+    }
+    encode(order.len(), &columns)
 }
 
 pub struct TaskBlock {
@@ -84,16 +131,30 @@ impl TaskBlock {
     pub fn column(&self, id: u32) -> Result<Column> {
         let meta = self.header.columns.iter().find(|c| c.id == id);
         let meta = meta.with_context(|| format!("no task column {id}"))?;
-        let start = self.body + meta.offset as usize;
-        let packed =
-            self.bytes.get(start..start + meta.len as usize).context("column is cut off")?;
+        let packed = self.part(meta.offset, meta.len)?;
         let raw = zstd::bulk::decompress(packed, self.rows() * meta.width as usize)?;
         let values = unpack(meta.base, meta.width, &raw, self.rows())?;
-        Ok(if meta.text {
-            Column::Str { dict: meta.dict.clone(), codes: values }
-        } else {
-            Column::Int(values)
-        })
+        if !meta.text {
+            return Ok(Column::Int(values));
+        }
+        let dict = zstd::decode_all(self.part(meta.dict_offset, meta.dict_len)?)?;
+        Ok(Column::Str { dict: Dictionary::decode(&dict[..])?.values, codes: values })
+    }
+
+    fn part(&self, offset: u64, len: u64) -> Result<&[u8]> {
+        let start = self.body + offset as usize;
+        self.bytes.get(start..start + len as usize).context("column is cut off")
+    }
+
+    pub fn ints(&self, id: u32) -> Result<Vec<i64>> {
+        match self.column(id)? {
+            Column::Int(values) => Ok(values),
+            Column::Str { .. } => bail!("task column {id} is text"),
+        }
+    }
+
+    pub fn column_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.header.columns.iter().map(|column| column.id)
     }
 
     /// Row numbers for one page, sorted by a numeric column. Ties follow `tie`, the task ID.
@@ -105,9 +166,7 @@ impl TaskBlock {
         offset: usize,
         len: usize,
     ) -> Result<Vec<usize>> {
-        let (Column::Int(keys), Column::Int(ties)) = (self.column(sort)?, self.column(tie)?) else {
-            anyhow::bail!("columns {sort} and {tie} must be numeric");
-        };
+        let (keys, ties) = (self.ints(sort)?, self.ints(tie)?);
         let mut order: Vec<usize> = (0..self.rows()).collect();
         order.sort_unstable_by_key(|&row| (keys[row], ties[row]));
         if desc {

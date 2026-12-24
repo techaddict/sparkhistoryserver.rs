@@ -1,4 +1,4 @@
-use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode};
+use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode, merge};
 
 #[test]
 fn columns_round_trip_at_every_width() {
@@ -49,4 +49,21 @@ fn rejects_uneven_and_cut_off_data() {
     let block = TaskBlock::parse(bytes[..bytes.len() - 1].to_vec()).unwrap();
     assert!(block.column(1).is_err());
     assert!(TaskBlock::parse(vec![1, 2]).is_err());
+}
+
+#[test]
+fn merged_rows_are_sorted_together() {
+    let text = |values: &[&str]| {
+        let mut text = StrBuilder::default();
+        values.iter().for_each(|value| text.push(value));
+        text.finish()
+    };
+    let old = vec![(1, Column::Int(vec![1, 4])), (2, text(&["a", "b"]))];
+    let old = TaskBlock::parse(encode(2, &old).unwrap()).unwrap();
+    let new = vec![(1, Column::Int(vec![3, 2])), (2, text(&["b", "c"]))];
+    let block = TaskBlock::parse(merge(&old, new, 1).unwrap()).unwrap();
+    assert_eq!(block.ints(1).unwrap(), [1, 2, 3, 4]);
+    let Column::Str { dict, codes } = block.column(2).unwrap() else { panic!("not text") };
+    let values: Vec<_> = codes.iter().map(|&code| dict[code as usize].as_str()).collect();
+    assert_eq!(values, ["a", "c", "b", "b"]);
 }

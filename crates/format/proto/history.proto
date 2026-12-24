@@ -1,6 +1,8 @@
 syntax = "proto3";
 package shs.v1;
 
+// ---- The container ----
+
 // Where one block is. key_a and key_b depend on the kind, e.g. stage ID and attempt.
 message BlockRef {
   uint32 kind = 1;
@@ -17,16 +19,20 @@ message Index {
   repeated BlockRef blocks = 2;
 }
 
+// ---- Task columns ----
+
 // value = base + unsigned little-endian integer of `width` bytes (0, 1, 2, 4 or 8).
-// In a text column, value is a position in dict.
+// In a text column, value is a position in the dictionary, a compressed Dictionary.
 message ColumnMeta {
+  reserved 6;
   uint32 id = 1;
   sint64 base = 2;
   uint32 width = 3;
   uint64 offset = 4;
   uint64 len = 5;
-  repeated string dict = 6;
   bool text = 7;
+  uint64 dict_offset = 8;
+  uint64 dict_len = 9;
 }
 
 message TaskHeader {
@@ -34,31 +40,301 @@ message TaskHeader {
   repeated ColumnMeta columns = 2;
 }
 
-message StageSummary {
-  uint64 stage_id = 1;
-  uint64 attempt = 2;
-  string name = 3;
-  uint32 num_tasks = 4;
-  uint32 completed_tasks = 5;
-  uint32 failed_tasks = 6;
-  optional int64 submitted_ms = 7;
-  optional int64 completed_ms = 8;
+message Dictionary {
+  repeated string values = 1;
 }
 
-message JobSummary {
-  uint64 job_id = 1;
-  optional int64 submitted_ms = 2;
-  optional int64 completed_ms = 3;
-  repeated uint64 stage_ids = 4;
-  bool succeeded = 5;
+// ---- What the pages and the REST API show ----
+// Names follow Spark's REST API, so these messages turn into its JSON as they are.
+// Times are milliseconds since 1970. Spark uses -1 for "not yet".
+
+message App {
+  string id = 1;
+  string name = 2;
+  optional string attempt_id = 3;
+  int64 start_time = 4;
+  int64 end_time = 5;
+  // When the event log last changed.
+  int64 last_updated = 6;
+  int64 duration = 7;
+  string spark_user = 8;
+  bool completed = 9;
+  string app_spark_version = 10;
+  optional int32 exit_code = 11;
 }
 
-message Summary {
-  string app_id = 1;
-  string app_name = 2;
-  string spark_version = 3;
-  optional int64 started_ms = 4;
-  optional int64 ended_ms = 5;
-  repeated JobSummary jobs = 6;
-  repeated StageSummary stages = 7;
+message Jobs {
+  repeated JobData jobs = 1;
+}
+
+message JobData {
+  int32 job_id = 1;
+  string name = 2;
+  optional string description = 3;
+  optional int64 submission_time = 4;
+  optional int64 completion_time = 5;
+  repeated int32 stage_ids = 6;
+  optional string job_group = 7;
+  repeated string job_tags = 8;
+  string status = 9;
+  int32 num_tasks = 10;
+  int32 num_active_tasks = 11;
+  int32 num_completed_tasks = 12;
+  int32 num_skipped_tasks = 13;
+  int32 num_failed_tasks = 14;
+  int32 num_killed_tasks = 15;
+  int32 num_completed_indices = 16;
+  int32 num_active_stages = 17;
+  int32 num_completed_stages = 18;
+  int32 num_skipped_stages = 19;
+  int32 num_failed_stages = 20;
+  map<string, int32> killed_tasks_summary = 21;
+  // Not in the REST API: the pages need them.
+  repeated int32 skipped_stages = 22;
+  optional int64 sql_execution_id = 23;
+}
+
+message Stages {
+  repeated StageData stages = 1;
+}
+
+message StageData {
+  string status = 1;
+  int32 stage_id = 2;
+  int32 attempt_id = 3;
+  int32 num_tasks = 4;
+  int32 num_active_tasks = 5;
+  int32 num_complete_tasks = 6;
+  int32 num_failed_tasks = 7;
+  int32 num_killed_tasks = 8;
+  int32 num_completed_indices = 9;
+  optional int64 submission_time = 10;
+  optional int64 first_task_launched_time = 11;
+  optional int64 completion_time = 12;
+  optional string failure_reason = 13;
+  int64 executor_deserialize_time = 14;
+  int64 executor_deserialize_cpu_time = 15;
+  int64 executor_run_time = 16;
+  int64 executor_cpu_time = 17;
+  int64 result_size = 18;
+  int64 jvm_gc_time = 19;
+  int64 result_serialization_time = 20;
+  int64 memory_bytes_spilled = 21;
+  int64 disk_bytes_spilled = 22;
+  int64 peak_execution_memory = 23;
+  int64 input_bytes = 24;
+  int64 input_records = 25;
+  int64 output_bytes = 26;
+  int64 output_records = 27;
+  int64 shuffle_remote_blocks_fetched = 28;
+  int64 shuffle_local_blocks_fetched = 29;
+  int64 shuffle_fetch_wait_time = 30;
+  int64 shuffle_remote_bytes_read = 31;
+  int64 shuffle_remote_bytes_read_to_disk = 32;
+  int64 shuffle_local_bytes_read = 33;
+  int64 shuffle_read_bytes = 34;
+  int64 shuffle_read_records = 35;
+  int64 shuffle_corrupt_merged_block_chunks = 36;
+  int64 shuffle_merged_fetch_fallback_count = 37;
+  int64 shuffle_merged_remote_blocks_fetched = 38;
+  int64 shuffle_merged_local_blocks_fetched = 39;
+  int64 shuffle_merged_remote_chunks_fetched = 40;
+  int64 shuffle_merged_local_chunks_fetched = 41;
+  int64 shuffle_merged_remote_bytes_read = 42;
+  int64 shuffle_merged_local_bytes_read = 43;
+  int64 shuffle_remote_reqs_duration = 44;
+  int64 shuffle_merged_remote_reqs_duration = 45;
+  int64 shuffle_write_bytes = 46;
+  int64 shuffle_write_time = 47;
+  int64 shuffle_write_records = 48;
+  string name = 49;
+  optional string description = 50;
+  string details = 51;
+  string scheduling_pool = 52;
+  repeated int32 rdd_ids = 53;
+  repeated AccumulableInfo accumulator_updates = 54;
+  map<string, int32> killed_tasks_summary = 55;
+  int32 resource_profile_id = 56;
+  optional PeakMetrics peak_executor_metrics = 57;
+  bool is_shuffle_push_enabled = 58;
+  int32 shuffle_mergers_count = 59;
+  // Not in the REST API: the stage page needs them.
+  repeated int32 job_ids = 60;
+  map<string, int64> locality = 61;
+}
+
+message AccumulableInfo {
+  int64 id = 1;
+  optional string name = 2;
+  optional string update = 3;
+  optional string value = 4;
+}
+
+// One value per name in peaks::NAMES, in that order.
+message PeakMetrics {
+  repeated int64 values = 1;
+}
+
+// The parts of a stage that only its own page needs.
+message StageDetail {
+  map<string, ExecutorStageSummary> executors = 1;
+  optional SpeculationStageSummary speculation = 2;
+}
+
+message ExecutorStageSummary {
+  int64 task_time = 1;
+  int32 failed_tasks = 2;
+  int32 succeeded_tasks = 3;
+  int32 killed_tasks = 4;
+  int64 input_bytes = 5;
+  int64 input_records = 6;
+  int64 output_bytes = 7;
+  int64 output_records = 8;
+  int64 shuffle_read = 9;
+  int64 shuffle_read_records = 10;
+  int64 shuffle_write = 11;
+  int64 shuffle_write_records = 12;
+  int64 memory_bytes_spilled = 13;
+  int64 disk_bytes_spilled = 14;
+  optional PeakMetrics peak_memory_metrics = 15;
+  bool is_excluded_for_stage = 16;
+}
+
+message SpeculationStageSummary {
+  int32 num_tasks = 1;
+  int32 num_active_tasks = 2;
+  int32 num_completed_tasks = 3;
+  int32 num_failed_tasks = 4;
+  int32 num_killed_tasks = 5;
+}
+
+message Executors {
+  repeated ExecutorSummary executors = 1;
+  repeated ProcessSummary processes = 2;
+}
+
+message ExecutorSummary {
+  string id = 1;
+  optional string host_port = 2;
+  bool is_active = 3;
+  int32 rdd_blocks = 4;
+  int64 memory_used = 5;
+  int64 disk_used = 6;
+  int32 total_cores = 7;
+  int32 max_tasks = 8;
+  int32 active_tasks = 9;
+  int32 failed_tasks = 10;
+  int32 completed_tasks = 11;
+  int32 total_tasks = 12;
+  int64 total_duration = 13;
+  int64 total_gc_time = 14;
+  int64 total_input_bytes = 15;
+  int64 total_shuffle_read = 16;
+  int64 total_shuffle_write = 17;
+  int64 max_memory = 18;
+  int64 add_time = 19;
+  optional int64 remove_time = 20;
+  optional string remove_reason = 21;
+  map<string, string> executor_logs = 22;
+  optional MemoryMetrics memory_metrics = 23;
+  optional PeakMetrics peak_memory_metrics = 24;
+  map<string, string> attributes = 25;
+  map<string, ResourceInformation> resources = 26;
+  int32 resource_profile_id = 27;
+  bool is_excluded = 28;
+  repeated int32 excluded_in_stages = 29;
+}
+
+message MemoryMetrics {
+  int64 used_on_heap_storage_memory = 1;
+  int64 used_off_heap_storage_memory = 2;
+  int64 total_on_heap_storage_memory = 3;
+  int64 total_off_heap_storage_memory = 4;
+}
+
+message ResourceInformation {
+  string name = 1;
+  repeated string addresses = 2;
+}
+
+message ProcessSummary {
+  string id = 1;
+  string host_port = 2;
+  bool is_active = 3;
+  int32 total_cores = 4;
+  int64 add_time = 5;
+  map<string, string> process_logs = 6;
+}
+
+message Rdds {
+  repeated RddStorageInfo rdds = 1;
+}
+
+message RddStorageInfo {
+  int32 id = 1;
+  string name = 2;
+  int32 num_partitions = 3;
+  int32 num_cached_partitions = 4;
+  string storage_level = 5;
+  int64 memory_used = 6;
+  int64 disk_used = 7;
+  repeated RddDataDistribution data_distribution = 8;
+  repeated RddPartitionInfo partitions = 9;
+}
+
+message RddDataDistribution {
+  optional string address = 1;
+  int64 memory_used = 2;
+  int64 memory_remaining = 3;
+  int64 disk_used = 4;
+  optional int64 on_heap_memory_used = 5;
+  optional int64 off_heap_memory_used = 6;
+  optional int64 on_heap_memory_remaining = 7;
+  optional int64 off_heap_memory_remaining = 8;
+}
+
+message RddPartitionInfo {
+  string block_name = 1;
+  string storage_level = 2;
+  int64 memory_used = 3;
+  int64 disk_used = 4;
+  repeated string executors = 5;
+}
+
+// As the log has it. Whoever shows the properties must redact them first.
+message Environment {
+  RuntimeInfo runtime = 1;
+  map<string, string> spark_properties = 2;
+  map<string, string> hadoop_properties = 3;
+  map<string, string> system_properties = 4;
+  map<string, string> metrics_properties = 5;
+  map<string, string> classpath_entries = 6;
+}
+
+message RuntimeInfo {
+  optional string java_version = 1;
+  optional string java_home = 2;
+  optional string scala_version = 3;
+}
+
+message ResourceProfiles {
+  repeated ResourceProfileInfo profiles = 1;
+}
+
+message ResourceProfileInfo {
+  int32 id = 1;
+  map<string, ExecutorResourceRequest> executor_resources = 2;
+  map<string, TaskResourceRequest> task_resources = 3;
+}
+
+message ExecutorResourceRequest {
+  string resource_name = 1;
+  int64 amount = 2;
+  string discovery_script = 3;
+  string vendor = 4;
+}
+
+message TaskResourceRequest {
+  string resource_name = 1;
+  double amount = 2;
 }

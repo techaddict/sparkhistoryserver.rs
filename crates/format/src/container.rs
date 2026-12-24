@@ -2,23 +2,33 @@
 use crate::proto::{BlockRef, Index};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"SHSF";
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 const HEADER_LEN: u64 = 6;
 const TRAILER_LEN: u64 = 12;
 const FILE_NAME: &str = "app.shs";
+const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum BlockKind {
-    Summary = 1,
+    App = 1,
+    /// Keys: stage ID and attempt.
     Tasks = 2,
+    Jobs = 3,
+    Stages = 4,
+    /// Keys: stage ID and attempt.
+    StageDetail = 5,
+    Executors = 6,
+    Environment = 7,
+    ResourceProfiles = 8,
+    Rdds = 9,
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.
@@ -28,8 +38,7 @@ pub struct Writer {
     temp: PathBuf,
     target: PathBuf,
     offset: u64,
-    blocks: Vec<BlockRef>,
-    keys: HashSet<(u32, u64, u64)>,
+    blocks: HashMap<(u32, u64, u64), BlockRef>,
 }
 
 impl Writer {
@@ -37,7 +46,13 @@ impl Writer {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let temp = dir.join(format!("{FILE_NAME}.tmp"));
         let mut out = BufWriter::new(
-            File::create(&temp).with_context(|| format!("create {}", temp.display()))?,
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)
+                .with_context(|| format!("create {}", temp.display()))?,
         );
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
@@ -46,18 +61,23 @@ impl Writer {
             temp,
             target: dir.join(FILE_NAME),
             offset: HEADER_LEN,
-            blocks: Vec::new(),
-            keys: HashSet::new(),
+            blocks: HashMap::new(),
         })
     }
 
     pub fn add(&mut self, kind: BlockKind, key_a: u64, key_b: u64, bytes: &[u8]) -> Result<()> {
         ensure!(
-            self.keys.insert((kind as u32, key_a, key_b)),
+            !self.blocks.contains_key(&(kind as u32, key_a, key_b)),
             "{kind:?} block {key_a}/{key_b} was already added"
         );
+        self.replace(kind, key_a, key_b, bytes)
+    }
+
+    /// Adds a block, or puts it in place of the one with the same key. The old bytes stay in the
+    /// file as unused space, so this is for rare cases.
+    pub fn replace(&mut self, kind: BlockKind, key_a: u64, key_b: u64, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes)?;
-        self.blocks.push(BlockRef {
+        let block = BlockRef {
             kind: kind as u32,
             key_a,
             key_b,
@@ -65,13 +85,25 @@ impl Writer {
             offset: self.offset,
             len: bytes.len() as u64,
             crc32c: crc32c::crc32c(bytes),
-        });
+        };
+        self.blocks.insert((kind as u32, key_a, key_b), block);
         self.offset += bytes.len() as u64;
         Ok(())
     }
 
+    /// Reads back a block added earlier.
+    pub fn read(&mut self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
+        let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+        self.out.flush()?;
+        let mut bytes = vec![0; block.len as usize];
+        self.out.get_ref().read_exact_at(&mut bytes, block.offset)?;
+        Ok(Some(bytes))
+    }
+
     pub fn finish(mut self) -> Result<()> {
-        let index = Index { files: vec![FILE_NAME.into()], blocks: self.blocks }.encode_to_vec();
+        let mut blocks: Vec<_> = self.blocks.into_values().collect();
+        blocks.sort_unstable_by_key(|block| block.offset);
+        let index = Index { files: vec![FILE_NAME.into()], blocks }.encode_to_vec();
         let index_len = u32::try_from(index.len()).context("the index is over 4 GiB")?;
         self.out.write_all(&index)?;
         self.out.write_all(&index_len.to_le_bytes())?;
@@ -130,4 +162,22 @@ impl Reader {
         );
         Ok(Some(bytes))
     }
+
+    pub fn message<M: Message + Default>(
+        &self,
+        kind: BlockKind,
+        key_a: u64,
+        key_b: u64,
+    ) -> Result<Option<M>> {
+        self.read(kind, key_a, key_b)?.map(|bytes| unpack(&bytes)).transpose()
+    }
+}
+
+/// How every block except the tasks is stored: a compressed Protobuf message.
+pub fn pack(message: &impl Message) -> Result<Vec<u8>> {
+    Ok(zstd::encode_all(&message.encode_to_vec()[..], ZSTD_LEVEL)?)
+}
+
+pub fn unpack<M: Message + Default>(bytes: &[u8]) -> Result<M> {
+    Ok(M::decode(&zstd::decode_all(bytes)?[..])?)
 }

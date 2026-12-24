@@ -8,11 +8,14 @@ license.workspace = true
 anyhow.workspace = true
 crc32c.workspace = true
 prost.workspace = true
+serde.workspace = true
 zstd.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true
+prost-types.workspace = true
 protox.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
