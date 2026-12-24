@@ -245,10 +245,20 @@ fn reads_back_each_block_by_key() {
 }
 
 #[test]
+fn a_block_can_only_be_added_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"first").unwrap();
+    let error = writer.add(BlockKind::Tasks, 1, 0, b"second").unwrap_err().to_string();
+    assert!(error.contains("already added"), "{error}");
+}
+
+#[test]
 fn unfinished_file_is_not_visible() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = Writer::create(dir.path()).unwrap();
     writer.add(BlockKind::Summary, 0, 0, b"summary").unwrap();
+    assert!(!dir.path().join("app.shs").exists());
     drop(writer);
     assert!(Reader::open(dir.path()).is_err());
 }
@@ -265,6 +275,12 @@ fn damage_is_reported() {
     fs::write(&path, &bad_block).unwrap();
     let reader = Reader::open(dir.path()).unwrap();
     assert!(reader.read(BlockKind::Summary, 0, 0).unwrap_err().to_string().contains("damaged"));
+
+    let mut bad_index = good.clone();
+    bad_index[good.len() - 13] ^= 1; // the last byte before the 12-byte trailer
+    fs::write(&path, &bad_index).unwrap();
+    let error = Reader::open(dir.path()).err().unwrap().to_string();
+    assert!(error.contains("damaged index"), "{error}");
 
     fs::write(&path, &good[..good.len() - 1]).unwrap();
     assert!(Reader::open(dir.path()).is_err());
@@ -291,7 +307,7 @@ Expected: a compile error, `unresolved imports ... BlockKind, Reader, Writer`
 use crate::proto::{BlockRef, Index};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -311,12 +327,14 @@ pub enum BlockKind {
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.
+/// Only one writer may use a folder at a time.
 pub struct Writer {
     out: BufWriter<File>,
     temp: PathBuf,
     target: PathBuf,
     offset: u64,
     blocks: Vec<BlockRef>,
+    keys: HashSet<(u32, u64, u64)>,
 }
 
 impl Writer {
@@ -326,10 +344,21 @@ impl Writer {
         let mut out = BufWriter::new(File::create(&temp)?);
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
-        Ok(Self { out, temp, target: dir.join(FILE_NAME), offset: HEADER_LEN, blocks: Vec::new() })
+        Ok(Self {
+            out,
+            temp,
+            target: dir.join(FILE_NAME),
+            offset: HEADER_LEN,
+            blocks: Vec::new(),
+            keys: HashSet::new(),
+        })
     }
 
     pub fn add(&mut self, kind: BlockKind, key_a: u64, key_b: u64, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.keys.insert((kind as u32, key_a, key_b)),
+            "{kind:?} block {key_a}/{key_b} was already added"
+        );
         self.out.write_all(bytes)?;
         self.blocks.push(BlockRef {
             kind: kind as u32,
@@ -346,8 +375,9 @@ impl Writer {
 
     pub fn finish(mut self) -> Result<()> {
         let index = Index { files: vec![FILE_NAME.into()], blocks: self.blocks }.encode_to_vec();
+        let index_len = u32::try_from(index.len()).context("the index is over 4 GiB")?;
         self.out.write_all(&index)?;
-        self.out.write_all(&(index.len() as u32).to_le_bytes())?;
+        self.out.write_all(&index_len.to_le_bytes())?;
         self.out.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
         self.out.write_all(MAGIC)?;
         self.out.into_inner()?.sync_all()?;
@@ -409,7 +439,7 @@ impl Reader {
 - [ ] **Step 5: Run the tests**
 
 Run: `cargo test -p shs-format`
-Expected: `3 passed`
+Expected: `4 passed`
 
 - [ ] **Step 6: Commit**
 
@@ -654,7 +684,7 @@ fn unpack(base: i64, width: u32, raw: &[u8], rows: usize) -> Result<Vec<i64>> {
 - [ ] **Step 4: Run the tests**
 
 Run: `cargo test -p shs-format`
-Expected: `3 passed` twice
+Expected: `4 passed` and `3 passed`
 
 - [ ] **Step 5: Commit**
 
@@ -876,7 +906,7 @@ git commit -m "feat: read single and rolling event logs"
 
 **Interfaces:**
 - Consumes: `Writer`, `BlockKind` (Task 1); `Column`, `StrBuilder`, `encode` (Task 2); `log::{files, open, next_chunk}` (Task 3).
-- Produces: `convert::convert(log_path: &Path, out_dir: &Path) -> Result<Stats>` with `Stats { bytes: u64, events: u64, tasks: u64 }`; `columns::TASK_ID`, `columns::GC_TIME`, `columns::all() -> Vec<u32>`. It writes one `Summary` block at key 0/0 and one `Tasks` block per stage attempt, at key stage ID/attempt.
+- Produces: `convert::convert(log_path: &Path, out_dir: &Path) -> Result<Stats>` with `Stats { bytes: u64, events: u64, tasks: u64 }`; `columns::TASK_ID`, `columns::GC_TIME`, `columns::all() -> Vec<u32>`. It writes one `Summary` block at key 0/0 and one `Tasks` block per stage attempt, at key stage ID/attempt. A task end with no matching start gets no row, and a stage is never written twice.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -903,14 +933,19 @@ fn lines() -> Vec<String> {
             r#"{{"Event":"{event}","Stage Info":{{"Stage ID":0,"Stage Attempt ID":0,"Stage Name":"count","Number of Tasks":3,"Submission Time":5{end}}}}}"#
         )
     };
-    let start =
-        r#"{"Event":"SparkListenerTaskStart","Stage ID":0,"Stage Attempt ID":0,"Task Info":{}}"#;
+    let start = |id: u64| {
+        format!(
+            r#"{{"Event":"SparkListenerTaskStart","Stage ID":0,"Stage Attempt ID":0,"Task Info":{{"Task ID":{id}}}}}"#
+        )
+    };
     vec![
         r#"{"Event":"SparkListenerLogStart","Spark Version":"4.3.0"}"#.into(),
         r#"{"Event":"SparkListenerApplicationStart","App Name":"demo","App ID":"app-1","Timestamp":1,"User":"u"}"#.into(),
         r#"{"Event":"SparkListenerJobStart","Job ID":0,"Submission Time":4,"Stage Infos":[],"Stage IDs":[0]}"#.into(),
         stage("SparkListenerStageSubmitted", ""),
-        start.into(), start.into(), start.into(),
+        start(0),
+        start(1),
+        start(2),
         task_end(2, 7, false),
         task_end(0, 9, true),
         stage("SparkListenerStageCompleted", r#","Completion Time":30"#),
@@ -972,6 +1007,20 @@ fn bad_input_is_an_error_and_leaves_no_file() {
     fs::write(&log, "{\"Event\":\"SparkListenerTaskEnd\",\"Stage ID\":\n").unwrap();
     assert!(convert(&log, &dir.path().join("out")).is_err());
     assert!(Reader::open(&dir.path().join("out")).is_err());
+}
+
+#[test]
+fn a_task_end_without_its_start_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("app-1");
+    let mut lines = lines();
+    lines.insert(7, task_end(8, 1, false)); // while the stage is open
+    let after_stage = lines.len() - 2;
+    lines.insert(after_stage, task_end(9, 1, false)); // after the stage was written
+    fs::write(&log, lines.join("\n")).unwrap();
+    let stats = convert(&log, &dir.path().join("out")).unwrap();
+    assert_eq!(stats.tasks, 3);
+    check(&dir.path().join("out"));
 }
 ```
 
@@ -1090,6 +1139,14 @@ pub struct TaskStart {
     pub stage: u64,
     #[serde(rename = "Stage Attempt ID", default)]
     pub attempt: u64,
+    #[serde(rename = "Task Info")]
+    pub info: StartedTask,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartedTask {
+    #[serde(rename = "Task ID")]
+    pub id: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1323,7 +1380,7 @@ use rayon::prelude::*;
 use shs_format::container::{BlockKind, Writer};
 use shs_format::proto::{JobSummary, StageSummary, Summary};
 use shs_format::tasks;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::sync_channel;
 
@@ -1392,7 +1449,7 @@ fn parse_chunk(chunk: &[u8]) -> Result<Vec<Event>> {
 
 struct Stage {
     summary: StageSummary,
-    running: i64,
+    running: HashSet<i64>,
     done: bool,
     tasks: Vec<TaskEnd>,
 }
@@ -1402,13 +1459,20 @@ struct State {
     summary: Summary,
     jobs: BTreeMap<u64, JobSummary>,
     open: BTreeMap<(u64, u64), Stage>,
+    written: HashSet<(u64, u64)>,
     stats: Stats,
 }
 
 impl State {
     fn new(writer: Writer) -> Self {
-        let (jobs, open) = (BTreeMap::new(), BTreeMap::new());
-        Self { writer, summary: Summary::default(), jobs, open, stats: Stats::default() }
+        Self {
+            writer,
+            summary: Summary::default(),
+            jobs: BTreeMap::new(),
+            open: BTreeMap::new(),
+            written: HashSet::new(),
+            stats: Stats::default(),
+        }
     }
 
     fn apply(&mut self, event: Event) -> Result<()> {
@@ -1436,44 +1500,59 @@ impl State {
                 job.succeeded = e.result.result == "JobSucceeded";
             }
             Event::StageSubmitted(e) => {
-                self.stage(e.info.id, e.info.attempt).describe(e.info);
+                if let Some(stage) = self.stage((e.info.id, e.info.attempt)) {
+                    stage.describe(e.info);
+                }
             }
             Event::StageCompleted(e) => {
                 let key = (e.info.id, e.info.attempt);
-                let stage = self.stage(key.0, key.1);
-                stage.describe(e.info);
-                stage.done = true;
-                self.close_if_finished(key)?;
+                if let Some(stage) = self.stage(key) {
+                    stage.describe(e.info);
+                    stage.done = true;
+                    self.close_if_finished(key)?;
+                }
             }
-            Event::TaskStart(e) => self.stage(e.stage, e.attempt).running += 1,
+            Event::TaskStart(e) => {
+                if let Some(stage) = self.stage((e.stage, e.attempt)) {
+                    stage.running.insert(e.info.id);
+                }
+            }
             Event::TaskEnd(e) => {
-                self.stats.tasks += 1;
                 let key = (e.stage, e.attempt);
-                let stage = self.stage(key.0, key.1);
-                stage.running -= 1;
+                // Spark can drop events when its queue is full. Its UI has no row for a task without
+                // a start, so skip it. Spark still counts it in the stage's totals; plan 2 adds that.
+                let Some(stage) = self.open.get_mut(&key) else { return Ok(()) };
+                if !stage.running.remove(&e.info.id) {
+                    return Ok(());
+                }
                 match e.info.failed || e.info.killed {
                     true => stage.summary.failed_tasks += 1,
                     false => stage.summary.completed_tasks += 1,
                 }
                 stage.tasks.push(*e);
+                self.stats.tasks += 1;
                 self.close_if_finished(key)?;
             }
         }
         Ok(())
     }
 
-    fn stage(&mut self, id: u64, attempt: u64) -> &mut Stage {
-        self.open.entry((id, attempt)).or_insert_with(|| Stage {
-            summary: StageSummary { stage_id: id, attempt, ..Default::default() },
-            running: 0,
+    /// Finds or starts a stage. Returns `None` once its tasks are written, so it is written once.
+    fn stage(&mut self, key: (u64, u64)) -> Option<&mut Stage> {
+        if self.written.contains(&key) {
+            return None;
+        }
+        Some(self.open.entry(key).or_insert_with(|| Stage {
+            summary: StageSummary { stage_id: key.0, attempt: key.1, ..Default::default() },
+            running: HashSet::new(),
             done: false,
             tasks: Vec::new(),
-        })
+        }))
     }
 
     /// Tasks can end after their stage does, so both must be over before the tasks are written.
     fn close_if_finished(&mut self, key: (u64, u64)) -> Result<()> {
-        if self.open.get(&key).is_some_and(|stage| stage.done && stage.running <= 0) {
+        if self.open.get(&key).is_some_and(|stage| stage.done && stage.running.is_empty()) {
             self.close(key)?;
         }
         Ok(())
@@ -1484,6 +1563,7 @@ impl State {
         stage.tasks.sort_unstable_by_key(|task| task.info.id);
         let block = tasks::encode(stage.tasks.len(), &columns::build(&stage.tasks))?;
         self.writer.add(BlockKind::Tasks, key.0, key.1, &block)?;
+        self.written.insert(key);
         self.summary.stages.push(stage.summary);
         Ok(())
     }
@@ -1513,7 +1593,7 @@ impl Stage {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p shs-replay`
-Expected: `3 passed` twice
+Expected: `4 passed` and `3 passed`
 
 - [ ] **Step 7: Commit**
 
@@ -1648,7 +1728,7 @@ fn run_bench(dir: &Path) -> Result<()> {
 - [ ] **Step 2: Check the whole workspace**
 
 Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-Expected: no warnings, 12 tests pass
+Expected: no warnings, 14 tests pass
 
 - [ ] **Step 3: Check the usage message**
 
