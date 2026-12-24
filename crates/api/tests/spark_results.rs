@@ -187,9 +187,9 @@ fn the_older_of_two_logs_of_one_attempt_is_shown() {
     let logs = dir.path().join("logs");
     std::fs::create_dir(&logs).unwrap();
     let now = std::time::SystemTime::now();
-    for (file, age) in [("a", 20), ("b", 90), ("c", 50)] {
+    for (file, age, attempt) in [("a", 20, 1), ("b", 90, 1), ("c", 50, 2)] {
         let line = format!(
-            r#"{{"Event":"SparkListenerApplicationStart","App Name":"{file}","App ID":"x y","Timestamp":1,"User":"u"}}"#
+            r#"{{"Event":"SparkListenerApplicationStart","App Name":"{file}","App ID":"x y","Timestamp":1,"User":"u","App Attempt ID":"{attempt}"}}"#
         );
         std::fs::write(logs.join(file), line).unwrap();
         let log = std::fs::File::options().write(true).open(logs.join(file)).unwrap();
@@ -198,5 +198,8 @@ fn the_older_of_two_logs_of_one_attempt_is_shown() {
     let library = Library::open(&logs, &dir.path().join("store"), |text| panic!("{text}")).unwrap();
     let response = shs_api::get(&library, "/api/v1/applications/x%20y", "");
     let app: Value = serde_json::from_slice(&response.body).unwrap();
-    assert_eq!((&app["name"], app["attempts"].as_array().unwrap().len()), (&"b".into(), 1));
+    assert_eq!(app["name"], "b");
+    // They started at the same time, so the one read last comes last.
+    let attempts = app["attempts"].as_array().unwrap().iter();
+    assert_eq!(attempts.map(|attempt| &attempt["attemptId"]).collect::<Vec<_>>(), ["2", "1"]);
 }

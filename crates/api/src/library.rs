@@ -52,7 +52,7 @@ impl Library {
                     let entry = apps.entry(app.info.id.clone()).or_default();
                     entry.name = app.info.name.clone();
                     entry.attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
-                    entry.attempts.insert(0, app);
+                    entry.attempts.push(app);
                     entry.attempts.sort_by_key(|app| Reverse(app.info.start_time));
                 }
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
