@@ -2,7 +2,7 @@
 use crate::proto::{BlockRef, Index};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -22,12 +22,14 @@ pub enum BlockKind {
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.
+/// Only one writer may use a folder at a time.
 pub struct Writer {
     out: BufWriter<File>,
     temp: PathBuf,
     target: PathBuf,
     offset: u64,
     blocks: Vec<BlockRef>,
+    keys: HashSet<(u32, u64, u64)>,
 }
 
 impl Writer {
@@ -37,10 +39,21 @@ impl Writer {
         let mut out = BufWriter::new(File::create(&temp)?);
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
-        Ok(Self { out, temp, target: dir.join(FILE_NAME), offset: HEADER_LEN, blocks: Vec::new() })
+        Ok(Self {
+            out,
+            temp,
+            target: dir.join(FILE_NAME),
+            offset: HEADER_LEN,
+            blocks: Vec::new(),
+            keys: HashSet::new(),
+        })
     }
 
     pub fn add(&mut self, kind: BlockKind, key_a: u64, key_b: u64, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.keys.insert((kind as u32, key_a, key_b)),
+            "{kind:?} block {key_a}/{key_b} was already added"
+        );
         self.out.write_all(bytes)?;
         self.blocks.push(BlockRef {
             kind: kind as u32,
@@ -57,8 +70,9 @@ impl Writer {
 
     pub fn finish(mut self) -> Result<()> {
         let index = Index { files: vec![FILE_NAME.into()], blocks: self.blocks }.encode_to_vec();
+        let index_len = u32::try_from(index.len()).context("the index is over 4 GiB")?;
         self.out.write_all(&index)?;
-        self.out.write_all(&(index.len() as u32).to_le_bytes())?;
+        self.out.write_all(&index_len.to_le_bytes())?;
         self.out.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
         self.out.write_all(MAGIC)?;
         self.out.into_inner()?.sync_all()?;

@@ -19,10 +19,20 @@ fn reads_back_each_block_by_key() {
 }
 
 #[test]
+fn a_block_can_only_be_added_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"first").unwrap();
+    let error = writer.add(BlockKind::Tasks, 1, 0, b"second").unwrap_err().to_string();
+    assert!(error.contains("already added"), "{error}");
+}
+
+#[test]
 fn unfinished_file_is_not_visible() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = Writer::create(dir.path()).unwrap();
     writer.add(BlockKind::Summary, 0, 0, b"summary").unwrap();
+    assert!(!dir.path().join("app.shs").exists());
     drop(writer);
     assert!(Reader::open(dir.path()).is_err());
 }
@@ -39,6 +49,12 @@ fn damage_is_reported() {
     fs::write(&path, &bad_block).unwrap();
     let reader = Reader::open(dir.path()).unwrap();
     assert!(reader.read(BlockKind::Summary, 0, 0).unwrap_err().to_string().contains("damaged"));
+
+    let mut bad_index = good.clone();
+    bad_index[good.len() - 13] ^= 1; // the last byte before the 12-byte trailer
+    fs::write(&path, &bad_index).unwrap();
+    let error = Reader::open(dir.path()).err().unwrap().to_string();
+    assert!(error.contains("damaged index"), "{error}");
 
     fs::write(&path, &good[..good.len() - 1]).unwrap();
     assert!(Reader::open(dir.path()).is_err());
