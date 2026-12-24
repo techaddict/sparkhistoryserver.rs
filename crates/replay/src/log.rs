@@ -23,6 +23,10 @@ pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
     }
     ensure!(!parts.is_empty(), "{} has no event files", path.display());
     parts.sort();
+    for pair in parts.windows(2) {
+        let (last, next) = (pair[0].0, pair[1].0);
+        ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
+    }
     Ok(parts.into_iter().map(|(_, path)| path).collect())
 }
 
@@ -47,11 +51,13 @@ pub fn next_chunk(
     chunk.clear();
     chunk.append(carry);
     loop {
+        let start = chunk.len();
         let read = input.take(target as u64).read_to_end(chunk)?;
         if read == 0 {
             return Ok(!chunk.is_empty());
         }
-        if let Some(end) = chunk.iter().rposition(|&byte| byte == b'\n') {
+        if let Some(end) = chunk[start..].iter().rposition(|&byte| byte == b'\n') {
+            let end = start + end;
             carry.extend_from_slice(&chunk[end + 1..]);
             chunk.truncate(end + 1);
             return Ok(true);
