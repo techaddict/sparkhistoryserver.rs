@@ -14,3 +14,4 @@ cargo build --release
 
 - [Design](docs/superpowers/specs/2026-12-23-fast-spark-history-server-design.md)
 - [Plan 1: file format and speed test](docs/superpowers/plans/2026-12-24-history-file-format-and-speed-test.md)
+- [Plan 2: replay rules and REST API](docs/superpowers/plans/2026-12-24-replay-rules-and-rest-api.md), not built yet

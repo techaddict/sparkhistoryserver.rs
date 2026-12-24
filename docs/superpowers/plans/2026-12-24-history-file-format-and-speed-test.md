@@ -23,7 +23,7 @@
 
 ## What this plan leaves out
 
-It keeps only what the speed test needs. These parts of the spec come in later plans:
+It keeps only what the speed test needs. These parts of the spec come in later plans ([plan 2](2026-12-24-replay-rules-and-rest-api.md) has a newer version of this table):
 
 | Plan | Delivers | Done when |
 | --- | --- | --- |
