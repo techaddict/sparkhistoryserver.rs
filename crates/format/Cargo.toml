@@ -1,0 +1,18 @@
+[package]
+name = "shs-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32c.workspace = true
+prost.workspace = true
+zstd.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protox.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

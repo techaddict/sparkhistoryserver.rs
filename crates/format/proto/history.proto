@@ -1,0 +1,63 @@
+syntax = "proto3";
+package shs.v1;
+
+// Where one block is. key_a and key_b depend on the kind, e.g. stage ID and attempt.
+message BlockRef {
+  uint32 kind = 1;
+  uint64 key_a = 2;
+  uint64 key_b = 3;
+  uint32 file = 4;
+  uint64 offset = 5;
+  uint64 len = 6;
+  fixed32 crc32c = 7;
+}
+
+message Index {
+  repeated string files = 1;
+  repeated BlockRef blocks = 2;
+}
+
+// value = base + unsigned little-endian integer of `width` bytes (0, 1, 2, 4 or 8).
+// When dict is not empty, value is a position in dict.
+message ColumnMeta {
+  uint32 id = 1;
+  sint64 base = 2;
+  uint32 width = 3;
+  uint64 offset = 4;
+  uint64 len = 5;
+  repeated string dict = 6;
+}
+
+message TaskHeader {
+  uint32 rows = 1;
+  repeated ColumnMeta columns = 2;
+}
+
+message StageSummary {
+  uint64 stage_id = 1;
+  uint64 attempt = 2;
+  string name = 3;
+  uint32 num_tasks = 4;
+  uint32 completed_tasks = 5;
+  uint32 failed_tasks = 6;
+  optional int64 submitted_ms = 7;
+  optional int64 completed_ms = 8;
+}
+
+message JobSummary {
+  uint64 job_id = 1;
+  optional int64 submitted_ms = 2;
+  optional int64 completed_ms = 3;
+  repeated uint64 stage_ids = 4;
+  bool succeeded = 5;
+}
+
+message Summary {
+  string app_id = 1;
+  string app_name = 2;
+  string spark_version = 3;
+  optional int64 started_ms = 4;
+  optional int64 ended_ms = 5;
+  repeated JobSummary jobs = 6;
+  repeated StageSummary stages = 7;
+}
