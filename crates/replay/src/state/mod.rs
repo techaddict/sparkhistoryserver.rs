@@ -1,0 +1,532 @@
+//! What the log's events add up to, after Spark's `AppStatusListener`. When Spark replays a log,
+//! it saves most things only when they end, and those still open once more at the end of the log.
+mod executors;
+mod stages;
+mod storage;
+mod tasks;
+
+use crate::events::*;
+use crate::metrics::ExecutorMetrics;
+use anyhow::{Context, Result, ensure};
+use executors::{DRIVER, Executor, parse_cpus, task_slots};
+use shs_format::container::{BlockKind, Writer, pack, unpack};
+use shs_format::proto::{
+    App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, Jobs, ProcessSummary,
+    Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData, StageDetail, Stages,
+    TaskResourceRequest,
+};
+use stages::{Job, PENDING, SKIPPED, Stage};
+use std::collections::BTreeMap;
+use storage::Rdd;
+pub use tasks::TaskRow;
+use tasks::Tasks;
+
+/// Stage ID and attempt.
+type StageKey = (i32, i32);
+
+pub struct State {
+    writer: Writer,
+    app: Option<App>,
+    spark_version: String,
+    log_modified: i64,
+    environment: Option<Environment>,
+    profiles: BTreeMap<i32, ResourceProfileInfo>,
+    cpus_per_task: f64,
+    jobs: BTreeMap<i32, Job>,
+    /// Stages that have not ended, or still have tasks running.
+    stages: BTreeMap<StageKey, Stage>,
+    ended_stages: BTreeMap<StageKey, StageData>,
+    executors: BTreeMap<String, Executor>,
+    /// Removed executors that can still get metrics from a stage.
+    dead_executors: BTreeMap<String, Executor>,
+    removed_executors: BTreeMap<String, ExecutorSummary>,
+    processes: BTreeMap<String, ProcessSummary>,
+    rdds: BTreeMap<i32, Rdd>,
+    tasks: Tasks,
+}
+
+impl State {
+    /// `log_modified` is when the event log last changed.
+    pub fn new(writer: Writer, log_modified: i64) -> Self {
+        Self {
+            writer,
+            app: None,
+            spark_version: String::new(),
+            log_modified,
+            environment: None,
+            profiles: BTreeMap::new(),
+            cpus_per_task: 1.0,
+            jobs: BTreeMap::new(),
+            stages: BTreeMap::new(),
+            ended_stages: BTreeMap::new(),
+            executors: BTreeMap::new(),
+            dead_executors: BTreeMap::new(),
+            removed_executors: BTreeMap::new(),
+            processes: BTreeMap::new(),
+            rdds: BTreeMap::new(),
+            tasks: Tasks::default(),
+        }
+    }
+
+    pub fn apply(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::TaskStart(e) => self.task_start(*e),
+            Event::TaskEnd(e) => self.task_end(*e)?,
+            Event::LogStart(e) => self.spark_version = e.version,
+            Event::AppStart(e) => self.app_start(e)?,
+            Event::AppEnd(e) => self.app_end(e),
+            Event::Environment(e) => self.environment(*e),
+            Event::ResourceProfile(e) => self.resource_profile(e),
+            Event::ExecutorAdded(e) => self.executor_added(e),
+            Event::ExecutorRemoved(e) => self.executor_removed(e),
+            Event::Excluded(e, excluded) => self.excluded(&e, excluded),
+            Event::ExcludedForStage(e) => self.excluded_for_stage(&e),
+            Event::BlockManagerAdded(e) => self.block_manager_added(e),
+            Event::BlockUpdated(e) => self.block_updated(&e.info),
+            Event::Unpersist(e) => {
+                if let Some(rdd) = self.rdds.remove(&e.rdd) {
+                    rdd.release(&mut self.executors);
+                }
+            }
+            Event::ProcessAdded(e) => self.process_added(e),
+            Event::MetricsUpdate(e) => {
+                for update in e.updates.unwrap_or_default() {
+                    let stage = (update.stage, update.attempt);
+                    self.executor_metrics(stage, &e.executor, &update.metrics, false);
+                }
+            }
+            Event::StageMetrics(e) => {
+                self.executor_metrics((e.stage, e.attempt), &e.executor, &e.metrics, true);
+            }
+            Event::JobStart(e) => self.job_start(e),
+            Event::JobEnd(e) => self.job_end(&e)?,
+            Event::StageSubmitted(e) => self.stage_submitted(e),
+            Event::StageCompleted(e) => self.stage_completed(e)?,
+        }
+        Ok(())
+    }
+
+    fn app_start(&mut self, e: AppStart) -> Result<()> {
+        let id = e.id.context("the application has no ID")?;
+        self.app = Some(App {
+            id,
+            name: e.name,
+            attempt_id: e.attempt,
+            start_time: e.time,
+            end_time: -1,
+            spark_user: e.user.unwrap_or_default(),
+            ..Default::default()
+        });
+        if let (Some(logs), Some(driver)) = (e.driver_logs, self.executors.get_mut(DRIVER)) {
+            driver.info.executor_logs = logs;
+            driver.info.attributes = e.driver_attributes.unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    fn app_end(&mut self, e: AppEnd) {
+        let Some(app) = &mut self.app else { return };
+        app.end_time = e.time;
+        app.duration = e.time - app.start_time;
+        app.completed = true;
+        app.exit_code = e.exit_code;
+    }
+
+    fn environment(&mut self, mut e: EnvironmentUpdate) {
+        if let Some(cpus) = e.spark.get("spark.task.cpus").and_then(|cpus| parse_cpus(cpus)) {
+            self.cpus_per_task = cpus;
+        }
+        self.environment = Some(Environment {
+            runtime: Some(RuntimeInfo {
+                java_version: e.jvm.remove("Java Version"),
+                java_home: e.jvm.remove("Java Home"),
+                scala_version: e.jvm.remove("Scala Version"),
+            }),
+            spark_properties: e.spark,
+            hadoop_properties: e.hadoop.unwrap_or_default(),
+            system_properties: e.system,
+            metrics_properties: e.metrics.unwrap_or_default(),
+            classpath_entries: e.classpath,
+        });
+    }
+
+    fn resource_profile(&mut self, e: ResourceProfile) {
+        let executor = e.executor.into_iter().map(|(key, r)| {
+            let request = ExecutorResourceRequest {
+                resource_name: r.name,
+                amount: r.amount,
+                discovery_script: r.discovery_script,
+                vendor: r.vendor,
+            };
+            (key, request)
+        });
+        let task = e
+            .task
+            .into_iter()
+            .map(|(key, r)| (key, TaskResourceRequest { resource_name: r.name, amount: r.amount }));
+        let profile = ResourceProfileInfo {
+            id: e.id,
+            executor_resources: executor.collect(),
+            task_resources: task.collect(),
+        };
+        self.profiles.insert(e.id, profile);
+    }
+
+    fn process_added(&mut self, e: ProcessAdded) {
+        let process = self.processes.entry(e.process_id.clone()).or_insert_with(|| {
+            ProcessSummary { id: e.process_id, add_time: e.time, ..Default::default() }
+        });
+        process.host_port = e.info.host_port;
+        process.is_active = true;
+        process.total_cores = e.info.cores;
+        process.process_logs = e.info.log_url_info;
+    }
+
+    // ---- Executors and storage ----
+
+    fn executor(&mut self, id: &str, time: i64) -> &mut Executor {
+        self.executors.entry(id.to_owned()).or_insert_with(|| Executor::new(id, time))
+    }
+
+    fn executor_added(&mut self, e: ExecutorAdded) {
+        let profile = self.profiles.get(&e.info.profile.unwrap_or(0));
+        let cpus = profile.and_then(|p| p.task_resources.get("cpus")).map(|r| r.amount);
+        let max_tasks = task_slots(e.info.cores, cpus.unwrap_or(self.cpus_per_task));
+        self.executor(&e.id, e.time).added(e, max_tasks);
+    }
+
+    fn executor_removed(&mut self, e: ExecutorRemoved) {
+        let Some(mut executor) = self.executors.remove(&e.id) else { return };
+        executor.info.is_active = false;
+        executor.info.remove_time = Some(e.time);
+        executor.info.remove_reason = e.reason;
+        self.removed_executors.insert(e.id.clone(), executor.summary());
+        self.drop_from_rdds(&e.id, false);
+        if self.has_stage_before(e.time) {
+            self.dead_executors.insert(e.id, executor);
+        }
+    }
+
+    fn has_stage_before(&self, time: i64) -> bool {
+        self.stages.values().any(|stage| stage.info.submitted.unwrap_or(0) < time)
+    }
+
+    fn drop_from_rdds(&mut self, executor: &str, keep_sizes: bool) {
+        for rdd in self.rdds.values_mut() {
+            if rdd.remove_share(executor) {
+                rdd.save(&self.executors);
+            }
+        }
+        for rdd in self.rdds.values_mut() {
+            rdd.remove_executor(executor, keep_sizes);
+            rdd.save(&self.executors);
+        }
+    }
+
+    fn excluded(&mut self, e: &Exclusion, excluded: bool) {
+        if let Some(executor) = e.executor_id.as_ref().and_then(|id| self.executors.get_mut(id)) {
+            executor.info.is_excluded = excluded;
+        }
+        if let Some(host) = &e.host_id {
+            for (id, executor) in &mut self.executors {
+                if id != DRIVER && executor.host_name() == host {
+                    executor.info.is_excluded = excluded;
+                }
+            }
+        }
+    }
+
+    fn excluded_for_stage(&mut self, e: &Exclusion) {
+        let mut stage = self.stages.get_mut(&(e.stage_id, e.stage_attempt_id));
+        if let Some(id) = &e.executor_id {
+            if let Some(stage) = &mut stage {
+                stage.exclude(id);
+            }
+            if let Some(executor) = self.executors.get_mut(id) {
+                executor.excluded_in.insert(e.stage_id);
+            }
+        }
+        let Some(host) = &e.host_id else { return };
+        for (id, executor) in self.executors.iter_mut().filter(|(id, _)| *id != DRIVER) {
+            // Spark compares the stage's executors by host only, and the others also by address.
+            if let Some(stage) = stage.as_mut().filter(|_| executor.host.as_ref() == Some(host)) {
+                stage.exclude(id);
+            }
+            if executor.host_name() == host {
+                executor.excluded_in.insert(e.stage_id);
+            }
+        }
+    }
+
+    fn block_manager_added(&mut self, e: BlockManagerAdded) {
+        let id = &e.manager.executor;
+        if self.executor(id, e.time.unwrap_or(-1)).info.host_port.is_some() {
+            // The block manager registered again, so its blocks are gone.
+            self.drop_from_rdds(id, true);
+            let executor = self.executor(id, -1);
+            executor.info.rdd_blocks = 0;
+            executor.info.memory_used = 0;
+            executor.info.disk_used = 0;
+        }
+        self.executor(id, -1).block_manager_added(&e);
+    }
+
+    fn block_updated(&mut self, info: &BlockInfo) {
+        let id = &info.manager.executor;
+        let rdd = info.block.strip_prefix("rdd_").and_then(|rest| rest.split('_').next());
+        let rdd: Option<i32> = rdd.and_then(|id| id.parse().ok());
+        if rdd.is_none() && !info.block.starts_with("broadcast_") {
+            return;
+        }
+        let sign = |used: bool| if info.level.is_valid() && used { 1 } else { -1 };
+        let memory = info.memory * sign(info.level.memory);
+        let disk = info.disk * sign(info.level.disk);
+        if let Some(executor) = self.executors.get_mut(id) {
+            executor.use_storage(&info.level, memory, disk);
+        }
+        let Some(rdd_id) = rdd else { return };
+        let Some(rdd) = self.rdds.get_mut(&rdd_id) else { return };
+        if !info.level.is_valid() && !rdd.has_block(&info.block, id) {
+            return;
+        }
+        let gained = rdd.update_block(info, memory, disk);
+        let mut has_blocks = false;
+        if let Some(executor) = self.executors.get_mut(id) {
+            has_blocks = true;
+            if executor.info.rdd_blocks + gained > 0 {
+                rdd.update_share(executor, &info.level, memory, disk);
+            } else {
+                rdd.remove_share(id);
+            }
+            executor.info.rdd_blocks += gained;
+        }
+        for (other_id, other) in &mut self.rdds {
+            if *other_id == rdd_id || (has_blocks && other.refresh_share(id)) {
+                other.save(&self.executors);
+            }
+        }
+    }
+
+    fn executor_metrics(
+        &mut self,
+        stage: StageKey,
+        id: &str,
+        reading: &ExecutorMetrics,
+        for_stage: bool,
+    ) {
+        if let Some(executor) = self.executors.get_mut(id) {
+            executor.peaks.raise(reading);
+        } else if let Some(executor) = self.dead_executors.get_mut(id).filter(|_| for_stage)
+            && executor.peaks.raise(reading)
+        {
+            self.removed_executors.insert(id.to_owned(), executor.summary());
+        }
+        if let Some(stage) = self.stages.get_mut(&stage) {
+            stage.raise_peaks(id, reading);
+        }
+    }
+
+    // ---- Jobs, stages and tasks ----
+
+    fn job_start(&mut self, mut e: JobStart) {
+        let stages = e.stages.take().unwrap_or_else(|| {
+            let unknown = |id: &i32| StageInfo {
+                id: *id,
+                name: "unknown".into(),
+                details: Some("unknown".into()),
+                ..Default::default()
+            };
+            e.stage_ids.iter().map(unknown).collect()
+        });
+        self.jobs.insert(e.id, Job::new(&e, &stages));
+        for info in stages {
+            self.stage(info).add_job(e.id);
+        }
+    }
+
+    /// Finds or starts the stage, and gives it the newer description.
+    fn stage(&mut self, info: StageInfo) -> &mut Stage {
+        let key = (info.id, info.attempt);
+        match self.stages.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let stage = entry.into_mut();
+                stage.info = info;
+                stage
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Stage::new(info)),
+        }
+    }
+
+    fn job_end(&mut self, e: &JobEnd) -> Result<()> {
+        let Some(job) = self.jobs.get_mut(&e.id).filter(|job| job.running) else { return Ok(()) };
+        let mut skipped = Vec::new();
+        for (key, stage) in &mut self.stages {
+            if stage.status == PENDING && job.has_stage(key.0) {
+                stage.status = SKIPPED;
+                job.stage_skipped(&stage.info);
+                skipped.push(*key);
+            }
+        }
+        job.ended(e.result.result == "JobSucceeded", e.time);
+        skipped.into_iter().try_for_each(|key| self.end_stage(key))
+    }
+
+    fn stage_submitted(&mut self, e: StageSubmitted) {
+        let id = e.info.id;
+        for rdd in &e.info.rdds {
+            if rdd.level.is_valid() {
+                self.rdds.entry(rdd.id).or_insert_with(|| Rdd::new(rdd));
+            }
+        }
+        let running = self.jobs.iter_mut().filter(|(_, job)| job.running && job.has_stage(id));
+        let mut jobs = Vec::new();
+        for (job_id, job) in running {
+            job.stage_submitted(id);
+            jobs.push(*job_id);
+        }
+        let properties = e.properties.unwrap_or_default();
+        self.stage(e.info).submitted(jobs, properties.description, properties.pool);
+    }
+
+    fn stage_completed(&mut self, e: StageCompleted) -> Result<()> {
+        let key = (e.info.id, e.info.attempt);
+        if let Some(stage) = self.stages.get_mut(&key) {
+            stage.completed(e.info);
+            for id in &stage.jobs {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.stage_completed(&stage.info, stage.status);
+                }
+            }
+            for id in &stage.excluded_executors {
+                if let Some(executor) = self.executors.get_mut(id) {
+                    executor.excluded_in.remove(&key.0);
+                }
+            }
+            if stage.has_no_active_tasks() {
+                self.end_stage(key)?;
+            }
+        }
+        if !self.dead_executors.is_empty() {
+            let mut dead = std::mem::take(&mut self.dead_executors);
+            dead.retain(|_, e| self.has_stage_before(e.info.remove_time.unwrap_or(0)));
+            self.dead_executors = dead;
+        }
+        Ok(())
+    }
+
+    fn task_start(&mut self, e: TaskStart) {
+        if let Some(stage) = self.stages.get_mut(&(e.stage, e.attempt)) {
+            stage.task_started(&e.info);
+            for id in &stage.jobs {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.task_started();
+                }
+            }
+        }
+        if let Some(executor) = self.executors.get_mut(&e.info.executor) {
+            executor.task_started();
+        }
+        self.tasks.start(e);
+    }
+
+    fn task_end(&mut self, e: TaskEnd) -> Result<()> {
+        let key = (e.stage, e.attempt);
+        let counts = e.reason.counts();
+        let killed_as = e.reason.killed_as();
+        let had_start = self.tasks.is_running(key, e.info.id);
+        let mut over = false;
+        if let Some(stage) = self.stages.get_mut(&key) {
+            stage.task_ended(&e, had_start, counts, killed_as.as_deref());
+            over = stage.is_over();
+            for id in &stage.jobs {
+                if let Some(job) = self.jobs.get_mut(id) {
+                    job.task_ended(&e, counts, killed_as.as_deref());
+                    if over {
+                        job.save();
+                    }
+                }
+            }
+        }
+        if let Some(executor) = self.executors.get_mut(&e.info.executor) {
+            executor.task_ended(&e);
+        }
+        if had_start {
+            self.tasks.end(e);
+        }
+        match over {
+            true => self.end_stage(key),
+            false => Ok(()),
+        }
+    }
+
+    /// Moves a stage to the ended ones and writes the parts that only its own page needs.
+    fn end_stage(&mut self, key: StageKey) -> Result<()> {
+        let Some(stage) = self.stages.remove(&key) else { return Ok(()) };
+        let (data, mut detail) = stage.finish();
+        self.ended_stages.insert(key, data);
+        let (a, b) = block_key(key);
+        // When two jobs share a stage, Spark can start the stage over after it ended. It then
+        // shows the new stage, with the executors of both.
+        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)? {
+            let mut old: StageDetail = unpack(&old)?;
+            old.executors.append(&mut detail.executors);
+            old.speculation = detail.speculation.or(old.speculation);
+            detail = old;
+        }
+        self.writer.replace(BlockKind::StageDetail, a, b, &pack(&detail)?)?;
+        self.tasks.write(key, &mut self.writer)
+    }
+
+    /// Writes what is left. Returns the number of tasks.
+    pub fn finish(mut self) -> Result<u64> {
+        for key in self.stages.keys().copied().collect::<Vec<_>>() {
+            if let Some(stage) = self.stages.get_mut(&key) {
+                stage.save_executors();
+            }
+            self.end_stage(key)?;
+        }
+        let tasks = self.tasks.finish(&mut self.writer)?;
+
+        let mut app = self.app.context("the log has no application start")?;
+        ensure!(!app.id.is_empty(), "the application has no ID");
+        app.app_spark_version = self.spark_version;
+        app.last_updated = self.log_modified;
+
+        let mut jobs = Vec::new();
+        for mut job in self.jobs.into_values() {
+            if job.running {
+                job.save();
+            }
+            jobs.extend(job.saved);
+        }
+        for rdd in self.rdds.values_mut() {
+            rdd.save(&self.executors);
+        }
+        let mut executors = self.removed_executors;
+        executors.extend(self.executors.into_iter().map(|(id, e)| (id, e.summary())));
+        let executors = Executors {
+            executors: executors.into_values().collect(),
+            processes: self.processes.into_values().collect(),
+        };
+        let stages = Stages { stages: self.ended_stages.into_values().collect() };
+        let rdds = Rdds { rdds: self.rdds.into_iter().map(|(id, rdd)| rdd.info(id)).collect() };
+        let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
+
+        let mut writer = self.writer;
+        writer.add(BlockKind::App, 0, 0, &pack(&app)?)?;
+        writer.add(BlockKind::Jobs, 0, 0, &pack(&Jobs { jobs })?)?;
+        writer.add(BlockKind::Stages, 0, 0, &pack(&stages)?)?;
+        writer.add(BlockKind::Executors, 0, 0, &pack(&executors)?)?;
+        writer.add(BlockKind::Rdds, 0, 0, &pack(&rdds)?)?;
+        writer.add(BlockKind::ResourceProfiles, 0, 0, &pack(&profiles)?)?;
+        if let Some(environment) = self.environment {
+            writer.add(BlockKind::Environment, 0, 0, &pack(&environment)?)?;
+        }
+        writer.finish()?;
+        Ok(tasks)
+    }
+}
+
+fn block_key(stage: StageKey) -> (u64, u64) {
+    (stage.0 as u64, stage.1 as u64)
+}
