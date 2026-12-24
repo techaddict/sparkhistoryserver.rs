@@ -1779,7 +1779,7 @@ shs-replay = { path = "../replay" }
 `crates/cli/src/main.rs`:
 
 ```rust
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::Summary;
@@ -1830,6 +1830,7 @@ fn run_bench(dir: &Path) -> Result<()> {
     let bytes =
         reader.read(BlockKind::Tasks, stage.stage_id, stage.attempt)?.context("no tasks")?;
     let block = TaskBlock::parse(bytes)?;
+    ensure!(block.rows() > 0, "the largest stage has no tasks");
     let rows = block.page(columns::GC_TIME, columns::TASK_ID, true, 0, 20)?;
     for column in columns::all() {
         std::hint::black_box((block.column(column)?, &rows));
@@ -1874,10 +1875,9 @@ git commit -m "feat: add convert and bench commands"
 `bench/seed_log.py`:
 
 ```python
-"""Runs a one-minute Spark job with event logging on. Usage: seed_log.py OUT_FOLDER"""
+"""Runs three 10,000-task queries, about a minute, with event logging on. Usage: seed_log.py OUT_FOLDER"""
 import os
 import sys
-import time
 
 from pyspark.sql import SparkSession
 
@@ -1894,8 +1894,7 @@ spark = (
     .getOrCreate()
 )
 spark.sparkContext.setLogLevel("ERROR")
-start = time.time()
-while time.time() - start < 60:
+for _ in range(3):
     counts = spark.range(0, 20000, 1, 16).selectExpr("id % 997 k", "id v").groupBy("k").count()
     counts.write.format("noop").mode("overwrite").save()
 spark.stop()
@@ -1918,7 +1917,7 @@ import zstandard
 
 APP = "app-bigbench-0001"
 COPIES_PER_FILE = 4
-COPY_SPAN_MS = 70_000
+MIN_COPY_SPAN_MS = 70_000
 TIMES = {"Launch Time", "Finish Time", "Submission Time", "Completion Time", "time", "Getting Result Time"}
 METRICS = [
     "Executor Run Time", "Executor CPU Time", "Executor Deserialize Time", "Executor Deserialize CPU Time",
@@ -1926,7 +1925,9 @@ METRICS = [
 ]
 IDS = ["Job ID", "Stage ID", "Task ID", "executionId", "rootExecutionId"]
 NUMBER = re.compile(r'"(%s)":(\d+)' % "|".join(IDS + sorted(TIMES) + METRICS))
-STAGE_IDS = re.compile(r'("Stage IDs":\[)([\d,]*)\]')
+# A stage's own parents are followed by "Details". Other "Parent IDs" belong to RDDs.
+STAGE_IDS = re.compile(r'("Stage IDs":\[|"Parent IDs":\[(?=[\d,]*\],"Details"))([\d,]*)\]')
+FINISHED = re.compile(r'"(?:Finish Time|Submission Time|Completion Time|time)":(\d+)')
 SQL_ID = re.compile(r'"spark\.sql\.execution(\.root)?\.id":"(\d+)"')
 
 
@@ -1952,13 +1953,18 @@ def id_steps(body):
     return steps
 
 
-def shift(line, copy, steps, rng):
+def copy_span(body):
+    times = [int(value) for line in body for value in FINISHED.findall(line) if value != "0"]
+    return max(MIN_COPY_SPAN_MS, max(times) - min(times) + 1000)
+
+
+def shift(line, copy, span, steps, rng):
     def number(match):
         key, value = match[1], int(match[2])
         if key in steps:
             value += copy * steps[key]
         elif key in TIMES:
-            value += copy * COPY_SPAN_MS if value else 0
+            value += copy * span if value else 0
         else:
             value = int(value * rng.uniform(0.6, 1.6)) + rng.randrange(4)
         return f'"{key}":{value}'
@@ -1975,7 +1981,7 @@ def shift(line, copy, steps, rng):
 def write_file(job):
     seed, number, copies, is_last, out = job
     head, body, tail = read_seed(seed)
-    steps, rng = id_steps(body), random.Random(number)
+    span, steps, rng = copy_span(body), id_steps(body), random.Random(number)
     raw = tasks = 0
     with open(f"{out}/events_{number}_{APP}.zstd", "wb") as file:
         with zstandard.ZstdCompressor().stream_writer(file) as stream:
@@ -1990,10 +1996,10 @@ def write_file(job):
                 write(re.sub(r'"App ID":"[^"]+"', f'"App ID":"{APP}"', line))
             for copy in copies:
                 for line in body:
-                    write(shift(line, copy, steps, rng))
+                    write(shift(line, copy, span, steps, rng))
                     tasks += line.startswith('{"Event":"SparkListenerTaskEnd"')
             if is_last:
-                end = lambda m: f'"Timestamp":{int(m[1]) + copies[-1] * COPY_SPAN_MS}'
+                end = lambda m: f'"Timestamp":{int(m[1]) + copies[-1] * span}'
                 for line in tail:
                     write(re.sub(r'"Timestamp":(\d+)', end, line))
     return raw, tasks
@@ -2023,10 +2029,13 @@ Usage: wide_log.py EVENTS_FILE.zstd OUT.zstd"""
 import io
 import re
 import sys
+from collections import Counter
 
 import zstandard
 
 TASKS = 100_000
+TASK_IDS = re.compile(r'"Task ID":\d+,"Index":\d+')
+STAGE_ID = re.compile(r'"Stage ID":(\d+)')
 
 
 def main(source, target):
@@ -2034,26 +2043,28 @@ def main(source, target):
         reader = zstandard.ZstdDecompressor().stream_reader(raw, read_across_frames=True)
         lines = io.TextIOWrapper(reader, encoding="utf8").read().splitlines()
 
-    is_end = '{"Event":"SparkListenerTaskEnd"'
-    sizes = {}
-    for line in lines:
-        if line.startswith(is_end):
-            stage = int(re.search(r'"Stage ID":(\d+)', line)[1])
-            sizes[stage] = sizes.get(stage, 0) + 1
-    stage = max(sizes, key=sizes.get)
-    of_stage = re.compile(r'"Stage ID":%d\b' % stage)
-    head = [l for l in lines if l.startswith(('{"Event":"SparkListenerLogStart', '{"Event":"SparkListenerApplicationStart'))]
-    ends = [l for l in lines if l.startswith(is_end) and of_stage.search(l[:120])]
-    stage_done = next(l for l in lines if l.startswith('{"Event":"SparkListenerStageCompleted"') and of_stage.search(l))
+    def events(name):
+        return [line for line in lines if line.startswith(f'{{"Event":"SparkListener{name}"')]
+
+    # Tasks come from every stage, so their values repeat as little as possible.
+    ends = events("TaskEnd")
+    stage = Counter(STAGE_ID.search(line)[1] for line in ends).most_common(1)[0][0]
+    start = next(line for line in events("TaskStart") if STAGE_ID.search(line)[1] == stage)
+    done = next(line for line in events("StageCompleted") if STAGE_ID.search(line)[1] == stage)
 
     with open(target, "wb") as raw, zstandard.ZstdCompressor().stream_writer(raw) as out:
-        for line in head:
+
+        def write(line):
             out.write((line + "\n").encode())
+
+        for line in events("LogStart") + events("ApplicationStart"):
+            write(line)
         for task in range(TASKS):
-            line = re.sub(r'"Task ID":\d+,"Index":\d+', f'"Task ID":{task},"Index":{task}', ends[task % len(ends)], count=1)
-            line = re.sub(r'"JVM GC Time":\d+', f'"JVM GC Time":{task * 7919 % 5003}', line)
-            out.write((line + "\n").encode())
-        out.write((stage_done + "\n").encode())
+            ids = f'"Task ID":{task},"Index":{task}'
+            write(TASK_IDS.sub(ids, start, count=1))
+            end = STAGE_ID.sub(f'"Stage ID":{stage}', ends[task % len(ends)], count=1)
+            write(TASK_IDS.sub(ids, end, count=1))
+        write(done)
 
 
 if __name__ == "__main__":
@@ -2071,7 +2082,7 @@ python3 -m venv /tmp/shs-venv && /tmp/shs-venv/bin/pip install pyspark==4.3.0 zs
 /tmp/shs-venv/bin/python bench/wide_log.py /tmp/shs-large/eventlog_v2_app-bigbench-0001/events_1_app-bigbench-0001.zstd /tmp/shs-wide.zstd
 ```
 
-Expected: `large_log.py` prints about 34 GB of JSON and 5.4 million tasks. The exact numbers depend on how many queries `seed_log.py` fits into a minute.
+Expected: `large_log.py` prints about 34 GB of JSON and 5,408,640 tasks.
 
 - [ ] **Step 3: Convert and time them**
 
@@ -2083,29 +2094,36 @@ cargo build --release
 ./target/release/shs bench /tmp/shs-out-wide
 ```
 
-Expected, from the trial run of this code on 4 cores:
+Run each `bench` command five times and note the range. Expected: the conversions report 5,408,640 and 100,000 tasks. Times from the trial run of this code on 4 cores:
 
 | Measure | Target | Trial run |
 | --- | --- | --- |
-| Convert 33.9 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 35.0 s, 79 MB peak memory |
+| Convert 33.9 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 34.4 s, 78 MB peak memory |
 | Stored size | under 775 MB, the zstd log | 122 MB |
-| Open the job (index and summary) | under 500 ms | 0.5 to 0.9 ms |
-| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 22 ms |
+| Open the job (index and summary) | under 500 ms | 0.5 to 0.9 ms, up to 9 ms with a cold cache |
+| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 25 to 32 ms, cold or cached |
 
-Read these with care. The converter does less than Spark here: SQL plans, per-operator metrics, executors and the environment come in plan 2, and will add time and size. The read times leave out HTTP and page building, and the files were already in the system's file cache. The logs are generated by repeating one small job, so real logs may compress less well.
+Peak memory is `ru_maxrss` from Python's `resource.getrusage(resource.RUSAGE_CHILDREN)` after running the command as a child process. A cold cache means the file was dropped with `os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)` first.
+
+Read these with care, and keep these notes in the README:
+
+- The converter does less than Spark here. SQL plans, per-operator metrics, executors and the environment come in plan 2, and will add time and size.
+- It used 85 s of processor time across several cores, so part of the gain over Spark is parallel work.
+- The read times leave out HTTP and page building.
+- The logs repeat one small job. Real logs may compress less well, which also makes reading slower.
 
 - [ ] **Step 4: Record the results**
 
-Write `bench/README.md` with the machine's core count, the four commands above, the numbers they printed, and this Spark baseline for the same log:
+Write `bench/README.md` with the machine's core count, the four commands above, the numbers they printed, and this Spark baseline for a log of the same size and shape:
 
-| Spark 4.3.0 history server, same log, 4 cores | First open | Peak memory |
+| Spark 4.3.0 history server, 33.9 GB of JSON, 4 cores | First open | Peak memory |
 | --- | --- | --- |
 | Saving to disk (RocksDB, Protobuf), 4 GB heap | 1,270 s | 1.5 GB |
 | Reopening that saved copy after a restart | 1.5 s | 0.8 GB |
 | In memory, 10 GB heap | 370 s | 4.7 GB |
 | In memory, default 1 GB heap | fails after 267 s, out of memory | 1.3 GB |
 
-Spark's saved copy takes 1,660 MB. Once the job is open, its pages take 0.05 to 0.3 s, apart from the first stage page in memory at 2.8 s.
+Spark's saved copy takes 1,660 MB. Once the job is open, its pages take up to 0.3 s, apart from the first stage page in memory at 2.8 s.
 
 If a target is missed, say which one and by how much, and stop for a decision before plan 2.
 
