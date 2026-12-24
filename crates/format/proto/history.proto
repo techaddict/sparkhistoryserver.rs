@@ -18,7 +18,7 @@ message Index {
 }
 
 // value = base + unsigned little-endian integer of `width` bytes (0, 1, 2, 4 or 8).
-// When dict is not empty, value is a position in dict.
+// In a text column, value is a position in dict.
 message ColumnMeta {
   uint32 id = 1;
   sint64 base = 2;
@@ -26,6 +26,7 @@ message ColumnMeta {
   uint64 offset = 4;
   uint64 len = 5;
   repeated string dict = 6;
+  bool text = 7;
 }
 
 message TaskHeader {

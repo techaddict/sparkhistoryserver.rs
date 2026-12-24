@@ -4,13 +4,19 @@ use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode};
 fn columns_round_trip_at_every_width() {
     let mut hosts = StrBuilder::default();
     ["a", "b", "a"].iter().for_each(|h| hosts.push(h));
+    let hosts = hosts.finish();
+    assert_eq!(hosts, Column::Str { dict: vec!["a".into(), "b".into()], codes: vec![0, 1, 0] });
     let columns = vec![
         (1, Column::Int(vec![5, 5, 5])),
         (2, Column::Int(vec![-1, 0, 254])),
         (3, Column::Int(vec![0, 65_535, 1])),
         (4, Column::Int(vec![0, 4_294_967_295, 1])),
         (5, Column::Int(vec![i64::MIN, 0, i64::MAX])),
-        (6, hosts.finish()),
+        (6, hosts),
+        (7, Column::Int(vec![0, 256, 1])),
+        (8, Column::Int(vec![0, 65_536, 1])),
+        (9, Column::Int(vec![0, 4_294_967_296, 1])),
+        (10, Column::Str { dict: vec!["x".into()], codes: vec![0, 0, 0] }),
     ];
     let block = TaskBlock::parse(encode(3, &columns).unwrap()).unwrap();
     assert_eq!(block.rows(), 3);
@@ -20,12 +26,20 @@ fn columns_round_trip_at_every_width() {
 }
 
 #[test]
+fn a_text_column_without_rows_stays_text() {
+    let columns = vec![(1, StrBuilder::default().finish())];
+    let block = TaskBlock::parse(encode(0, &columns).unwrap()).unwrap();
+    assert_eq!(block.column(1).unwrap(), columns[0].1);
+}
+
+#[test]
 fn pages_sort_both_ways_with_task_id_ties() {
     let columns = vec![(1, Column::Int(vec![13, 11, 12, 10])), (2, Column::Int(vec![7, 9, 7, 1]))];
     let block = TaskBlock::parse(encode(4, &columns).unwrap()).unwrap();
     assert_eq!(block.page(2, 1, false, 0, 4).unwrap(), [3, 2, 0, 1]);
     assert_eq!(block.page(2, 1, true, 0, 4).unwrap(), [1, 0, 2, 3]);
     assert_eq!(block.page(2, 1, false, 2, 1).unwrap(), [0]);
+    assert_eq!(block.page(2, 1, true, 0, 1).unwrap(), [1]);
 }
 
 #[test]
