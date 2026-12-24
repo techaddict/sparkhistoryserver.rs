@@ -28,7 +28,7 @@ It keeps only what the speed test needs. These parts of the spec come in later p
 | Plan | Delivers | Done when |
 | --- | --- | --- |
 | 1 (this one) | File format, conversion of jobs, stages and tasks, speed test | the targets above are met or a miss is explained |
-| 2 | All of Spark's replay rules, the other log codecs, compacted logs, logs cut off by a crash, tasks still running when the log ends, the row limits, the REST API | Spark's 61 saved API results match, then live API comparison |
+| 2 | All of Spark's replay rules, the other log codecs, compacted logs, logs cut off by a crash, tasks still running when the log ends, a new format version, the row limits, the REST API | Spark's 61 saved API results match, then live API comparison |
 | 3 | The server and its pages, S3 and HDFS, background conversion | the HTML, table and browser comparisons match |
 | 4 | The Spark plugin for 4.0 to 4.4 | its files hold the same data as converted logs |
 | 5 | Full match run and the targets, on S3 and HDFS too | 100% match, apart from the reviewed list |
@@ -340,9 +340,11 @@ pub struct Writer {
 
 impl Writer {
     pub fn create(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let temp = dir.join(format!("{FILE_NAME}.tmp"));
-        let mut out = BufWriter::new(File::create(&temp)?);
+        let mut out = BufWriter::new(
+            File::create(&temp).with_context(|| format!("create {}", temp.display()))?,
+        );
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
         Ok(Self {
@@ -1077,6 +1079,21 @@ fn ends_without_a_start_are_skipped() {
     assert_eq!(stats.tasks, 3);
     check(&dir.path().join("out"));
 }
+
+#[test]
+fn a_bad_line_is_named_by_file_and_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("eventlog_v2_app");
+    fs::create_dir(&log).unwrap();
+    let good = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":40}"#;
+    fs::write(log.join("events_1_app"), format!("{good}\n")).unwrap();
+    // The bad lines are over 4 MB into the file, so the count must carry over between chunks.
+    let bad = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":"x"}"#;
+    let text = format!("{}\n{bad}\n{bad}\n", format!("{good}\n").repeat(100_000));
+    fs::write(log.join("events_2_app"), text).unwrap();
+    let error = format!("{:#}", convert(&log, &dir.path().join("out")).unwrap_err());
+    assert!(error.contains("events_2_app, line 100002:"), "{error}");
+}
 ```
 
 `crates/replay/tests/convert_columns.rs`:
@@ -1499,8 +1516,9 @@ use shs_format::container::{BlockKind, Writer};
 use shs_format::proto::{JobSummary, StageSummary, Summary};
 use shs_format::tasks;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
-use std::sync::mpsc::sync_channel;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 const CHUNK_BYTES: usize = 4 << 20;
 
@@ -1511,15 +1529,21 @@ pub struct Stats {
     pub tasks: u64,
 }
 
+/// Whole lines from one log file.
+struct Chunk {
+    path: Arc<PathBuf>,
+    text: Vec<u8>,
+}
+
 pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
     let files = log::files(log_path)?;
     let mut state = State::new(Writer::create(out_dir)?);
-    let (send, receive) = sync_channel::<Result<Vec<u8>>>(2 * rayon::current_num_threads());
+    let (send, receive) = sync_channel::<Result<Chunk>>(2 * rayon::current_num_threads());
 
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             for file in files {
-                if let Err(error) = read_file(&file, &send) {
+                if let Err(error) = read_file(file, &send) {
                     // The receiver only goes away after its own error, which is reported instead.
                     let _ = send.send(Err(error));
                     return;
@@ -1527,16 +1551,24 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
             }
         });
         let receive = receive; // dropped on error, which stops the reader
+        let (mut file, mut lines_before) = (Arc::new(PathBuf::new()), 0);
         while let Ok(first) = receive.recv() {
             let mut batch = vec![first?];
             while batch.len() < rayon::current_num_threads() {
                 let Ok(next) = receive.recv() else { break };
                 batch.push(next?);
             }
-            let parsed: Vec<Vec<Event>> =
-                batch.par_iter().map(|chunk| parse_chunk(chunk)).collect::<Result<_>>()?;
-            for (chunk, events) in batch.iter().zip(parsed) {
-                state.stats.bytes += chunk.len() as u64;
+            let parsed: Vec<Parsed> = batch.par_iter().map(parse_chunk).collect();
+            for (chunk, parsed) in batch.iter().zip(parsed) {
+                if file != chunk.path {
+                    (file, lines_before) = (chunk.path.clone(), 0);
+                }
+                let (events, lines) = parsed.map_err(|(error, line)| {
+                    let line = lines_before + line + 1;
+                    error.context(format!("{}, line {line}", file.display()))
+                })?;
+                lines_before += lines;
+                state.stats.bytes += chunk.text.len() as u64;
                 for event in events {
                     state.apply(event)?;
                 }
@@ -1547,22 +1579,34 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
     state.finish()
 }
 
-fn read_file(path: &Path, send: &std::sync::mpsc::SyncSender<Result<Vec<u8>>>) -> Result<()> {
-    let mut input = log::open(path)?;
+fn read_file(path: PathBuf, send: &SyncSender<Result<Chunk>>) -> Result<()> {
+    let path = Arc::new(path);
+    let mut input = log::open(&path)?;
     let mut carry = Vec::new();
     loop {
-        let mut chunk = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
-        let more = log::next_chunk(&mut *input, &mut carry, &mut chunk, CHUNK_BYTES)
+        let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
+        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES)
             .with_context(|| format!("read {}", path.display()))?;
-        if !more || send.send(Ok(chunk)).is_err() {
+        if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
             return Ok(());
         }
     }
 }
 
-fn parse_chunk(chunk: &[u8]) -> Result<Vec<Event>> {
-    let lines = chunk.split(|&byte| byte == b'\n').filter(|line| !line.is_empty());
-    lines.filter_map(|line| parse(line).transpose()).collect()
+/// A chunk's events and its number of lines, or the error and how many lines come before it.
+type Parsed = Result<(Vec<Event>, usize), (anyhow::Error, usize)>;
+
+fn parse_chunk(chunk: &Chunk) -> Parsed {
+    let mut events = Vec::new();
+    let mut lines = 0;
+    for line in chunk.text.split_inclusive(|&byte| byte == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        if !text.is_empty() {
+            events.extend(parse(text).map_err(|error| (error, lines))?);
+        }
+        lines += 1;
+    }
+    Ok((events, lines))
 }
 
 struct Stage {
@@ -1711,7 +1755,7 @@ impl Stage {
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test -p shs-replay`
-Expected: `5 passed`, `1 passed` and `4 passed`
+Expected: `6 passed`, `1 passed` and `4 passed`
 
 - [ ] **Step 7: Commit**
 
@@ -1847,7 +1891,7 @@ fn run_bench(dir: &Path) -> Result<()> {
 - [ ] **Step 2: Check the whole workspace**
 
 Run: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`
-Expected: no warnings, 18 tests pass
+Expected: no warnings, 19 tests pass
 
 - [ ] **Step 3: Check the usage message**
 
@@ -2073,7 +2117,7 @@ if __name__ == "__main__":
 
 - [ ] **Step 2: Generate the logs**
 
-This needs Java 17 or later and about 1 GB of disk, and takes about 8 minutes.
+This needs Rust, Java 17 or later, Python 3 and about 2 GB of disk, and takes about 8 minutes.
 
 ```bash
 python3 -m venv /tmp/shs-venv && /tmp/shs-venv/bin/pip install pyspark==4.3.0 zstandard
@@ -2107,6 +2151,7 @@ Peak memory is `ru_maxrss` from Python's `resource.getrusage(resource.RUSAGE_CHI
 
 Read these with care, and keep these notes in the README:
 
+- "Events" counts only the kinds this step uses, so it is lower than the number of lines in the log.
 - The converter does less than Spark here. SQL plans, per-operator metrics, executors and the environment come in plan 2, and will add time and size.
 - It used 85 s of processor time across several cores, so part of the gain over Spark is parallel work.
 - The read times leave out HTTP and page building.

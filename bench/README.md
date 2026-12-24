@@ -4,7 +4,7 @@ This test converts a large event log, opens the result, and sorts a stage of 100
 
 ## How to run it
 
-You need Java 17 or later, Python 3 and about 1 GB of disk. Making the logs takes several minutes.
+You need Rust, Java 17 or later, Python 3 and about 2 GB of disk. Making the logs takes several minutes.
 
 Make the logs:
 
@@ -56,7 +56,7 @@ What each command printed:
 
 How these were measured:
 
-- Each `bench` command ran five times cached and five times cold. The large log was converted four times, the wide log once.
+- Each `bench` command ran five times cached and five times cold. The large log was converted four times, the wide log once. Later runs on this machine took 27 to 33 s.
 - Cold means the file was dropped from the system's cache first, with `os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)` after a sync. We checked that none of it was left in the cache. The machine under the virtual machine may still have had it cached.
 - Peak memory is `ru_maxrss` from Python's `resource.getrusage(resource.RUSAGE_CHILDREN)`, with `convert` run as a child process. Processor time is user plus system time from the same call.
 
@@ -75,6 +75,7 @@ Spark's saved copy takes 1,660 MB. Once the job is open, its pages take up to 0.
 
 ## How to read the numbers
 
+- "Events" counts only the kinds this step uses, so it is lower than the number of lines in the log.
 - The converter does less than Spark here. SQL plans, per-operator metrics, executors and the environment come in plan 2, and will add time and size.
 - It used 69 to 79 s of processor time across several cores, so part of the gain over Spark is parallel work.
 - The read times leave out HTTP and page building.
