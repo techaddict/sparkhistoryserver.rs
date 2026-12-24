@@ -34,9 +34,11 @@ pub struct Writer {
 
 impl Writer {
     pub fn create(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let temp = dir.join(format!("{FILE_NAME}.tmp"));
-        let mut out = BufWriter::new(File::create(&temp)?);
+        let mut out = BufWriter::new(
+            File::create(&temp).with_context(|| format!("create {}", temp.display()))?,
+        );
         out.write_all(MAGIC)?;
         out.write_all(&VERSION.to_le_bytes())?;
         Ok(Self {

@@ -125,3 +125,18 @@ fn ends_without_a_start_are_skipped() {
     assert_eq!(stats.tasks, 3);
     check(&dir.path().join("out"));
 }
+
+#[test]
+fn a_bad_line_is_named_by_file_and_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("eventlog_v2_app");
+    fs::create_dir(&log).unwrap();
+    let good = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":40}"#;
+    fs::write(log.join("events_1_app"), format!("{good}\n")).unwrap();
+    // The bad lines are over 4 MB into the file, so the count must carry over between chunks.
+    let bad = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":"x"}"#;
+    let text = format!("{}\n{bad}\n{bad}\n", format!("{good}\n").repeat(100_000));
+    fs::write(log.join("events_2_app"), text).unwrap();
+    let error = format!("{:#}", convert(&log, &dir.path().join("out")).unwrap_err());
+    assert!(error.contains("events_2_app, line 100002:"), "{error}");
+}

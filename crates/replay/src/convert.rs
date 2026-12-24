@@ -8,8 +8,9 @@ use shs_format::container::{BlockKind, Writer};
 use shs_format::proto::{JobSummary, StageSummary, Summary};
 use shs_format::tasks;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
-use std::sync::mpsc::sync_channel;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{SyncSender, sync_channel};
 
 const CHUNK_BYTES: usize = 4 << 20;
 
@@ -20,15 +21,21 @@ pub struct Stats {
     pub tasks: u64,
 }
 
+/// Whole lines from one log file.
+struct Chunk {
+    path: Arc<PathBuf>,
+    text: Vec<u8>,
+}
+
 pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
     let files = log::files(log_path)?;
     let mut state = State::new(Writer::create(out_dir)?);
-    let (send, receive) = sync_channel::<Result<Vec<u8>>>(2 * rayon::current_num_threads());
+    let (send, receive) = sync_channel::<Result<Chunk>>(2 * rayon::current_num_threads());
 
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             for file in files {
-                if let Err(error) = read_file(&file, &send) {
+                if let Err(error) = read_file(file, &send) {
                     // The receiver only goes away after its own error, which is reported instead.
                     let _ = send.send(Err(error));
                     return;
@@ -36,16 +43,24 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
             }
         });
         let receive = receive; // dropped on error, which stops the reader
+        let (mut file, mut lines_before) = (Arc::new(PathBuf::new()), 0);
         while let Ok(first) = receive.recv() {
             let mut batch = vec![first?];
             while batch.len() < rayon::current_num_threads() {
                 let Ok(next) = receive.recv() else { break };
                 batch.push(next?);
             }
-            let parsed: Vec<Vec<Event>> =
-                batch.par_iter().map(|chunk| parse_chunk(chunk)).collect::<Result<_>>()?;
-            for (chunk, events) in batch.iter().zip(parsed) {
-                state.stats.bytes += chunk.len() as u64;
+            let parsed: Vec<Parsed> = batch.par_iter().map(parse_chunk).collect();
+            for (chunk, parsed) in batch.iter().zip(parsed) {
+                if file != chunk.path {
+                    (file, lines_before) = (chunk.path.clone(), 0);
+                }
+                let (events, lines) = parsed.map_err(|(error, line)| {
+                    let line = lines_before + line + 1;
+                    error.context(format!("{}, line {line}", file.display()))
+                })?;
+                lines_before += lines;
+                state.stats.bytes += chunk.text.len() as u64;
                 for event in events {
                     state.apply(event)?;
                 }
@@ -56,22 +71,34 @@ pub fn convert(log_path: &Path, out_dir: &Path) -> Result<Stats> {
     state.finish()
 }
 
-fn read_file(path: &Path, send: &std::sync::mpsc::SyncSender<Result<Vec<u8>>>) -> Result<()> {
-    let mut input = log::open(path)?;
+fn read_file(path: PathBuf, send: &SyncSender<Result<Chunk>>) -> Result<()> {
+    let path = Arc::new(path);
+    let mut input = log::open(&path)?;
     let mut carry = Vec::new();
     loop {
-        let mut chunk = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
-        let more = log::next_chunk(&mut *input, &mut carry, &mut chunk, CHUNK_BYTES)
+        let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
+        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES)
             .with_context(|| format!("read {}", path.display()))?;
-        if !more || send.send(Ok(chunk)).is_err() {
+        if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
             return Ok(());
         }
     }
 }
 
-fn parse_chunk(chunk: &[u8]) -> Result<Vec<Event>> {
-    let lines = chunk.split(|&byte| byte == b'\n').filter(|line| !line.is_empty());
-    lines.filter_map(|line| parse(line).transpose()).collect()
+/// A chunk's events and its number of lines, or the error and how many lines come before it.
+type Parsed = Result<(Vec<Event>, usize), (anyhow::Error, usize)>;
+
+fn parse_chunk(chunk: &Chunk) -> Parsed {
+    let mut events = Vec::new();
+    let mut lines = 0;
+    for line in chunk.text.split_inclusive(|&byte| byte == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        if !text.is_empty() {
+            events.extend(parse(text).map_err(|error| (error, lines))?);
+        }
+        lines += 1;
+    }
+    Ok((events, lines))
 }
 
 struct Stage {
