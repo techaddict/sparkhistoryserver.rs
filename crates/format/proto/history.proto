@@ -67,6 +67,8 @@ message App {
   optional int64 unlisted_end_time = 17;
   // When the event log last changed.
   int64 log_modified = 12;
+  // Whether the event log was completed then. A folder's files need not change when it is.
+  bool log_completed = 18;
   // The limits by which entries are marked as dropped, by the name of Spark's setting.
   map<string, uint64> limits = 13;
   // With the dropped ones.

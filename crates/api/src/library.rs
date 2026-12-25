@@ -6,11 +6,12 @@ use crate::query::Query;
 use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
 use anyhow::{Context, Result};
 use serde::Serialize;
+use shs_format::container::FILE_NAME;
 use shs_format::json::date;
 use shs_format::proto::App;
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
-use shs_replay::log::EventLog;
+use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -66,6 +67,11 @@ impl Library {
         for (_, name, log) in found {
             match open_one(&log, &store.join(&name), limits) {
                 Ok((app, stopped)) => {
+                    let mut old = name.clone();
+                    old.push(IN_PROGRESS);
+                    if matches!(logs.join(&old).try_exists(), Ok(false)) {
+                        remove_old(&store.join(&old), &app);
+                    }
                     if let Some(stopped) = stopped {
                         report(&format!("the rest was not read: {stopped}"));
                     }
@@ -192,12 +198,24 @@ impl Library {
 /// Also returns why the conversion stopped early, if it did.
 fn open_one(log: &EventLog, dir: &Path, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
     if let Ok(app) = OpenApp::open(dir)
-        && app.info.log_modified == log.modified
+        && (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed)
     {
         return Ok((app, None));
     }
     let stats = convert(log, dir, limits)?;
     Ok((OpenApp::open(dir)?, stats.stopped))
+}
+
+/// Spark takes the end off a log's name when the application ends. Removes the history file that
+/// was made before that, if there is one. A file that is not of the same application attempt is not
+/// ours, so it stays, and so does a folder with other files.
+fn remove_old(dir: &Path, app: &OpenApp) {
+    if let Ok(old) = OpenApp::open(dir)
+        && (&old.info.id, old.attempt()) == (&app.info.id, app.attempt())
+        && std::fs::remove_file(dir.join(FILE_NAME)).is_ok()
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
 }
 
 fn day(query: &Query, name: &str, default: &str) -> Result<i64, Failure> {

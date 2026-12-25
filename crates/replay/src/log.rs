@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 const COMPACTED: &str = ".compact";
-const IN_PROGRESS: &str = ".inprogress";
+/// The end of the name of a log that the application still writes.
+pub const IN_PROGRESS: &str = ".inprogress";
 
 /// A single file, or a folder of `events_<n>_<app>` files.
 #[derive(Debug, Clone, PartialEq)]

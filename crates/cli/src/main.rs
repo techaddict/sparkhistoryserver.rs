@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use shs_api::library::Library;
 use shs_format::columns::{METRICS, TASK_ID, metric};
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, FILE_NAME, Reader};
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
@@ -42,7 +42,7 @@ fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
         eprintln!("the rest was not read: {stopped}");
     }
     let seconds = start.elapsed().as_secs_f64();
-    let size = std::fs::metadata(out.join("app.shs"))?.len() as f64;
+    let size = std::fs::metadata(out.join(FILE_NAME))?.len() as f64;
     println!(
         "{} tasks, {} events, {:.2} GB of JSON",
         stats.tasks,

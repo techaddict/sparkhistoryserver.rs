@@ -752,6 +752,7 @@ impl State {
         ensure!(!app.id.is_empty(), "the application has no ID");
         app.app_spark_version = self.spark_version;
         app.log_modified = self.log_modified;
+        app.log_completed = self.log_completed;
         app.limits = self.limits.by_name();
         app.succeeded_jobs = self.succeeded_jobs;
         app.completed_stages = self.completed_stages;

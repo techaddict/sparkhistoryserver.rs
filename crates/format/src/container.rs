@@ -14,7 +14,7 @@ const MAGIC: &[u8; 4] = b"SHSF";
 pub const VERSION: u16 = 3;
 const HEADER_LEN: u64 = 6;
 const TRAILER_LEN: u64 = 12;
-const FILE_NAME: &str = "app.shs";
+pub const FILE_NAME: &str = "app.shs";
 const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -50,7 +50,8 @@ pub fn progress_id(query: u32, block: u32) -> i64 {
     i64::from(query) << 32 | i64::from(block)
 }
 
-/// Writes one `app.shs`. The file only appears under its real name after `finish`.
+/// Writes one `app.shs`. The file only appears under its real name after `finish`. Without that,
+/// nothing is left of it.
 /// Only one writer may use a folder at a time.
 pub struct Writer {
     out: BufWriter<File>,
@@ -58,6 +59,16 @@ pub struct Writer {
     target: PathBuf,
     offset: u64,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
+    finished: bool,
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if !self.finished {
+            // There may be an error to report already, and the next writer starts the file over.
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 impl Writer {
@@ -81,6 +92,7 @@ impl Writer {
             target: dir.join(FILE_NAME),
             offset: HEADER_LEN,
             blocks: HashMap::new(),
+            finished: false,
         })
     }
 
@@ -133,7 +145,7 @@ impl Writer {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        let mut blocks: Vec<_> = self.blocks.into_values().collect();
+        let mut blocks: Vec<_> = std::mem::take(&mut self.blocks).into_values().collect();
         blocks.sort_unstable_by_key(|block| block.offset);
         let index = Index { files: vec![FILE_NAME.into()], blocks }.encode_to_vec();
         let index_len = u32::try_from(index.len()).context("the index is over 4 GiB")?;
@@ -141,16 +153,18 @@ impl Writer {
         self.out.write_all(&index_len.to_le_bytes())?;
         self.out.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
         self.out.write_all(MAGIC)?;
-        self.out.into_inner()?.sync_all()?;
+        self.out.flush()?;
+        self.out.get_ref().sync_all()?;
         std::fs::rename(&self.temp, &self.target)?;
+        self.finished = true;
         Ok(())
     }
 }
 
-/// Reads single blocks by key. Opening reads only the index.
+/// Reads single blocks by key. Opening reads only the index. The file is opened again for each
+/// read, because a server can have more readers than it may have open files.
 pub struct Reader {
     path: PathBuf,
-    file: File,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
 }
 
@@ -183,14 +197,16 @@ impl Reader {
         let fits = |b: &BlockRef| b.offset.checked_add(b.len).is_some_and(|end| end <= size);
         ensure!(index.blocks.iter().all(fits), "{} has a damaged index", path.display());
         let blocks = index.blocks.into_iter().map(|b| ((b.kind, b.key_a, b.key_b), b)).collect();
-        Ok(Self { path, file, blocks })
+        Ok(Self { path, blocks })
     }
 
     /// Returns `None` when the job has no such block.
     pub fn read(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+        let file =
+            File::open(&self.path).with_context(|| format!("open {}", self.path.display()))?;
         let mut bytes = vec![0; block.len as usize];
-        self.file.read_exact_at(&mut bytes, block.offset)?;
+        file.read_exact_at(&mut bytes, block.offset)?;
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
             "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",

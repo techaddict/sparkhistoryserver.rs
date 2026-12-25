@@ -35,6 +35,7 @@ fn unfinished_file_is_not_visible() {
     assert!(!dir.path().join("app.shs").exists());
     drop(writer);
     assert!(Reader::open(dir.path()).is_err());
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -79,4 +80,19 @@ fn a_block_can_be_read_back_and_replaced() {
     let reader = Reader::open(dir.path()).unwrap();
     assert_eq!(reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"second");
     assert_eq!(reader.read(BlockKind::Tasks, 2, 0).unwrap().unwrap(), b"other");
+}
+
+/// A server has a reader for each application, and there can be more than it may open files.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_reader_keeps_no_file_open() {
+    let dir = tempfile::tempdir().unwrap();
+    write_sample(dir.path());
+    let reader = Reader::open(dir.path()).unwrap();
+    reader.read(BlockKind::App, 0, 0).unwrap();
+    let open = fs::read_dir("/proc/self/fd").unwrap().filter_map(|file| {
+        let path = fs::read_link(file.unwrap().path()).ok()?;
+        path.starts_with(dir.path()).then_some(path)
+    });
+    assert_eq!(open.collect::<Vec<_>>(), Vec::<std::path::PathBuf>::new());
 }
