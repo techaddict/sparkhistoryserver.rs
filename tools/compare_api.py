@@ -1,10 +1,14 @@
 """Asks two history servers for everything in Spark's REST API and lists each difference.
 Usage: compare_api.py SPARK_URL OUR_URL, such as http://127.0.0.1:18080 http://127.0.0.1:18081"""
+import base64
 import collections
+import io
 import json
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 spark, ours = (url.rstrip("/") + "/api/v1/" for url in sys.argv[1:3])
@@ -14,6 +18,10 @@ QUANTILES = "quantiles=0.0,0.01,0.33,0.5,0.99,1.0"
 def get(url):
     try:
         with urllib.request.urlopen(url, timeout=60) as response:
+            if response.headers["Content-Type"] == "application/octet-stream":
+                files = zipfile.ZipFile(io.BytesIO(response.read())).infolist()
+                files = {file.filename: [file.file_size, file.CRC] for file in files}
+                return response.status, {"name": response.headers["Content-Disposition"], "files": files}
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:
         return error.code, error.read().decode(errors="replace")
@@ -21,7 +29,17 @@ def get(url):
 
 def differences(at, a, b):
     if type(a) is dict and type(b) is dict:
+        # Something that has not ended lasts until now, which is not the same for both servers.
+        running = a.get("status") == "RUNNING" or a.get("runningQueries") or 0 in (a.get("finishTimestamp"), a.get("closeTimestamp"))
+        # Spark's server reads a log that is still growing at other times than ours.
+        growing = a.get("completed") is False
         for key in sorted(a.keys() | b.keys()):
+            if growing and key.startswith("lastUpdated") or a.get("activeTasks") and key == "totalDuration":
+                continue
+            if running and key in ("duration", "averageDuration", "executionTime", "totalTime") and abs(a[key] - b[key]) < 60_000:
+                continue
+            if a.get("id") == "driver" and key == "totalDuration" and abs(a[key] - b[key]) < 1000:
+                continue  # the same for the driver of a running application
             if key not in b:
                 yield f"{at}.{key}", a[key], "(missing)"
             elif key not in a:
@@ -44,10 +62,62 @@ def stage_paths(base, stage):
     yield from (f"{attempt}/taskSummary", f"{attempt}/taskSummary?{QUANTILES}")
     yield f"{attempt}/taskList"
     yield f"{attempt}/taskList?length=100000"
+    yield from table_paths(attempt)
     for sort in ("ID", "runtime", "-runtime", "DECREASING_RUNTIME"):
         for status in ("", "&status=failed", "&status=success&status=killed"):
             yield f"{attempt}/taskList?sortBy={sort}{status}"
             yield f"{attempt}/taskList?sortBy={sort}{status}&offset=3&length=5"
+
+
+COLUMNS = """ID;Index;Attempt;Status;Locality Level;Executor ID;Host;Launch Time;Duration;Scheduler Delay
+Task Deserialization Time;GC Time;Result Serialization Time;Getting Result Time;Peak Execution Memory
+Accumulators;Input Size / Records;Output Size / Records;Shuffle Read Fetch Wait Time
+Shuffle Read Size / Records;Shuffle Remote Reads;Shuffle Write Time;Shuffle Write Size / Records
+Spill (Memory);Spill (Disk);Errors;Logs;Nonsense""".replace("\n", ";").split(";")
+
+
+def table_paths(attempt):
+    def path(**values):
+        names = {"column": "columnNameToSort", "order": "order[0][dir]", "search": "search[value]"}
+        values = {"numTasks": 1000, "column": "Index", "order": "asc", "start": 0, "length": 20} | values
+        values = {names.get(name, name): value for name, value in values.items() if value is not None}
+        return f"{attempt}/taskTable?{urllib.parse.urlencode(values)}"
+
+    yield from (path(column=column, order=order) for column in COLUMNS for order in ("asc", "desc"))
+    for text in "1 d 0.1 ms success any false 201 kib gmt utc mon exception nothing".split():
+        yield path(search=text, start=1, length=3)
+    yield from (path(**{name: value}) for name in ("numTasks", "column", "order", "start", "length") for value in (None, "x"))
+    yield from (path(length=0), path(length=-1), path(start=3), path(search="s", length=-1), path(search="s", start=9999))
+
+
+def sql_paths(base):
+    yield from (f"{base}/sql", f"{base}/sql?details=false&planDescription=false")
+    yield from (f"{base}/sql?offset=1&length=3", f"{base}/sql?offset=-1&length=2", f"{base}/sql/x")
+    yield from (f"{base}/sql/{query}" for query in (*range(30), 999999, 99999999999999999999))
+    table = f"{base}/sql/sqlTable"
+    yield from (table, f"{table}?draw=3&start=1&length=2", f"{table}?length=-1&start=1", f"{table}?draw=x")
+    yield from (f"{table}?{name}=x" for name in ("start", "length", "groupSubExecution"))
+    for text in ("count", "COMPLETED", "fail", "1", "nothing"):
+        yield f"{table}?search%5Bvalue%5D={text}"
+        yield f"{table}?search[value]={text}&groupSubExecution=false&status=completed"
+    columns = "id status description submissionTime duration totalTaskTime other".split()
+    names = "&".join(f"columns[{index}][name]={name}" for index, name in enumerate(columns))
+    for index in range(len(columns)):
+        for more in ("", "&order[0][dir]=asc", "&order[0][dir]=desc&groupSubExecution=false&length=50"):
+            yield f"{table}?{names}&order[0][column]={index}{more}"
+
+
+def connect_paths(base):
+    connect = f"{base}/connect"
+    for kind in ("sessions", "operations"):
+        yield from (f"{connect}/{kind}", f"{connect}/{kind}?offset=1&length=2", f"{connect}/{kind}?length=x")
+    yield from (f"{connect}/sessions/x", f"{connect}/sessions/x?userId=", f"{connect}/sessions/x?userId=*")
+    yield from (f"{connect}/operations/detail", f"{connect}/operations/detail?jobTag=x", connect)
+    for session in get(f"{spark}{connect}/sessions")[1]:
+        user = base64.urlsafe_b64encode(session["userId"].encode()).decode()
+        yield from (f"{connect}/sessions/{session['sessionId']}?userId={text}" for text in (user, user.rstrip("=")))
+    for operation in get(f"{spark}{connect}/operations")[1]:
+        yield f"{connect}/operations/detail?jobTag={urllib.parse.quote(operation['jobTag'])}"
 
 
 def app_paths(app, attempt):
@@ -55,7 +125,7 @@ def app_paths(app, attempt):
     if "attemptId" in attempt:
         base += f"/{attempt['attemptId']}"
         yield base
-    pages = "jobs stages executors allexecutors allmiscellaneousprocess storage/rdd environment holdstatus"
+    pages = "jobs stages executors allexecutors allmiscellaneousprocess storage/rdd environment holdstatus logs"
     yield from (f"{base}/{page}" for page in pages.split())
     yield from (f"{base}/jobs?status={status}" for status in ("running", "succeeded", "failed", "nonsense"))
     for status in ("active", "complete", "failed", "pending", "skipped", "nonsense"):
@@ -67,17 +137,19 @@ def app_paths(app, attempt):
     yield from (f"{base}/jobs/{job['jobId']}" for job in get(f"{spark}{base}/jobs")[1])
     for stage in get(f"{spark}{base}/stages")[1]:
         yield from stage_paths(base, stage)
+    yield from sql_paths(base)
+    yield from connect_paths(base)
     for rdd in range(60):
         yield f"{base}/storage/rdd/{rdd}"
 
 
 def all_paths():
-    yield from ("applications", "applications?status=running", "applications?limit=2", "applications/nonsense")
+    yield from ("applications", "applications?status=running", "applications?limit=2", "applications/nonsense", "applications/nonsense/logs")
     yield from (f"applications?{name}=2018-01-09" for name in ("minDate", "maxDate", "minEndDate", "maxEndDate"))
     yield "applications?minDate=yesterday"
     for app in get(f"{spark}applications")[1]:
         yield f"applications/{app['id']}"
-        yield from (f"applications/{app['id']}/{page}" for page in ("jobs", "77"))
+        yield from (f"applications/{app['id']}/{page}" for page in ("jobs", "77", "logs", "77/logs"))
         for attempt in app["attempts"]:
             yield from app_paths(app, attempt)
 
@@ -86,7 +158,7 @@ def compare(path):
     (a, a_body), (b, b_body) = get(spark + path), get(ours + path)
     if a != b:
         return path, [("status", a, b)]
-    if a == 404 and a_body.startswith("<html"):
+    if a >= 400 and a_body.startswith("<html"):
         return path, []  # the web framework's own page
     return path, list(differences("", a_body, b_body))
 
