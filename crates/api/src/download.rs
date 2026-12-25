@@ -273,11 +273,11 @@ mod tests {
     fn a_slow_client_is_not_cut_and_a_stalled_one_is() {
         let dir = tempfile::tempdir().unwrap();
         let data = noise(5_000_000);
-        let new = || download(dir.path(), "log", &data);
         let patience = Duration::from_secs(1);
         Runtime::new().unwrap().block_on(async {
-            let stalled = new().send(&TURNS, patience);
-            let mut slow = new().send(&TURNS, patience).into_data_stream();
+            let stalled = download(dir.path(), "log", &data).send(&TURNS, patience);
+            let slow = download(dir.path(), "other", &data);
+            let mut slow = slow.send(&TURNS, patience).into_data_stream();
             let mut size = 0;
             while let Some(part) = slow.next().await {
                 size += part.unwrap().len();
