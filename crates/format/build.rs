@@ -17,11 +17,14 @@ const OPTIONAL_DATES: [&str; 6] = [
     "ExecutorSummary.remove_time",
 ];
 /// Fields the pages need but the REST API does not have.
-const NOT_IN_API: [&str; 4] = [
+const NOT_IN_API: [&str; 7] = [
     "JobData.skipped_stages",
     "JobData.sql_execution_id",
     "StageData.job_ids",
     "StageData.locality",
+    "JobData.dropped",
+    "StageData.dropped",
+    "ExecutorSummary.dropped",
 ];
 
 /// Generates the messages, with the serde attributes that turn them into Spark's REST API JSON.

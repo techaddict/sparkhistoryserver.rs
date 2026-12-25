@@ -9,6 +9,7 @@ use shs_format::proto::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+pub const RUNNING: &str = "RUNNING";
 pub const PENDING: &str = "PENDING";
 pub const ACTIVE: &str = "ACTIVE";
 pub const COMPLETE: &str = "COMPLETE";
@@ -63,7 +64,7 @@ impl Job {
             stage_ids: stages.iter().map(|stage| stage.id).collect(),
             job_group: properties.and_then(|p| p.group.clone()),
             job_tags: tags.into_iter().map(str::to_owned).collect(),
-            status: "RUNNING".into(),
+            status: RUNNING.into(),
             num_tasks: stages.iter().filter(|s| s.completed.is_none()).map(|s| s.tasks).sum(),
             sql_execution_id: sql.and_then(|id| id.parse().ok()),
             ..Default::default()
@@ -76,6 +77,10 @@ impl Job {
             running: true,
             saved: None,
         }
+    }
+
+    pub fn id(&self) -> i32 {
+        self.data.job_id
     }
 
     pub fn has_stage(&self, stage: i32) -> bool {
@@ -176,6 +181,8 @@ pub struct Stage {
     pub jobs: Vec<i32>,
     pub status: &'static str,
     pub excluded_executors: BTreeSet<String>,
+    /// How many tasks Spark thinks it has saved.
+    pub saved_tasks: usize,
     job_ids: BTreeSet<i32>,
     description: Option<String>,
     pool: String,
@@ -201,6 +208,7 @@ impl Stage {
             jobs: Vec::new(),
             status: PENDING,
             excluded_executors: BTreeSet::new(),
+            saved_tasks: 0,
             job_ids: BTreeSet::new(),
             description: None,
             pool: "default".into(),
@@ -264,12 +272,18 @@ impl Stage {
         self.executors.get_mut(id).expect("just added")
     }
 
-    pub fn raise_peaks(&mut self, executor: &str, reading: &crate::metrics::ExecutorMetrics) {
-        self.peaks.raise(reading);
+    /// Returns whether the stage itself has a new peak.
+    pub fn raise_peaks(
+        &mut self,
+        executor: &str,
+        reading: &crate::metrics::ExecutorMetrics,
+    ) -> bool {
+        let raised = self.peaks.raise(reading);
         let executor = self.executor(executor);
         if executor.peaks.raise(reading) {
             executor.save();
         }
+        raised
     }
 
     pub fn task_started(&mut self, task: &TaskInfo) {
@@ -279,6 +293,7 @@ impl Stage {
             speculation.num_tasks += 1;
         }
         self.active += 1;
+        self.saved_tasks += 1;
         self.first_launch = Some(self.first_launch.map_or(task.launch, |t| t.min(task.launch)));
         *entry(&mut self.locality, &task.locality) += 1;
         match self.active_by_executor.get_mut(&task.executor) {
@@ -333,6 +348,11 @@ impl Stage {
             speculation.num_failed_tasks += counts.failed;
             speculation.num_killed_tasks += counts.killed;
         }
+    }
+
+    /// Forgets what was saved for each executor.
+    pub fn drop_executors(&mut self) {
+        self.executors.values_mut().for_each(|executor| executor.saved = None);
     }
 
     /// For stages still open at the end of the log.
@@ -408,6 +428,7 @@ impl Stage {
             shuffle_mergers_count: info.push_mergers.unwrap_or(0),
             job_ids: self.job_ids.into_iter().collect(),
             locality: self.locality,
+            dropped: false,
         };
         let executors = self.executors.into_iter();
         let executors = executors.filter_map(|(id, e)| Some((id, e.saved?))).collect();

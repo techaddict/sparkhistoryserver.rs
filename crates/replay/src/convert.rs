@@ -1,5 +1,6 @@
 //! Reads a log once: chunks are parsed in parallel, then applied in log order.
 use crate::events::{Event, parse};
+use crate::limits::Limits;
 use crate::log::{self, EventLog};
 use crate::state::State;
 use anyhow::{Context, Result};
@@ -30,8 +31,8 @@ struct Chunk {
 }
 
 /// A reader, the parsers and this thread each work ahead of the next, a few chunks at most.
-pub fn convert(log: &EventLog, out_dir: &Path) -> Result<Stats> {
-    let mut state = State::new(Writer::create(out_dir)?, log.modified);
+pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats> {
+    let mut state = State::new(Writer::create(out_dir)?, log.modified, limits.clone());
     let mut stats = Stats::default();
     let threads = rayon::current_num_threads();
     let (send_chunk, chunks) = sync_channel::<Result<Chunk>>(threads);

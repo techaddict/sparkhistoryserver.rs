@@ -10,7 +10,7 @@ use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
 use shs_format::proto::{
     App, Environment, ExecutorSummary, Executors, Jobs, Rdds, ResourceProfileInfo,
-    ResourceProfiles, RuntimeInfo, StageData, StageDetail, Stages,
+    ResourceProfiles, RuntimeInfo, StageData, StageDetail, StageId, Stages,
 };
 use shs_format::tasks::TaskBlock;
 use std::collections::BTreeMap;
@@ -34,8 +34,13 @@ impl OpenApp {
     }
 
     pub fn stages(&self) -> Result<Vec<StageData>> {
-        let stages: Option<Stages> = self.reader.message(BlockKind::Stages, 0, 0)?;
-        Ok(stages.unwrap_or_default().stages)
+        let mut stages = self.all_stages()?.stages;
+        stages.retain(|stage| !stage.dropped);
+        Ok(stages)
+    }
+
+    fn all_stages(&self) -> Result<Stages> {
+        Ok(self.reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default())
     }
 
     pub fn stage_detail(&self, stage: i32, attempt: i32) -> Result<StageDetail> {
@@ -44,12 +49,20 @@ impl OpenApp {
     }
 
     pub fn task_block(&self, stage: i32, attempt: i32) -> Result<Option<TaskBlock>> {
+        // Spark can drop a stage's tasks and still save the stage once more.
+        let dropped = self.all_stages()?.dropped_tasks;
+        if dropped.contains(&StageId { stage_id: stage, attempt_id: attempt }) {
+            return Ok(None);
+        }
         let bytes = self.reader.read(BlockKind::Tasks, stage as u64, attempt as u64)?;
         bytes.map(TaskBlock::parse).transpose()
     }
 
     fn executors(&self) -> Result<Executors> {
-        Ok(self.reader.message(BlockKind::Executors, 0, 0)?.unwrap_or_default())
+        let mut all: Executors =
+            self.reader.message(BlockKind::Executors, 0, 0)?.unwrap_or_default();
+        all.executors.retain(|executor| !executor.dropped);
+        Ok(all)
     }
 
     pub fn executor_logs(&self) -> Result<Logs> {
@@ -102,7 +115,9 @@ fn threads(executor: &str) -> Reply {
 }
 
 fn read_jobs(app: &OpenApp) -> Result<Jobs> {
-    Ok(app.reader.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default())
+    let mut all: Jobs = app.reader.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
+    all.jobs.retain(|job| !job.dropped);
+    Ok(all)
 }
 
 /// Newest first.

@@ -9,7 +9,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"SHSF";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 const HEADER_LEN: u64 = 6;
 const TRAILER_LEN: u64 = 12;
 const FILE_NAME: &str = "app.shs";

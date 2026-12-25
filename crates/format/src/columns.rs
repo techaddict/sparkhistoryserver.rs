@@ -21,6 +21,8 @@ pub const ERROR: u32 = 14;
 pub const ACCUMULATORS: u32 = 15;
 /// Tells an empty error message from none.
 pub const HAS_ERROR: u32 = 16;
+/// 1 for tasks that Spark's limits would have dropped. The pages leave them out.
+pub const DROPPED: u32 = 17;
 
 /// The metric at position `m` is in column `METRICS + m`.
 pub const METRICS: u32 = 20;

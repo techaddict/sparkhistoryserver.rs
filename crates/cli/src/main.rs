@@ -5,6 +5,7 @@ use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
+use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use std::path::Path;
 use std::time::Instant;
@@ -12,22 +13,31 @@ use std::time::Instant;
 const USAGE: &str = "usage:
   shs convert <event log> <output folder>
   shs bench <output folder>
-  shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]";
+  shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]
+Put --properties-file <file> first to use the limits in Spark's settings, such as
+spark.ui.retainedJobs.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["convert", log, out] => run_convert(Path::new(log), Path::new(out)),
+    let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut limits = Limits::default();
+    if let ["--properties-file", file, ..] = args[..] {
+        let text = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+        limits = Limits::from_properties(&text)?;
+        args.drain(..2);
+    }
+    match args[..] {
+        ["convert", log, out] => run_convert(Path::new(log), Path::new(out), &limits),
         ["bench", dir] => run_bench(Path::new(dir)),
-        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080"),
-        ["serve", logs, store, address] => run_serve(logs, store, address),
+        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080", &limits),
+        ["serve", logs, store, address] => run_serve(logs, store, address, &limits),
         _ => bail!("{USAGE}"),
     }
 }
 
-fn run_convert(log: &Path, out: &Path) -> Result<()> {
+fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
     let start = Instant::now();
-    let stats = convert(&EventLog::find(log)?, out)?;
+    let stats = convert(&EventLog::find(log)?, out, limits)?;
     if let Some(stopped) = &stats.stopped {
         eprintln!("the rest was not read: {stopped}");
     }
@@ -68,10 +78,10 @@ fn run_bench(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_serve(logs: &str, store: &str, address: &str) -> Result<()> {
+fn run_serve(logs: &str, store: &str, address: &str, limits: &Limits) -> Result<()> {
     let start = Instant::now();
     let library =
-        Library::open(Path::new(logs), Path::new(store), |problem| eprintln!("{problem}"))?;
+        Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?;
     let seconds = start.elapsed().as_secs_f64();
     println!("{} applications ready in {seconds:.1} s", library.len());
     tokio::runtime::Runtime::new()?.block_on(async {

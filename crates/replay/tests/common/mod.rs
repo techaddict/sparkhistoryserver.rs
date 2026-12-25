@@ -3,6 +3,7 @@
 use shs_format::container::{BlockKind, Reader};
 use shs_format::tasks::{Column, TaskBlock};
 use shs_replay::convert::convert;
+use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 
 /// The converted log. Its folder goes away with it.
@@ -15,7 +16,7 @@ pub fn history(lines: &[String]) -> History {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     std::fs::write(&log, lines.join("\n")).unwrap();
-    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap();
+    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default()).unwrap();
     let reader = Reader::open(&dir.path().join("out")).unwrap();
     History::new(dir, reader)
 }

@@ -4,6 +4,7 @@ mod codecs;
 mod columns;
 pub mod convert;
 pub mod events;
+pub mod limits;
 pub mod log;
 pub mod metrics;
 pub mod reason;

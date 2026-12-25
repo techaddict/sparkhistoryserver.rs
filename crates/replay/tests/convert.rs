@@ -4,6 +4,7 @@ use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::{App, Jobs, Stages};
 use shs_replay::convert::{Stats, convert};
+use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use std::fs;
 
@@ -53,7 +54,9 @@ fn converts_a_single_plain_file() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     fs::write(&log, lines().join("\n")).unwrap(); // no newline at the end
-    let stats = convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap();
+    let stats =
+        convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default())
+            .unwrap();
     assert_eq!((stats.events, stats.tasks), (13, 3));
     check(&history(&lines()));
 }
@@ -70,7 +73,7 @@ fn converts_a_rolling_zstd_log_in_number_order() {
         let packed = zstd::encode_all(text.as_bytes(), 1).unwrap();
         fs::write(log.join(format!("events_{number}_app-1.zstd")), packed).unwrap();
     }
-    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap();
+    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default()).unwrap();
     let reader = Reader::open(&dir.path().join("out")).unwrap();
     check(&History::new(dir, reader));
 }
@@ -85,7 +88,8 @@ fn bad_input_is_an_error_and_leaves_no_file() {
         fs::write(&log, text).unwrap();
         let error = format!(
             "{:#}",
-            convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap_err()
+            convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default())
+                .unwrap_err()
         );
         assert!(error.contains("app-1, line 2:"), "{error}");
         assert!(Reader::open(&dir.path().join("out")).is_err());
@@ -112,7 +116,7 @@ fn rolling(status: &str, files: &[&str]) -> tempfile::TempDir {
 
 fn convert_rolling(dir: &tempfile::TempDir) -> anyhow::Result<Stats> {
     let log = EventLog::find(&dir.path().join("eventlog_v2_app")).unwrap();
-    convert(&log, &dir.path().join("out"))
+    convert(&log, &dir.path().join("out"), &Limits::default())
 }
 
 #[test]
@@ -163,6 +167,8 @@ fn a_log_without_an_application_is_an_error() {
     let log = dir.path().join("app-1");
     fs::write(&log, app_end()).unwrap();
     let error =
-        convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap_err().to_string();
+        convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default())
+            .unwrap_err()
+            .to_string();
     assert!(error.contains("no application start"), "{error}");
 }

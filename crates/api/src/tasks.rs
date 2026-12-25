@@ -243,6 +243,11 @@ impl Times {
     }
 }
 
+fn kept_rows(block: &TaskBlock) -> Result<Vec<usize>> {
+    let dropped = block.ints(c::DROPPED)?;
+    Ok((0..block.rows()).filter(|row| dropped[*row] == 0).collect())
+}
+
 impl<'a> Tasks<'a> {
     pub fn new(block: Option<&'a TaskBlock>, log_modified: i64) -> Self {
         Self { block, log_modified }
@@ -257,7 +262,7 @@ impl<'a> Tasks<'a> {
         length: usize,
     ) -> Result<Vec<usize>> {
         let Some(block) = self.block else { return Ok(Vec::new()) };
-        let mut rows: Vec<usize> = (0..block.rows()).collect();
+        let mut rows = kept_rows(block)?;
         if sort != Sort::Id {
             let keys = self.sort_keys(block)?;
             rows.sort_by_key(|row| keys[*row]);
@@ -333,7 +338,8 @@ impl<'a> Tasks<'a> {
         }
         let times = Times::read(block, self.log_modified)?;
         // Times cover every task, but the metrics only those that succeeded.
-        let measured: Vec<_> = (0..block.rows()).filter(|row| has_metrics[*row] == 1).collect();
+        let all = kept_rows(block)?;
+        let measured: Vec<_> = all.iter().copied().filter(|row| has_metrics[*row] == 1).collect();
         let good: Vec<_> =
             measured.iter().copied().filter(|row| status.get(*row) == "SUCCESS").collect();
         let count = good.iter().filter(|row| metrics[m::RUN_TIME][**row] >= 0).count();
@@ -345,7 +351,6 @@ impl<'a> Tasks<'a> {
             let values = rows.iter().map(|row| value(*row)).filter(|value| *value >= 0);
             pick(values.collect(), &positions)
         };
-        let all: Vec<_> = (0..block.rows()).collect();
         let metric = |metric: usize| choose(&good, &|row| metrics[metric][row]);
         let sum = |a: usize, b: usize| choose(&good, &|row| metrics[a][row] + metrics[b][row]);
         Ok(Some(TaskSummary {

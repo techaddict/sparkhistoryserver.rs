@@ -8,6 +8,7 @@ use serde::Serialize;
 use shs_format::json::date;
 use shs_format::proto::App;
 use shs_replay::convert::convert;
+use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -29,7 +30,12 @@ pub struct Library {
 impl Library {
     /// Converts the logs that are new or changed since the last time, then opens all of them.
     /// A log that can't be read is skipped, and `report` is told why.
-    pub fn open(logs: &Path, store: &Path, mut report: impl FnMut(&str)) -> Result<Self> {
+    pub fn open(
+        logs: &Path,
+        store: &Path,
+        limits: &Limits,
+        mut report: impl FnMut(&str),
+    ) -> Result<Self> {
         let mut apps: BTreeMap<String, Application> = BTreeMap::new();
         let entries =
             std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
@@ -52,7 +58,7 @@ impl Library {
         // the last one also gives the application its name.
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
         for (_, name, log) in found {
-            match open_one(&log, &store.join(&name)) {
+            match open_one(&log, &store.join(&name), limits) {
                 Ok((app, stopped)) => {
                     if let Some(stopped) = stopped {
                         report(&format!("the rest was not read: {stopped}"));
@@ -148,13 +154,13 @@ impl Library {
 }
 
 /// Also returns why the conversion stopped early, if it did.
-fn open_one(log: &EventLog, dir: &Path) -> Result<(OpenApp, Option<String>)> {
+fn open_one(log: &EventLog, dir: &Path, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
     if let Ok(app) = OpenApp::open(dir)
         && app.info.log_modified == log.modified
     {
         return Ok((app, None));
     }
-    let stats = convert(log, dir)?;
+    let stats = convert(log, dir, limits)?;
     Ok((OpenApp::open(dir)?, stats.stopped))
 }
 

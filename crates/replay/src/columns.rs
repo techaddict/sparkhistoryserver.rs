@@ -5,7 +5,7 @@ use shs_format::tasks::{Column, StrBuilder};
 
 type Number = (u32, fn(&TaskRow) -> i64);
 
-const NUMBERS: [Number; 10] = [
+const NUMBERS: [Number; 11] = [
     (TASK_ID, |t| t.info.id),
     (INDEX, |t| t.info.index.into()),
     (ATTEMPT, |t| t.info.attempt),
@@ -16,6 +16,7 @@ const NUMBERS: [Number; 10] = [
     (SPECULATIVE, |t| t.info.speculative.into()),
     (HAS_METRICS, |t| t.metrics.is_some().into()),
     (HAS_ERROR, |t| t.error.is_some().into()),
+    (DROPPED, |t| t.dropped.into()),
 ];
 
 type Text = (u32, fn(&TaskRow) -> &str);

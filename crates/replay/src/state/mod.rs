@@ -1,22 +1,25 @@
 //! What the log's events add up to, after Spark's `AppStatusListener`. When Spark replays a log,
 //! it saves most things only when they end, and those still open once more at the end of the log.
 mod executors;
+mod kept;
 mod stages;
 mod storage;
 mod tasks;
 
 use crate::events::*;
+use crate::limits::{Limits, number_to_remove};
 use crate::metrics::ExecutorMetrics;
 use anyhow::{Context, Result, ensure};
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
+use kept::Kept;
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
-    App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, Jobs, ProcessSummary,
-    Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData, StageDetail, Stages,
-    TaskResourceRequest,
+    App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, JobData, Jobs,
+    ProcessSummary, Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData,
+    StageDetail, StageId, Stages, TaskResourceRequest,
 };
-use stages::{Job, PENDING, SKIPPED, Stage};
-use std::collections::{BTreeMap, BTreeSet};
+use stages::{ACTIVE, Job, PENDING, RUNNING, SKIPPED, Stage};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
 pub use tasks::TaskRow;
@@ -46,11 +49,18 @@ pub struct State {
     processes: BTreeMap<String, ProcessSummary>,
     rdds: BTreeMap<i32, Rdd>,
     tasks: Tasks,
+    limits: Limits,
+    /// What Spark would still have of the jobs, stages and executors it saved.
+    kept_jobs: Kept<i32>,
+    kept_stages: Kept<StageKey>,
+    kept_executors: Kept<String>,
+    /// Stages dropped after their detail block was written.
+    dropped_details: HashSet<StageKey>,
 }
 
 impl State {
     /// `log_modified` is when the event log last changed.
-    pub fn new(writer: Writer, log_modified: i64) -> Self {
+    pub fn new(writer: Writer, log_modified: i64, limits: Limits) -> Self {
         Self {
             writer,
             app: None,
@@ -69,6 +79,11 @@ impl State {
             processes: BTreeMap::new(),
             rdds: BTreeMap::new(),
             tasks: Tasks::default(),
+            limits,
+            kept_jobs: Kept::default(),
+            kept_stages: Kept::default(),
+            kept_executors: Kept::default(),
+            dropped_details: HashSet::new(),
         }
     }
 
@@ -189,7 +204,10 @@ impl State {
     // ---- Executors and storage ----
 
     fn executor(&mut self, id: &str, time: i64) -> &mut Executor {
-        self.executors.entry(id.to_owned()).or_insert_with(|| Executor::new(id, time))
+        self.executors.entry(id.to_owned()).or_insert_with(|| {
+            self.kept_executors.start_over(&id.to_owned());
+            Executor::new(id, time)
+        })
     }
 
     fn executor_added(&mut self, e: ExecutorAdded) {
@@ -206,10 +224,25 @@ impl State {
         executor.info.remove_time = Some(e.time);
         executor.info.remove_reason = e.reason;
         self.removed_executors.insert(e.id.clone(), executor.summary());
+        self.executor_saved(&e.id, false);
+        self.limit_executors();
         self.drop_from_rdds(&e.id, false);
         if self.has_stage_before(e.time) {
             self.dead_executors.insert(e.id, executor);
         }
+    }
+
+    /// Call when Spark saves the executor.
+    fn executor_saved(&mut self, id: &str, active: bool) {
+        // Of the removed ones, those with the lowest ID go first.
+        if self.kept_executors.save(&id.to_owned(), (!active).then_some(0)) {
+            self.limit_executors();
+        }
+    }
+
+    fn limit_executors(&mut self) {
+        let removed = self.kept_executors.len().saturating_sub(self.executors.len());
+        self.kept_executors.drop_oldest(number_to_remove(removed, self.limits.dead_executors));
     }
 
     fn has_stage_before(&self, time: i64) -> bool {
@@ -320,14 +353,19 @@ impl State {
         for_stage: bool,
     ) {
         if let Some(executor) = self.executors.get_mut(id) {
-            executor.peaks.raise(reading);
+            if executor.peaks.raise(reading) {
+                self.executor_saved(id, true);
+            }
         } else if let Some(executor) = self.dead_executors.get_mut(id).filter(|_| for_stage)
             && executor.peaks.raise(reading)
         {
             self.removed_executors.insert(id.to_owned(), executor.summary());
+            self.executor_saved(id, false);
         }
-        if let Some(stage) = self.stages.get_mut(&stage) {
-            stage.raise_peaks(id, reading);
+        if let Some(state) = self.stages.get_mut(&stage)
+            && state.raise_peaks(id, reading)
+        {
+            self.stage_saved(stage, false);
         }
     }
 
@@ -359,7 +397,38 @@ impl State {
                 stage.info = info;
                 stage
             }
-            std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Stage::new(info)),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                self.kept_stages.start_over(&key);
+                entry.insert(Stage::new(info))
+            }
+        }
+    }
+
+    /// Call when Spark saves the job.
+    fn job_saved(&mut self, id: i32, ended: bool) {
+        let job = self.jobs.get(&id).and_then(|job| job.saved.as_ref());
+        let age = job.filter(|job| job.status != RUNNING).and_then(|job| job.completion_time);
+        if self.kept_jobs.save(&id, age) || ended {
+            let count = number_to_remove(self.kept_jobs.len(), self.limits.jobs);
+            self.kept_jobs.drop_oldest(count);
+        }
+    }
+
+    /// Call when Spark saves the stage. `last` says whether it does so for the last time.
+    fn stage_saved(&mut self, key: StageKey, last: bool) {
+        let Some(stage) = self.stages.get(&key) else { return };
+        // Skipped stages have no completion time, so they go first.
+        let age =
+            (!matches!(stage.status, ACTIVE | PENDING)).then(|| stage.info.completed.unwrap_or(-1));
+        if self.kept_stages.save(&key, age) || last {
+            let count = number_to_remove(self.kept_stages.len(), self.limits.stages);
+            for dropped in self.kept_stages.drop_oldest(count) {
+                self.tasks.drop_all(dropped);
+                match self.stages.get_mut(&dropped) {
+                    Some(stage) => stage.drop_executors(),
+                    None => drop(self.dropped_details.insert(dropped)),
+                }
+            }
         }
     }
 
@@ -375,7 +444,12 @@ impl State {
             }
         }
         job.ended(e.result.result == "JobSucceeded", e.time);
-        skipped.into_iter().try_for_each(|key| self.end_stage(key))
+        for key in skipped {
+            self.stage_saved(key, true);
+            self.end_stage(key)?;
+        }
+        self.job_saved(e.id, true);
+        Ok(())
     }
 
     fn stage_submitted(&mut self, e: StageSubmitted) {
@@ -410,7 +484,9 @@ impl State {
                     executor.excluded_in.remove(&key.0);
                 }
             }
-            if stage.has_no_active_tasks() {
+            let over = stage.has_no_active_tasks();
+            self.stage_saved(key, over);
+            if over {
                 self.end_stage(key)?;
             }
         }
@@ -423,7 +499,8 @@ impl State {
     }
 
     fn task_start(&mut self, e: TaskStart) {
-        if let Some(stage) = self.stages.get_mut(&(e.stage, e.attempt)) {
+        let key = (e.stage, e.attempt);
+        if let Some(stage) = self.stages.get_mut(&key) {
             stage.task_started(&e.info);
             for id in &stage.jobs {
                 if let Some(job) = self.jobs.get_mut(id) {
@@ -435,6 +512,7 @@ impl State {
             executor.task_started();
         }
         self.tasks.start(e);
+        self.limit_tasks(key);
     }
 
     fn task_end(&mut self, e: TaskEnd) -> Result<()> {
@@ -443,6 +521,7 @@ impl State {
         let killed_as = e.reason.killed_as();
         let had_start = self.tasks.is_running(key, e.info.id);
         let mut over = false;
+        let mut saved_jobs = Vec::new();
         if let Some(stage) = self.stages.get_mut(&key) {
             stage.task_ended(&e, had_start, counts, killed_as.as_deref());
             over = stage.is_over();
@@ -451,19 +530,39 @@ impl State {
                     job.task_ended(&e, counts, killed_as.as_deref());
                     if over {
                         job.save();
+                        saved_jobs.push(*id);
                     }
                 }
             }
         }
+        let mut idle = None;
         if let Some(executor) = self.executors.get_mut(&e.info.executor) {
             executor.task_ended(&e);
+            idle = (executor.info.active_tasks == 0).then(|| e.info.executor.clone());
         }
         if had_start {
             self.tasks.end(e);
         }
+        if over {
+            self.stage_saved(key, true);
+            saved_jobs.into_iter().for_each(|id| self.job_saved(id, false));
+        }
+        self.limit_tasks(key);
+        if let Some(id) = idle {
+            self.executor_saved(&id, true);
+        }
         match over {
             true => self.end_stage(key),
             false => Ok(()),
+        }
+    }
+
+    fn limit_tasks(&mut self, key: StageKey) {
+        let Some(stage) = self.stages.get_mut(&key) else { return };
+        let count = number_to_remove(stage.saved_tasks, self.limits.tasks_per_stage);
+        if count > 0 {
+            stage.saved_tasks -= count;
+            self.tasks.drop_oldest(key, count);
         }
     }
 
@@ -475,7 +574,8 @@ impl State {
         let (a, b) = block_key(key);
         // When two jobs share a stage, Spark can start the stage over after it ended. It then
         // shows the new stage, with the executors of both.
-        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)? {
+        let dropped = self.dropped_details.remove(&key);
+        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)?.filter(|_| !dropped) {
             let mut old: StageDetail = unpack(&old)?;
             old.executors.append(&mut detail.executors);
             old.speculation = detail.speculation.or(old.speculation);
@@ -491,6 +591,7 @@ impl State {
             if let Some(stage) = self.stages.get_mut(&key) {
                 stage.save_executors();
             }
+            self.kept_stages.save(&key, None);
             self.end_stage(key)?;
         }
         let tasks = self.tasks.finish(&mut self.writer)?;
@@ -499,6 +600,7 @@ impl State {
         ensure!(!app.id.is_empty(), "the application has no ID");
         app.app_spark_version = self.spark_version;
         app.log_modified = self.log_modified;
+        app.limits = self.limits.by_name();
         app.last_updated = match app.completed {
             true => self.log_modified,
             false => SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
@@ -508,19 +610,34 @@ impl State {
         for mut job in self.jobs.into_values() {
             if job.running {
                 job.save();
+                self.kept_jobs.save(&job.id(), None);
             }
-            jobs.extend(job.saved);
+            jobs.extend(job.saved.map(|saved| JobData {
+                dropped: !self.kept_jobs.contains(&saved.job_id),
+                ..saved
+            }));
         }
         for rdd in self.rdds.values_mut() {
             rdd.save(&self.executors);
         }
         let mut executors = self.removed_executors;
+        for (id, executor) in &mut executors {
+            executor.dropped = !self.kept_executors.contains(id);
+        }
         executors.extend(self.executors.into_iter().map(|(id, e)| (id, e.summary())));
         let executors = Executors {
             executors: executors.into_values().collect(),
             processes: self.processes.into_values().collect(),
         };
-        let stages = Stages { stages: self.ended_stages.into_values().collect() };
+        let mut stages = Stages {
+            stages: self.ended_stages.into_values().collect(),
+            dropped_tasks: (self.tasks.dropped_stages().iter())
+                .map(|&(stage_id, attempt_id)| StageId { stage_id, attempt_id })
+                .collect(),
+        };
+        for stage in &mut stages.stages {
+            stage.dropped = !self.kept_stages.contains(&(stage.stage_id, stage.attempt_id));
+        }
         let rdds = Rdds { rdds: self.rdds.into_iter().map(|(id, rdd)| rdd.info(id)).collect() };
         let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
 

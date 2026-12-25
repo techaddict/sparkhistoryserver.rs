@@ -61,7 +61,7 @@ fn merged_rows_are_sorted_together() {
     let old = vec![(1, Column::Int(vec![1, 4])), (2, text(&["a", "b"]))];
     let old = TaskBlock::parse(encode(2, &old).unwrap()).unwrap();
     let new = vec![(1, Column::Int(vec![3, 2])), (2, text(&["b", "c"]))];
-    let block = TaskBlock::parse(merge(&old, new, 1).unwrap()).unwrap();
+    let block = TaskBlock::parse(merge(&old, new, 1, None).unwrap()).unwrap();
     assert_eq!(block.ints(1).unwrap(), [1, 2, 3, 4]);
     let Column::Str { dict, codes } = block.column(2).unwrap() else { panic!("not text") };
     let values: Vec<_> = codes.iter().map(|&code| dict[code as usize].as_str()).collect();
@@ -73,7 +73,7 @@ fn merging_uneven_or_missing_columns_is_an_error() {
     let ints = |id, values: &[i64]| (id, Column::Int(values.to_vec()));
     let old = encode(2, &[ints(1, &[1, 4]), ints(2, &[10, 40])]).unwrap();
     let old = TaskBlock::parse(old).unwrap();
-    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5])], 1).is_err());
-    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5, 6, 7])], 1).is_err());
-    assert!(merge(&old, vec![ints(1, &[3, 2])], 1).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5])], 1, None).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5, 6, 7])], 1, None).is_err());
+    assert!(merge(&old, vec![ints(1, &[3, 2])], 1, None).is_err());
 }

@@ -77,14 +77,23 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Adds rows to a block and sorts them all by the numeric column `sort`.
-pub fn merge(old: &TaskBlock, new: Vec<(u32, Column)>, sort: u32) -> Result<Vec<u8>> {
+/// Adds rows to a block and sorts them all by the numeric column `sort`. `mark` is a column and
+/// the value it gets in all old rows.
+pub fn merge(
+    old: &TaskBlock,
+    new: Vec<(u32, Column)>,
+    sort: u32,
+    mark: Option<(u32, i64)>,
+) -> Result<Vec<u8>> {
     let missing = old.column_ids().find(|id| new.iter().all(|(new, _)| new != id));
     ensure!(missing.is_none(), "task column {missing:?} is missing");
     let mut columns = Vec::with_capacity(new.len());
     for (id, new) in new {
         let column = match (old.column(id)?, new) {
             (Column::Int(mut values), Column::Int(more)) => {
+                if let Some((_, value)) = mark.filter(|(column, _)| *column == id) {
+                    values.fill(value);
+                }
                 values.extend(more);
                 Column::Int(values)
             }

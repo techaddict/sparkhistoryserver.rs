@@ -2,6 +2,7 @@
 //! saved from a running Spark history server.
 use serde_json::Value;
 use shs_api::library::Library;
+use shs_replay::limits::Limits;
 use std::path::{Path, PathBuf};
 
 fn tests(name: &str) -> PathBuf {
@@ -9,10 +10,15 @@ fn tests(name: &str) -> PathBuf {
 }
 
 fn open(logs: &str) -> (tempfile::TempDir, Library) {
+    open_limited(logs, &Limits::default())
+}
+
+fn open_limited(logs: &str, limits: &Limits) -> (tempfile::TempDir, Library) {
     let store = tempfile::tempdir().unwrap();
     let mut problems = Vec::new();
     let library =
-        Library::open(&tests(logs), store.path(), |text| problems.push(text.to_owned())).unwrap();
+        Library::open(&tests(logs), store.path(), limits, |text| problems.push(text.to_owned()))
+            .unwrap();
     assert!(problems.is_empty(), "{problems:#?}");
     (store, library)
 }
@@ -128,6 +134,14 @@ fn answers_match_a_spark_4_4_server() {
     check_saved(&library, "live/answers.jsonl", 84);
 }
 
+/// The same with limits so low that Spark drops rows of every kind.
+#[test]
+fn answers_match_a_spark_4_4_server_with_low_limits() {
+    let limits = std::fs::read_to_string(tests("live/limits.conf")).unwrap();
+    let (_store, library) = open_limited("live/logs", &Limits::from_properties(&limits).unwrap());
+    check_saved(&library, "live/answers-limited.jsonl", 61);
+}
+
 #[test]
 fn bad_requests_get_sparks_answers() {
     let (_store, library) = open("spark/logs");
@@ -211,7 +225,10 @@ fn the_older_of_two_logs_of_one_attempt_is_shown() {
         let log = std::fs::File::options().write(true).open(logs.join(file)).unwrap();
         log.set_modified(now - std::time::Duration::from_secs(age)).unwrap();
     }
-    let library = Library::open(&logs, &dir.path().join("store"), |text| panic!("{text}")).unwrap();
+    let library = Library::open(&logs, &dir.path().join("store"), &Limits::default(), |text| {
+        panic!("{text}")
+    })
+    .unwrap();
     let response = shs_api::get(&library, "/api/v1/applications/x%20y", "");
     let app: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(app["name"], "b");

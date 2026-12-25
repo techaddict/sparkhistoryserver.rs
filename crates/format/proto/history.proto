@@ -63,6 +63,8 @@ message App {
   optional int32 exit_code = 11;
   // When the event log last changed.
   int64 log_modified = 12;
+  // The limits by which entries are marked as dropped, by the name of Spark's setting.
+  map<string, uint64> limits = 13;
 }
 
 message Jobs {
@@ -94,10 +96,19 @@ message JobData {
   // Not in the REST API: the pages need them.
   repeated int32 skipped_stages = 22;
   optional int64 sql_execution_id = 23;
+  // Spark would have dropped it, because newer ones exceed its limit. The pages leave it out.
+  bool dropped = 24;
 }
 
 message Stages {
   repeated StageData stages = 1;
+  // Stages of which every task is dropped, whatever its own mark says.
+  repeated StageId dropped_tasks = 2;
+}
+
+message StageId {
+  int32 stage_id = 1;
+  int32 attempt_id = 2;
 }
 
 message StageData {
@@ -163,6 +174,7 @@ message StageData {
   // Not in the REST API: the stage page needs them.
   repeated int32 job_ids = 60;
   map<string, int64> locality = 61;
+  bool dropped = 62;
 }
 
 message AccumulableInfo {
@@ -245,6 +257,7 @@ message ExecutorSummary {
   int32 resource_profile_id = 27;
   bool is_excluded = 28;
   repeated int32 excluded_in_stages = 29;
+  bool dropped = 30;
 }
 
 message MemoryMetrics {
