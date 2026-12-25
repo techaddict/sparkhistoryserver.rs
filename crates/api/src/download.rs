@@ -256,23 +256,35 @@ mod tests {
     }
 
     #[test]
-    fn a_stalled_client_holds_nobody_back_and_a_slow_one_is_not_cut() {
+    fn a_stalled_client_keeps_no_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = noise(5_000_000);
+        let turns: &Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        Runtime::new().unwrap().block_on(async {
+            let _stalled = download(dir.path(), "log", &data).send(turns, PATIENCE);
+            tokio::task::yield_now().await;
+            let other = download(dir.path(), "other", &data).send(turns, PATIENCE);
+            let other = tokio::time::timeout(Duration::from_secs(60), to_bytes(other, usize::MAX));
+            assert!(other.await.unwrap().unwrap().len() > data.len());
+        });
+    }
+
+    #[test]
+    fn a_slow_client_is_not_cut_and_a_stalled_one_is() {
         let dir = tempfile::tempdir().unwrap();
         let data = noise(5_000_000);
         let new = || download(dir.path(), "log", &data);
-        let patience = Duration::from_millis(1000);
-        let turns: &Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        let patience = Duration::from_secs(1);
         Runtime::new().unwrap().block_on(async {
-            let stalled = new().send(turns, patience);
-            tokio::time::sleep(patience / 5).await;
-            assert_eq!(turns.available_permits(), 1);
-            let mut slow = new().send(turns, patience).into_data_stream();
+            let stalled = new().send(&TURNS, patience);
+            let mut slow = new().send(&TURNS, patience).into_data_stream();
             let mut size = 0;
             while let Some(part) = slow.next().await {
                 size += part.unwrap().len();
                 tokio::time::sleep(patience / 10).await;
             }
             assert!(size > data.len());
+            tokio::time::sleep(patience).await;
             // It gets what was waiting for it, and then an error.
             assert!(to_bytes(stalled, usize::MAX).await.is_err());
         });

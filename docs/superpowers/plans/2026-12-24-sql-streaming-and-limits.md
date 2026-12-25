@@ -28,6 +28,8 @@ A path marked "(new)" is followed by the whole file. Every other path is followe
 
 The code was tried out as a whole and compared with a Spark server before this plan was split into tasks. After each task, all tests pass.
 
+**This plan is built, and the code has moved on.** Each task was reviewed, mostly by comparing thousands of generated logs with Spark's own listeners, and the fixes are in commits of their own. The code blocks below show the plan before those fixes, so read the code itself for how things work now. "What the reviews changed" lists what later plans need to know.
+
 ## What this plan leaves out
 
 | Plan | Delivers | Done when |
@@ -55,6 +57,35 @@ Small differences from Spark that we accept, besides those in plan 2:
 - A metric that a data source defines in a class of its own shows "N/A". Spark does the same when it can't load the class.
 
 Where Spark itself fails, we do too: when its history server compacts an uncompressed log while `spark.eventLog.compress` is on, the new file is compressed without saying so in its name, and neither server can read it.
+
+Found by the reviews, and accepted too:
+
+- A log that goes on after a cut lz4 file of a rolled folder is read on. Spark stops there. A cut lzf or snappy log is read up to the cut, where Spark gives up on it.
+- An empty line in a log is skipped. Spark stops there.
+- Above 1,000 levels of JSON, Spark rejects the log. We keep what came before that line.
+- When a replay stops at a bad event, a later broken line can make Spark drop the application from its list. We keep it.
+- With low limits, a query can be left without its plan. Spark then answers 404 for the whole `/sql` list. We list the query without nodes.
+- IDs that are used twice, such as a Thrift operation's or a streaming run's, can give other rows than Spark. Real ones are random UUIDs.
+- An operation of Spark Connect that was never closed has its latest state, as a session does.
+- The log download answers 404 for a log that is gone, where Spark answers 500, and dates its entries in UTC.
+
+## What the reviews changed
+
+What the pages of plan 4 need to know about the file, version 3:
+
+- `SqlDetail`, `RddGraph`, `StreamingProgress` and `ClientTexts` share blocks of about 1 MiB. Read them with `Reader::shared`, not `Reader::message`.
+- `RddGraph` has a flat list of `clusters`, each with the position of its `parent`.
+- `Stages.dropped_graphs` lists the stages whose graph Spark would have deleted. Pages leave those graphs out.
+- `StreamingProgress` has one key, `progress_id(query number, block)`.
+- The statement, error and plan of an operation are in `ClientTexts`, found by `ClientOperation.texts`. When `only_statement` is set, ignore the error and the plan.
+- A log ending in `.inprogress` is listed as running even if it holds the application's end. That end is in `App.unlisted_end_time`.
+
+What matters for later work on the replay:
+
+- What an event does to Spark's limits depends on the order of Scala's and Java's hash maps. `scala_order.rs` has a small copy of `ConcurrentHashMap` for it.
+- No size, loop or allocation may depend on a number in the log, such as "Number of Tasks". One small log with a huge number could stop the whole server.
+- Texts that can be long are written when their owner ends, so that memory stays flat.
+- A download holds a thread only while it makes a part, so stalled clients can't block the server.
 
 ## Rules that are easy to get wrong
 

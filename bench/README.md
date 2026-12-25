@@ -50,25 +50,25 @@ Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 16 GB of memory
 
 | Measure | Target | Result |
 | --- | --- | --- |
-| Convert 33.91 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 38.4 to 40.1 s |
-| Stored size | no larger than the zstd log, 779.0 MB | 123.7 MB |
-| Open the large job (index and summary) | under 500 ms | 2.9 to 4.6 ms cached, 3.4 to 5.2 ms cold |
-| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 25.3 to 35.8 ms cached, 29.8 to 33.5 ms cold |
-| The same stage as an HTTP request for one sorted page of 20 tasks | under 200 ms | 31.7 to 36.5 ms |
+| Convert 33.91 GB of JSON, 5,408,640 tasks | under 423 s, a third of Spark's 1,270 s to disk | 30.4 to 33.4 s |
+| Stored size | no larger than the zstd log, 779.0 MB | 123.8 MB |
+| Open the large job (index and summary) | under 500 ms | 2.4 to 3.4 ms, cached or cold |
+| Sorted page of 100,000 tasks, all columns decoded | under 200 ms | 23.0 to 23.7 ms cached, 24.0 to 25.0 ms cold |
+| The same stage as an HTTP request for one sorted page of 20 tasks | under 200 ms | 26.0 to 31.8 ms |
 
 What each command printed:
 
 | Command | Output |
 | --- | --- |
-| Convert the large log | 5,408,640 tasks, 10,820,571 events, 33.91 GB of JSON; 40.1, 38.4 and 39.9 s; `app.shs` is 123.7 MB |
-| Bench the large job | open: 2.9 to 4.6 ms cached, 3.4 to 5.2 ms cold (1,080 stages); sorted page of 10,000 tasks: 2.8 to 4.0 ms cached, 3.1 to 3.8 ms cold |
-| Convert the wide log | 100,000 tasks, 200,004 events, 0.63 GB of JSON; 0.9 s; `app.shs` is 2.3 MB |
-| Bench the wide job | open: 0.2 to 0.3 ms cached, 0.5 to 0.9 ms cold (1 stage); sorted page of 100,000 tasks: 25.3 to 35.8 ms cached, 29.8 to 33.5 ms cold |
+| Convert the large log | 5,408,640 tasks, 10,823,271 events, 33.91 GB of JSON; 32.6, 30.4 and 33.4 s; `app.shs` is 123.8 MB |
+| Bench the large job | open: 2.4 to 3.4 ms (1,080 stages); sorted page of 10,000 tasks: 2.0 to 3.4 ms, cached or cold |
+| Convert the wide log | 100,000 tasks, 200,004 events, 0.63 GB of JSON; 0.8 s; `app.shs` is 2.3 MB |
+| Bench the wide job | open: 0.2 ms cached, 0.4 to 0.7 ms cold (1 stage); sorted page of 100,000 tasks: 23.0 to 23.7 ms cached, 24.0 to 25.0 ms cold |
 
 | Conversion | Peak memory | Processor time |
 | --- | --- | --- |
-| Large log, 3 runs | 88 to 90 MB | 119 to 124 s |
-| Wide log, 1 run | 113 MB | 2 s |
+| Large log, 3 runs | 104 to 110 MB | 89 to 98 s |
+| Wide log, 1 run | 139 MB | 2 s |
 
 How these were measured:
 
@@ -93,8 +93,8 @@ Spark's saved copy takes 1,660 MB. Once the job is open, its pages take up to 0.
 ## How to read the numbers
 
 - "Events" counts only the kinds that the converter uses, so it is lower than the number of lines in the log.
-- Executors, storage and the environment are now included. The converter still does less than Spark, because SQL plans and metrics by operator come in plan 3. They will add time and size.
+- The converter now handles everything that Spark's history server does: SQL queries and their metrics, streaming, stage graphs, executors, storage and the environment.
 - Several cores read the log in parallel, but the events are applied one after another, in log order. That now takes part of the time.
-- The conversion used about 120 s of processor time across several cores, so part of the gain over Spark is parallel work.
+- The conversion used about 95 s of processor time across several cores, so part of the gain over Spark is parallel work.
 - The `bench` times leave out HTTP and building the answer. The HTTP request includes both. There are no web pages to time yet.
 - The logs repeat one small job. Real logs may compress less well, which also makes reading slower.
