@@ -229,12 +229,16 @@ impl Texts {
         &self.dict[self.codes[row] as usize]
     }
 
-    /// The place of each row's text in alphabetical order. Equal texts have the same place.
+    /// The place of each row's text in Java's order, which is by UTF-16 code units. Equal texts
+    /// have the same place.
     fn ranks(&self) -> Vec<i64> {
         let mut sorted: Vec<&str> = self.dict.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
+        let order = |a: &&str, b: &&str| a.encode_utf16().cmp(b.encode_utf16());
+        sorted.sort_unstable_by(order);
         sorted.dedup();
-        let place = |text: &String| sorted.binary_search(&text.as_str()).unwrap_or_default() as i64;
+        let place = |text: &String| {
+            sorted.binary_search_by(|other| order(other, &text.as_str())).unwrap_or_default() as i64
+        };
         let places: Vec<_> = self.dict.iter().map(place).collect();
         self.codes.iter().map(|code| places[*code as usize]).collect()
     }
@@ -273,6 +277,11 @@ impl Times {
     fn delay(&self, row: usize, known: i64) -> i64 {
         (self.duration[row] - known - self.getting_result(row)).max(0)
     }
+}
+
+/// A metric as Spark shows it: never below 0 for a task that did not succeed.
+fn shown(value: i64, status: &str) -> i64 {
+    if status == "SUCCESS" { value } else { value.wrapping_abs() }
 }
 
 fn kept_rows(block: &TaskBlock) -> Result<Vec<usize>> {
@@ -367,7 +376,11 @@ impl<'a> Tasks<'a> {
                 let times = Times::read(block, self.log_modified)?;
                 let known = [m::RUN_TIME, m::DESERIALIZE_TIME, m::SERIALIZATION_TIME];
                 let known = [metric(known[0])?, metric(known[1])?, metric(known[2])?];
-                let delay = |row| times.delay(row, known.iter().map(|values| values[row]).sum());
+                let status = Texts::read(block, c::STATUS)?;
+                let delay = |row| {
+                    let known = known.iter().map(|values| shown(values[row], status.get(row)));
+                    times.delay(row, known.sum())
+                };
                 without_metrics_first(block, (0..block.rows()).map(delay).collect())
             }
             Sort::GettingResult => {
@@ -451,7 +464,7 @@ impl<'a> Tasks<'a> {
             duration: choose(&all, &|row| times.duration[row]),
             getting_result_time: choose(&measured, &|row| times.getting_result(row)),
             scheduler_delay: choose(&measured, &|row| {
-                times.scheduler_delay(row, &|metric| metrics[metric][row])
+                times.scheduler_delay(row, &|metric| shown(metrics[metric][row], status.get(row)))
             }),
             main: Main::new(&metric),
             input_metrics: Input::new(&metric),
@@ -490,8 +503,12 @@ struct Table<'a> {
 }
 
 impl Table<'_> {
+    fn metric(&self, row: usize, metric: usize) -> i64 {
+        shown(self.metrics[metric][row], self.status.get(row))
+    }
+
     fn task(&self, row: usize) -> TaskData<'_> {
-        let metric = |metric: usize| self.metrics[metric][row];
+        let metric = |metric: usize| self.metric(row, metric);
         let times = &self.times;
         let status = self.status.get(row);
         let finished = matches!(status, "FAILED" | "KILLED" | "SUCCESS");

@@ -1,6 +1,6 @@
 //! Compares our answers with Spark's: the 61 that Spark's own history server test has, and ones
 //! saved from a running Spark history server.
-use serde_json::Value;
+use serde_json::{Value, json};
 use shs_api::library::Library;
 use shs_replay::limits::Limits;
 use std::path::{Path, PathBuf};
@@ -322,4 +322,212 @@ fn a_query_without_a_plan_is_listed() {
         .collect();
     assert_eq!(found, [(0, 0), (1, 1)]);
     assert_eq!((ask("sql/0").status, ask("sql/1").status), (404, 200));
+}
+
+/// Converts a log with one stage of these tasks. Asks for a path below that stage.
+fn ask_stage(tasks: &[Value], requests: &[String]) -> Vec<(u16, Value)> {
+    let stage = json!({"Stage ID": 0, "Stage Attempt ID": 0, "Stage Name": "s",
+        "Number of Tasks": tasks.len(), "RDD Info": [], "Parent IDs": [], "Details": "",
+        "Submission Time": 1, "Accumulables": []});
+    let mut lines = vec![
+        json!({"Event": "SparkListenerApplicationStart", "App Name": "a", "App ID": "app-1",
+            "Timestamp": 1, "User": "u"}),
+        json!({"Event": "SparkListenerStageSubmitted", "Stage Info": stage}),
+    ];
+    for task in tasks {
+        lines.push(json!({"Event": "SparkListenerTaskStart", "Stage ID": 0, "Stage Attempt ID": 0,
+            "Task Info": task["Task Info"]}));
+        lines.push(task.clone());
+    }
+    let lines: Vec<_> = lines.iter().map(Value::to_string).collect();
+    let (logs, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(logs.path().join("app-1"), lines.join("\n")).unwrap();
+    let library =
+        Library::open(logs.path(), store.path(), &Limits::default(), |text| panic!("{text}"))
+            .unwrap();
+    let ask = |request: &String| {
+        let (path, query) = request.split_once('?').unwrap();
+        let path = format!("/api/v1/applications/app-1/stages/0/0/{path}");
+        let response = shs_api::get(&library, &path, query);
+        (response.status, serde_json::from_slice(&response.body).unwrap_or_default())
+    };
+    requests.iter().map(ask).collect()
+}
+
+/// A task that succeeded, with every value that a table can be sorted by at its lowest.
+fn plain_task(id: usize) -> Value {
+    json!({"Event": "SparkListenerTaskEnd", "Stage ID": 0, "Stage Attempt ID": 0,
+        "Task Type": "ResultTask", "Task End Reason": {"Reason": "Success"},
+        "Task Info": {"Task ID": id, "Index": id, "Attempt": 0, "Partition ID": 0,
+            "Launch Time": 1000, "Executor ID": "1", "Host": "a", "Locality": "ANY",
+            "Speculative": false, "Getting Result Time": 0, "Finish Time": 2000, "Failed": false,
+            "Killed": false, "Accumulables": []},
+        "Task Metrics": {"Executor Deserialize Time": 0, "Executor Deserialize CPU Time": 0,
+            "Executor Run Time": 0, "Executor CPU Time": 0, "Peak Execution Memory": 0,
+            "Result Size": 0, "JVM GC Time": 0, "Result Serialization Time": 0,
+            "Memory Bytes Spilled": 0, "Disk Bytes Spilled": 0,
+            "Shuffle Read Metrics": {"Remote Blocks Fetched": 0, "Local Blocks Fetched": 0,
+                "Fetch Wait Time": 0, "Remote Bytes Read": 0, "Remote Bytes Read To Disk": 0,
+                "Local Bytes Read": 0, "Total Records Read": 0},
+            "Shuffle Write Metrics": {"Shuffle Bytes Written": 0, "Shuffle Write Time": 0,
+                "Shuffle Records Written": 0},
+            "Input Metrics": {"Bytes Read": 0, "Records Read": 0},
+            "Output Metrics": {"Bytes Written": 0, "Records Written": 0}}})
+}
+
+fn fail(task: &mut Value) {
+    task["Task End Reason"] = json!({"Reason": "TaskResultLost"});
+    task["Task Info"]["Failed"] = true.into();
+}
+
+fn sorted_by(column: &str, order: &str) -> String {
+    format!(
+        "taskTable?numTasks=99&start=0&length=99&columnNameToSort={column}&order[0][dir]={order}"
+    )
+}
+
+fn task_ids(answer: &Value) -> Vec<u64> {
+    let tasks = answer["aaData"].as_array().unwrap().iter();
+    tasks.map(|task| task["taskId"].as_u64().unwrap()).collect()
+}
+
+/// For each column one task has a higher value than all others, so it comes first.
+#[test]
+fn each_column_of_the_task_table_sorts_by_its_own_values() {
+    let columns = [
+        ("Index", "/Task Info/Partition ID", json!(1)),
+        ("Attempt", "/Task Info/Attempt", json!(1)),
+        ("Locality Level", "/Task Info/Locality", json!("RACK_LOCAL")),
+        ("Executor ID", "/Task Info/Executor ID", json!("2")),
+        ("Host", "/Task Info/Host", json!("b")),
+        ("Launch Time", "/Task Info/Launch Time", json!(1001)),
+        ("Duration", "/Task Metrics/Executor Run Time", json!(9)),
+        ("Scheduler Delay", "/Task Info/Finish Time", json!(2001)),
+        ("Task Deserialization Time", "/Task Metrics/Executor Deserialize Time", json!(9)),
+        ("GC Time", "/Task Metrics/JVM GC Time", json!(9)),
+        ("Result Serialization Time", "/Task Metrics/Result Serialization Time", json!(9)),
+        ("Getting Result Time", "/Task Info/Getting Result Time", json!(1900)),
+        ("Peak Execution Memory", "/Task Metrics/Peak Execution Memory", json!(9)),
+        (
+            "Accumulators",
+            "/Task Info/Accumulables",
+            json!([{"ID": 1, "Name": "mine", "Update": "1", "Value": "1"}]),
+        ),
+        ("Input Size / Records", "/Task Metrics/Input Metrics/Bytes Read", json!(9)),
+        ("Output Size / Records", "/Task Metrics/Output Metrics/Bytes Written", json!(9)),
+        (
+            "Shuffle Read Fetch Wait Time",
+            "/Task Metrics/Shuffle Read Metrics/Fetch Wait Time",
+            json!(9),
+        ),
+        // The sum of local and remote bytes.
+        (
+            "Shuffle Read Size / Records",
+            "/Task Metrics/Shuffle Read Metrics/Local Bytes Read",
+            json!(99),
+        ),
+        ("Shuffle Remote Reads", "/Task Metrics/Shuffle Read Metrics/Remote Bytes Read", json!(9)),
+        ("Shuffle Write Time", "/Task Metrics/Shuffle Write Metrics/Shuffle Write Time", json!(9)),
+        (
+            "Shuffle Write Size / Records",
+            "/Task Metrics/Shuffle Write Metrics/Shuffle Bytes Written",
+            json!(9),
+        ),
+        ("Spill (Memory)", "/Task Metrics/Memory Bytes Spilled", json!(9)),
+        ("Spill (Disk)", "/Task Metrics/Disk Bytes Spilled", json!(9)),
+    ];
+    // Task 0 and the last one are plain, and the one before the last failed.
+    let failed = columns.len() + 1;
+    let last = failed + 1;
+    let mut tasks: Vec<_> = (0..=last).map(plain_task).collect();
+    fail(&mut tasks[failed]);
+    let mut cases = vec![
+        ("ID", "desc", last),
+        ("ID", "asc", 0),
+        ("Status", "desc", last),
+        ("Status", "asc", failed),
+        ("Errors", "desc", failed),
+        ("Logs", "desc", 1), // like Index
+        ("lOGS", "desc", 1),
+    ];
+    for (task, (column, field, value)) in (1..).zip(&columns) {
+        *tasks[task].pointer_mut(field).unwrap() = value.clone();
+        cases.push((column, "desc", task));
+    }
+    let requests: Vec<_> =
+        cases.iter().map(|(column, order, _)| sorted_by(column, order)).collect();
+    for ((column, order, first), (status, answer)) in cases.iter().zip(ask_stage(&tasks, &requests))
+    {
+        assert_eq!(status, 200, "{column}");
+        assert_eq!(task_ids(&answer)[0], *first as u64, "{column} {order}");
+    }
+}
+
+#[test]
+fn the_sort_column_is_decoded_until_it_stops_changing() {
+    let mut tasks = [plain_task(0), plain_task(1)];
+    tasks[0]["Task Info"]["Launch Time"] = 1001.into();
+    let names = [
+        ("Launch%20Time", 200),
+        ("Launch%2520Time", 200),
+        ("Launch%252520Time", 200),
+        ("Launch%2BTime", 200),
+        ("Launch%252BTime", 200),
+        ("%254Cogs", 200),
+        ("Launch%25Time", 500),
+        ("launch%20time", 500),
+        ("Unknown", 500),
+        ("", 500),
+    ];
+    let requests: Vec<_> = names.iter().map(|(name, _)| sorted_by(name, "asc")).collect();
+    for ((name, status), (found, answer)) in names.iter().zip(ask_stage(&tasks, &requests)) {
+        assert_eq!(found, *status, "{name}");
+        if name.starts_with("Launch") && found == 200 {
+            assert_eq!(task_ids(&answer), [1, 0], "{name}");
+        }
+    }
+}
+
+/// `TaskDataWrapper.getMetricValue` in Spark. The delay follows from the metrics.
+#[test]
+fn a_failed_task_shows_no_metric_below_zero() {
+    let mut tasks = [plain_task(0), plain_task(1), plain_task(2)];
+    tasks[0]["Task Metrics"]["Executor Run Time"] = 100.into();
+    tasks[1]["Task Metrics"]["Executor Run Time"] = (-300).into();
+    tasks[1]["Task Metrics"]["Input Metrics"]["Bytes Read"] = i64::MIN.into();
+    fail(&mut tasks[1]);
+    tasks[2]["Task Metrics"]["Executor Run Time"] = (-7).into();
+    let answers = ask_stage(
+        &tasks,
+        &[
+            "taskList?".into(),
+            sorted_by("Scheduler Delay", "asc"),
+            "taskSummary?quantiles=0".into(),
+            sorted_by("ID", "asc") + "&search[value]=0.3 s",
+        ],
+    );
+    let list = &answers[0].1;
+    let times = |task: usize| {
+        let task = &list[task];
+        (task["taskMetrics"]["executorRunTime"].clone(), task["schedulerDelay"].clone())
+    };
+    assert_eq!(times(0), (100.into(), 900.into()));
+    assert_eq!(times(1), (300.into(), 700.into()));
+    assert_eq!(times(2), ((-7).into(), 1007.into()));
+    // Java's `abs` leaves the lowest number as it is.
+    assert_eq!(list[1]["taskMetrics"]["inputMetrics"]["bytesRead"], i64::MIN);
+    assert_eq!(task_ids(&answers[1].1), [1, 0, 2]);
+    assert_eq!(answers[2].1["schedulerDelay"], json!([700.0]));
+    assert_eq!(task_ids(&answers[3].1), [1]);
+}
+
+/// U+10000 and above come before U+E000 to U+FFFF.
+#[test]
+fn texts_sort_by_utf_16_like_in_java() {
+    let mut tasks = [plain_task(0), plain_task(1), plain_task(2)];
+    for (task, host) in tasks.iter_mut().zip(["\u{ff5e}", "\u{10400}", "z"]) {
+        task["Task Info"]["Host"] = host.into();
+    }
+    let answers = ask_stage(&tasks, &[sorted_by("Host", "asc")]);
+    assert_eq!(task_ids(&answers[0].1), [2, 1, 0]);
 }

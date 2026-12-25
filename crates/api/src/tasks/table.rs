@@ -2,6 +2,7 @@
 use super::{Logs, Order, Sort, Table, TaskData, TaskRows, Tasks};
 use crate::query::Query;
 use crate::response::{Failure, Reply, json};
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use shs_format::columns::{self as c, metric as m};
 use shs_format::text::{bytes, clock_time, java_date, short_duration};
@@ -24,11 +25,24 @@ fn number(query: &Query, name: &str) -> Result<i32, Failure> {
     text.parse().map_err(|_| Failure(500, format!("{name} is not a number: {text}")))
 }
 
+/// Decodes until nothing changes, as Spark does for proxies that encode the parameters once more.
+fn decoded(text: &str) -> String {
+    let mut text = text.to_owned();
+    loop {
+        let spaced = text.replace('+', " ");
+        let next = percent_decode_str(&spaced).decode_utf8_lossy().into_owned();
+        if next == text {
+            return text;
+        }
+        text = next;
+    }
+}
+
 pub fn answer(tasks: &Tasks, logs: &Logs, query: &Query) -> Reply {
     let total = text(query, "numTasks")?;
     let count = number(query, "numTasks")?;
-    let column = text(query, "columnNameToSort")?;
-    let sort = column_sort(column)
+    let column = decoded(text(query, "columnNameToSort")?);
+    let sort = column_sort(&column)
         .ok_or_else(|| Failure(500, format!("Invalid sort column: {column}")))?;
     let ascending =
         query.first("order[0][dir]").is_some_and(|order| order.eq_ignore_ascii_case("asc"));
@@ -121,7 +135,7 @@ impl Table<'_> {
     }
 
     fn metrics_match(&self, row: usize, has: &impl Fn(&str) -> bool) -> bool {
-        let get = |metric: usize| self.metrics[metric][row];
+        let get = |metric: usize| self.metric(row, metric);
         let times = [
             get(m::DESERIALIZE_TIME),
             get(m::RUN_TIME),
