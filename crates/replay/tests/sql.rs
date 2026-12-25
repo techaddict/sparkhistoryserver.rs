@@ -187,6 +187,28 @@ fn the_driver_updates_metrics_too() {
     assert_eq!(query.value(9), "none");
 }
 
+/// A list with a place for each task would need more memory than there is.
+#[test]
+fn a_stage_can_claim_any_number_of_tasks() {
+    let metrics = [(1, "sum"), (2, "size"), (3, "average"), (4, "timing")];
+    let job = job(0, 0, &[0]).replace(r#""Number of Tasks":3"#, r#""Number of Tasks":2147483647"#);
+    let mut lines = vec![start(0, &metrics), job];
+    lines.extend([task(0, 0, 0, 1, 5), task(0, 0, 1, 2, 2048), task(0, 0, 2, 3, 70)]);
+    lines.push(task(0, 0, 3, 3, 90));
+    // The highest index there is.
+    lines.push(task(0, 0, 4, 4, 9).replace(r#""Index":4"#, r#""Index":2147483646"#));
+    lines.extend([job_end(0), end(0)]);
+    let queries = queries(&lines, 10);
+    let query = &queries[0];
+    assert_eq!(query.value(1), "5");
+    let names = "(min, med, max (stageId: taskId))";
+    let size = "2.0 KiB (0.0 B, 0.0 B, 2.0 KiB (stage 0.0: task 1))";
+    assert_eq!(query.value(2), format!("total {names}\n{size}"));
+    assert_eq!(query.value(3), format!("{names}:\n(7, 9, 9 (stage 0.0: task 3))"));
+    let time = "9 ms (0 ms, 0 ms, 9 ms (stage 0.0: task 4))";
+    assert_eq!(query.value(4), format!("total {names}\n{time}"));
+}
+
 #[test]
 fn stage_ids_come_from_the_stages_of_a_job() {
     let start = start(0, &[(7, "sum")]);

@@ -123,8 +123,9 @@ struct StageMetrics {
     /// Task index by task ID.
     indexes: HashMap<i64, usize>,
     done: HashSet<usize>,
-    /// One value per task for each accumulator. Tasks without a value count as 0.
-    values: HashMap<i64, Vec<i64>>,
+    /// The value of each task index that has one, for each accumulator. The others count as 0, but
+    /// there is no list of all: a log can name any number of tasks.
+    values: HashMap<i64, HashMap<usize, i64>>,
     /// The highest value of each accumulator, and the task that had it.
     highest: HashMap<i64, (i64, i64)>,
 }
@@ -157,8 +158,11 @@ impl StageMetrics {
         for (id, value) in updates {
             let Some(kind) = types.get(id) else { continue };
             let value = (*value)?;
-            let values = self.values.entry(*id).or_insert_with(|| vec![0; self.tasks]);
-            *values.get_mut(index)? = value;
+            let values = self.values.entry(*id).or_default();
+            if index >= self.tasks {
+                return None;
+            }
+            values.insert(index, value);
             if kind != "sum" {
                 let highest = self.highest.entry(*id).or_insert((value, task));
                 if value > highest.0 {
@@ -386,14 +390,17 @@ impl Sql {
     /// Adds up the metrics of a query, unless that was done before.
     fn set_metrics(&mut self, id: i64) {
         let Some(execution) = self.live.get_mut(&id).filter(|e| !e.has_metrics) else { return };
-        let mut values: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        // The values that tasks reported, and how many tasks reported none.
+        let mut values: BTreeMap<i64, (Vec<i64>, usize)> = BTreeMap::new();
         // The highest value of each metric, then its stage, attempt and task.
         let mut highest: HashMap<i64, [i64; 4]> = HashMap::new();
         for (stage_id, ()) in execution.stages.in_order() {
             let stage = self.stages.get(&stage_id).and_then(|stage| stage.metrics.as_ref());
             let Some(stage) = stage else { continue };
             for (metric, tasks) in &stage.values {
-                values.entry(*metric).or_default().extend(tasks);
+                let (reported, missing) = values.entry(*metric).or_default();
+                reported.extend(tasks.values());
+                *missing += stage.tasks - tasks.len();
             }
             for (metric, (value, task)) in &stage.highest {
                 let new = [*value, i64::from(stage_id), i64::from(stage.attempt), *task];
@@ -408,19 +415,19 @@ impl Sql {
             if !types.contains_key(metric) {
                 continue;
             }
-            if let Some(values) = values.get_mut(metric) {
+            if let Some((values, _)) = values.get_mut(metric) {
                 // The text then names the driver, not a task.
                 if highest.get(metric).is_some_and(|highest| *value > highest[0]) {
                     highest.remove(metric);
                 }
                 values.push(*value);
             } else {
-                values.insert(*metric, vec![*value]);
+                values.insert(*metric, (vec![*value], 0));
             }
         }
-        let values = values.into_iter().filter_map(|(metric, values)| {
+        let values = values.into_iter().filter_map(|(metric, (values, missing))| {
             let kind = types.get(&metric)?;
-            Some((metric, metric_text(kind, values, highest.get(&metric))))
+            Some((metric, metric_text(kind, values, missing, highest.get(&metric))))
         });
         execution.detail.metric_values = values.collect();
         execution.has_metrics = true;
@@ -534,8 +541,14 @@ impl Sql {
     }
 }
 
-/// `MetricUtils.stringValue` in Spark. `highest` is a value, its stage, attempt and task.
-fn metric_text(kind: &str, mut values: Vec<i64>, highest: Option<&[i64; 4]>) -> String {
+/// `MetricUtils.stringValue` in Spark. `zeros` is how many zeros there are besides `values`.
+/// `highest` is a value, its stage, attempt and task.
+fn metric_text(
+    kind: &str,
+    mut values: Vec<i64>,
+    zeros: usize,
+    highest: Option<&[i64; 4]>,
+) -> String {
     const NAMES: &str = "(min, med, max (stageId: taskId))";
     let task = match highest {
         Some([_, stage, attempt, task]) => format!("(stage {stage}.{attempt}: task {task})"),
@@ -546,7 +559,7 @@ fn metric_text(kind: &str, mut values: Vec<i64>, highest: Option<&[i64; 4]>) -> 
         return match kind {
             // The classes that Spark itself has.
             "v2Custom_org.apache.spark.sql.execution.datasources.v2.python.PythonCustomMetric" => {
-                metric_text("size", values, highest)
+                metric_text("size", values, zeros, highest)
             }
             _ => "N/A".into(),
         };
@@ -561,11 +574,15 @@ fn metric_text(kind: &str, mut values: Vec<i64>, highest: Option<&[i64; 4]>) -> 
         _ => |value| format!("[unknown] {}", text::grouped(value)),
     };
     values.retain(|value| *value > 0 || (*value == 0 && !average));
-    if values.len() <= 1 {
+    let zeros = if average { 0 } else { zeros };
+    let count = values.len() + zeros;
+    if count <= 1 {
         return show(values.first().copied().unwrap_or(0));
     }
     values.sort_unstable();
-    let [min, med, max] = [0, values.len() / 2, values.len() - 1].map(|at| show(values[at]));
+    // None is below 0, so all zeros come first.
+    let value = |at: usize| at.checked_sub(zeros).map_or(0, |at| values[at]);
+    let [min, med, max] = [0, count / 2, count - 1].map(|at| show(value(at)));
     match average {
         true => format!("{NAMES}:\n({min}, {med}, {max} {task})"),
         false => format!("total {NAMES}\n{} ({min}, {med}, {max} {task})", show(sum(&values))),

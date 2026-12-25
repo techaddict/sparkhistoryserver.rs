@@ -19,18 +19,16 @@ pub const SKIPPED: &str = "SKIPPED";
 /// Counts distinct task indexes with one bit each.
 #[derive(Default)]
 struct IndexSet {
-    bits: Vec<u64>,
+    /// By a 64th of the index. Not a list, as a log can have any index.
+    bits: BTreeMap<u32, u64>,
     len: i32,
 }
 
 impl IndexSet {
     fn insert(&mut self, index: u32) {
-        let (word, bit) = (index as usize / 64, 1 << (index % 64));
-        if word >= self.bits.len() {
-            self.bits.resize(word + 1, 0);
-        }
-        if self.bits[word] & bit == 0 {
-            self.bits[word] |= bit;
+        let (bits, bit) = (self.bits.entry(index / 64).or_default(), 1 << (index % 64));
+        if *bits & bit == 0 {
+            *bits |= bit;
             self.len += 1;
         }
     }
@@ -448,4 +446,18 @@ fn entry<'a>(map: &'a mut BTreeMap<String, i64>, key: &str) -> &'a mut i64 {
         map.insert(key.to_owned(), 0);
     }
     map.get_mut(key).expect("just added")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_high_index_takes_no_more_memory_than_a_low_one() {
+        let mut set = IndexSet::default();
+        for index in [0, 1, 63, 64, 1, u32::MAX, u32::MAX] {
+            set.insert(index);
+        }
+        assert_eq!((set.len, set.bits.len()), (5, 3));
+    }
 }
