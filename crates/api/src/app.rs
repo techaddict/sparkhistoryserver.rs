@@ -2,7 +2,7 @@
 use crate::query::Query;
 use crate::response::{Failure, Reply, bad_request, json, not_found, unavailable};
 use crate::tasks::Logs;
-use crate::{sql, stages};
+use crate::{connect, sql, stages};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -95,6 +95,10 @@ pub fn handle(app: &OpenApp, page: &[&str], path: &str, query: &Query) -> Reply 
         ["sql"] => sql::list(app, query),
         ["sql", "sqlTable"] => sql::table(app, query),
         ["sql", id] => sql::one(app, id, query),
+        ["connect", "sessions"] => connect::sessions(app, query),
+        ["connect", "sessions", id] => connect::session(app, id, query),
+        ["connect", "operations"] => connect::operations(app, query),
+        ["connect", "operations", "detail"] => connect::operation(app, query),
         ["holdstatus"] => Err(unavailable("Hold status not available through the history server.")),
         ["executors", id, "threads"] => threads(id),
         ["threads"] => threads(query.first("executorId").unwrap_or_default()),

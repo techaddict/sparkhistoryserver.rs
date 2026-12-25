@@ -5,7 +5,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::{
-    App, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress, StreamingQueries, StreamingQuery,
+    App, Clients, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress, StreamingQueries,
+    StreamingQuery,
 };
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
@@ -74,6 +75,7 @@ fn stored(reader: &Reader) -> Value {
     let kept = queries.queries.iter().filter(|query| !query.dropped && query.reports > 0);
     let kept = kept.map(|query| (query.run_id.clone(), json!(reports(reader, query, limit))));
     let kept: Map<_, _> = kept.collect();
+    let thrift: Clients = read(reader, BlockKind::Clients, 1);
     let rdds: Rdds = read(reader, BlockKind::Rdds, 0);
     json!({
         "succeededJobs": app.succeeded_jobs,
@@ -83,6 +85,8 @@ fn stored(reader: &Reader) -> Value {
         "streamingQueries": rows(queries.queries, &["number", "reportBlocks", "reports"]),
         "streamingReports": kept,
         "streamBlocks": rows(rdds.stream_blocks, &[]),
+        "thriftSessions": rows(thrift.sessions, &[]),
+        "thriftOperations": rows(thrift.operations, &["id", "queries", "tags"]),
     })
 }
 

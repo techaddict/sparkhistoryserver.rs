@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::de::StrRead;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Spark reads a `null` like a missing field.
 fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -52,6 +52,7 @@ pub enum Event {
     QueryStarted(QueryStarted),
     QueryProgress(QueryProgress),
     QueryTerminated(QueryTerminated),
+    Client(Server, ClientStep, Box<ClientEvent>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -684,6 +685,8 @@ pub struct SqlStart {
     pub time: i64,
     #[serde(rename = "modifiedConfigs", deserialize_with = "or_default")]
     pub configs: Text,
+    #[serde(rename = "jobTags", deserialize_with = "or_default")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -800,6 +803,74 @@ fn parse_streaming(name: &str, line: &str) -> Result<Option<Event>> {
     }))
 }
 
+/// A server through which clients run queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Server {
+    Connect = 0,
+    Thrift = 1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientStep {
+    SessionStarted,
+    SessionClosed,
+    Started,
+    /// To this state.
+    Changed(&'static str),
+    Closed,
+}
+
+/// What a client did. The two servers have events of their own with nearly the same fields.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClientEvent {
+    #[serde(alias = "jobTag", alias = "id", deserialize_with = "or_default")]
+    pub key: String,
+    #[serde(deserialize_with = "or_default")]
+    pub operation_id: String,
+    #[serde(deserialize_with = "or_default")]
+    pub session_id: String,
+    #[serde(alias = "eventTime", alias = "startTime", alias = "finishTime", alias = "closeTime")]
+    pub time: i64,
+    pub user_id: Option<String>,
+    pub user_name: Option<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub ip: String,
+    #[serde(alias = "statementText", deserialize_with = "or_default")]
+    pub statement: String,
+    #[serde(rename = "sparkSessionTags", deserialize_with = "or_default")]
+    pub tags: BTreeSet<String>,
+    #[serde(rename = "groupId", deserialize_with = "or_default")]
+    pub group: String,
+    #[serde(alias = "errorMessage", alias = "errorMsg", deserialize_with = "or_default")]
+    pub error: String,
+    #[serde(rename = "executionPlan", deserialize_with = "or_default")]
+    pub plan: String,
+}
+
+impl ClientEvent {
+    pub fn user(&self) -> &str {
+        self.user_id.as_ref().or(self.user_name.as_ref()).map_or("", |user| user)
+    }
+}
+
+fn parse_client(server: Server, name: &str, line: &str) -> Result<Option<Event>> {
+    let step = match name {
+        "SessionStarted" | "SessionCreated" => ClientStep::SessionStarted,
+        "SessionClosed" => ClientStep::SessionClosed,
+        "OperationStarted" | "OperationStart" => ClientStep::Started,
+        "OperationAnalyzed" | "OperationParsed" => ClientStep::Changed("COMPILED"),
+        "OperationReadyForExecution" => ClientStep::Changed("READY"),
+        "OperationCanceled" => ClientStep::Changed("CANCELED"),
+        "OperationTimeout" => ClientStep::Changed("TIMEDOUT"),
+        "OperationFailed" | "OperationError" => ClientStep::Changed("FAILED"),
+        "OperationFinished" | "OperationFinish" => ClientStep::Changed("FINISHED"),
+        "OperationClosed" => ClientStep::Closed,
+        _ => return Ok(None),
+    };
+    Ok(Some(Event::Client(server, step, serde_json::from_str(line)?)))
+}
+
 /// Turns the plan into its graph here, as events are read in parallel.
 fn graph<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Graph>, D::Error> {
     Ok(Option::<PlanInfo>::deserialize(deserializer)?.and_then(|plan| Graph::new(&plan)))
@@ -849,10 +920,16 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
         None => Cow::Owned(serde_json::from_str::<Name>(line)?.event),
     };
     if let Some(name) = name.strip_prefix("org.apache.spark.sql.") {
+        const CONNECT: &str = "connect.service.SparkListenerConnect";
+        const THRIFT: &str = "hive.thriftserver.ui.SparkListenerThriftServer";
         return if let Some(name) = name.strip_prefix("execution.ui.SparkListener") {
             parse_sql(name, line)
         } else if let Some(name) = name.strip_prefix("streaming.StreamingQueryListener$") {
             parse_streaming(name, line)
+        } else if let Some(name) = name.strip_prefix(CONNECT) {
+            parse_client(Server::Connect, name, line)
+        } else if let Some(name) = name.strip_prefix(THRIFT) {
+            parse_client(Server::Thrift, name, line)
         } else {
             Ok(None)
         };

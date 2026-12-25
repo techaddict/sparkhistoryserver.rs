@@ -1,6 +1,7 @@
 //! Spark's REST API over history files. `get` answers a request without any network, so tests can
 //! call it directly.
 mod app;
+mod connect;
 mod dates;
 pub mod library;
 mod quantiles;
@@ -59,7 +60,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
     }
 }
 
-const PAGES: [&str; 10] = [
+const PAGES: [&str; 11] = [
     "jobs",
     "stages",
     "executors",
@@ -70,6 +71,7 @@ const PAGES: [&str; 10] = [
     "holdstatus",
     "threads",
     "sql",
+    "connect",
 ];
 
 /// Milliseconds since 1970.

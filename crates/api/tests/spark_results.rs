@@ -115,8 +115,7 @@ fn answers_match_a_spark_server_for_more_rules() {
 
 fn check_saved(library: &Library, answers: &str, count: usize) {
     let answers = std::fs::read_to_string(tests(answers)).unwrap();
-    let later = |line: &&str| !line.contains("/taskTable") && !line.contains("/connect/");
-    let known = answers.lines().filter(later);
+    let known = answers.lines().filter(|line| !line.contains("/taskTable"));
     let results = known.map(|line| {
         let saved: Value = serde_json::from_str(line).unwrap();
         check(library, saved["request"].as_str().unwrap(), saved["answer"].clone())
@@ -124,12 +123,12 @@ fn check_saved(library: &Library, answers: &str, count: usize) {
     assert_all_match(results.collect(), count);
 }
 
-/// SQL queries, streaming, and logs in every compression. The answers are those of a Spark history
-/// server built from branch-4.4 at 972cdf7a.
+/// SQL queries, streaming, Spark Connect, and logs in every compression. The answers are those of
+/// a Spark history server built from branch-4.4 at 972cdf7a.
 #[test]
 fn answers_match_a_spark_4_4_server() {
     let (_store, library) = open("live/logs");
-    check_saved(&library, "live/answers.jsonl", 254);
+    check_saved(&library, "live/answers.jsonl", 277);
 }
 
 /// The same with limits so low that Spark drops rows of every kind.
@@ -137,7 +136,7 @@ fn answers_match_a_spark_4_4_server() {
 fn answers_match_a_spark_4_4_server_with_low_limits() {
     let limits = std::fs::read_to_string(tests("live/limits.conf")).unwrap();
     let (_store, library) = open_limited("live/logs", &Limits::from_properties(&limits).unwrap());
-    check_saved(&library, "live/answers-limited.jsonl", 174);
+    check_saved(&library, "live/answers-limited.jsonl", 190);
 }
 
 #[test]
@@ -218,6 +217,9 @@ fn bad_requests_to_the_tables_get_sparks_status() {
         ("sql/999999", String::new(), 404),
         ("sql", "length=x".into(), 404),
         ("sql/sqlTable", "length=x".into(), 500),
+        ("connect", String::new(), 404),
+        ("connect/sessions/x", String::new(), 400),
+        ("connect/operations/detail", "jobTag=x".into(), 404),
     ] {
         let response = shs_api::get(&library, &format!("{app}/{path}"), &query);
         assert_eq!(response.status, status, "{path}?{query}");

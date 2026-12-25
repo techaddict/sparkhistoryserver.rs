@@ -1,5 +1,6 @@
 //! What the log's events add up to, after Spark's `AppStatusListener`. When Spark replays a log,
 //! it saves most things only when they end, and those still open once more at the end of the log.
+mod clients;
 mod executors;
 mod kept;
 pub(crate) mod plan;
@@ -17,6 +18,7 @@ use crate::log::EventLog;
 use crate::metrics::ExecutorMetrics;
 use crate::scala_order::ConcurrentKeys;
 use anyhow::{Context, Result, ensure};
+use clients::ServerState;
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
 use rdd_graph::Graphs;
@@ -64,6 +66,8 @@ pub struct State {
     tasks: Tasks,
     sql: Sql,
     streaming: Streaming,
+    connect: ServerState,
+    thrift: ServerState,
     /// The stages in each scheduler pool.
     pools: BTreeMap<String, BTreeSet<i32>>,
     /// By block and executor.
@@ -104,6 +108,16 @@ impl State {
             tasks: Tasks::default(),
             sql: Sql::new(limits.sql_executions),
             streaming: Streaming::new(limits.streaming_queries),
+            connect: ServerState::new(
+                Server::Connect,
+                limits.connect_sessions,
+                limits.connect_operations,
+            ),
+            thrift: ServerState::new(
+                Server::Thrift,
+                limits.thrift_sessions,
+                limits.thrift_operations,
+            ),
             pools: BTreeMap::new(),
             stream_blocks: BTreeMap::new(),
             graphs: Graphs::default(),
@@ -157,6 +171,11 @@ impl State {
             Event::JobStart(mut e) => {
                 let stages = e.take_stages();
                 self.sql.job_started(&e, &stages, &mut self.writer)?;
+                if let Some(properties) = &e.properties {
+                    let (tags, group) = (properties.tags.as_deref(), properties.group.as_deref());
+                    self.connect.job_started(e.id, tags, group);
+                    self.thrift.job_started(e.id, tags, group);
+                }
                 self.job_start(&e, stages)?;
             }
             Event::JobEnd(e) => {
@@ -169,6 +188,7 @@ impl State {
             }
             Event::StageCompleted(e) => self.stage_completed(e)?,
             Event::SqlStart(e) => {
+                self.connect.query_started(e.id, &e.tags);
                 self.sql.started(*e, &mut self.writer)?;
             }
             Event::SqlPlanUpdate(e) => self.sql.plan_changed(*e, &mut self.writer)?,
@@ -178,6 +198,8 @@ impl State {
             Event::QueryStarted(e) => self.streaming.started(e),
             Event::QueryProgress(e) => self.streaming.progress(e, &mut self.writer)?,
             Event::QueryTerminated(e) => self.streaming.terminated(e),
+            Event::Client(Server::Connect, step, e) => self.connect.apply(step, *e),
+            Event::Client(Server::Thrift, step, e) => self.thrift.apply(step, *e),
         }
         Ok(())
     }
@@ -779,6 +801,8 @@ impl State {
         let mut writer = self.writer;
         self.sql.finish(&mut writer)?;
         self.streaming.finish(&mut writer)?;
+        self.connect.finish(&mut writer)?;
+        self.thrift.finish(&mut writer)?;
         self.graphs.write(&mut writer)?;
         writer.add(BlockKind::App, 0, 0, &pack(&app)?)?;
         writer.add(BlockKind::Jobs, 0, 0, &pack(&Jobs { jobs })?)?;

@@ -39,6 +39,8 @@ pub enum BlockKind {
     StreamingQueries = 13,
     /// Keys: query number and block number.
     StreamingProgress = 14,
+    /// Key: 0 for Spark Connect, 1 for the Thrift server.
+    Clients = 15,
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.
