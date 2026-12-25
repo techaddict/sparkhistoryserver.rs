@@ -1,10 +1,12 @@
 //! The zip file with an application's event logs.
+use shs_api::download::Download;
 use shs_api::library::Library;
 use shs_api::{Response, get};
 use shs_replay::limits::Limits;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 
 fn write_log(path: &Path, id: &str, attempt: Option<&str>) {
@@ -25,13 +27,16 @@ fn ask(library: &Library, page: &str) -> Response {
     get(library, &format!("/api/v1/applications/{page}/logs"), "")
 }
 
+fn pack(download: Download) -> Vec<u8> {
+    download.parts().map(Result::unwrap).collect::<Vec<_>>().concat()
+}
+
 /// The zip file's name, and the size of each entry.
 fn unpack(response: Response) -> (String, BTreeMap<String, usize>) {
     assert_eq!((response.status, response.content_type), (200, "application/octet-stream"));
     let download = response.download.unwrap();
-    let mut packed = Vec::new();
-    download.write(&mut packed).unwrap();
-    let mut zip = zip::ZipArchive::new(Cursor::new(packed)).unwrap();
+    let file_name = download.file_name.clone();
+    let mut zip = zip::ZipArchive::new(Cursor::new(pack(download))).unwrap();
     let mut entries = BTreeMap::new();
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index).unwrap();
@@ -39,7 +44,7 @@ fn unpack(response: Response) -> (String, BTreeMap<String, usize>) {
         entry.read_to_end(&mut text).unwrap();
         entries.insert(entry.name().to_owned(), text.len());
     }
-    (download.file_name, entries)
+    (file_name, entries)
 }
 
 fn names(entries: &BTreeMap<String, usize>) -> Vec<&str> {
@@ -93,8 +98,7 @@ fn a_zip_file_can_be_read_from_its_start() {
     fs::create_dir_all(&log).unwrap();
     write_log(&log.join("events_1_app"), "app", None);
     fs::write(log.join("appstatus_app"), "").unwrap();
-    let mut packed = Vec::new();
-    ask(&library(dir.path()), "app").download.unwrap().write(&mut packed).unwrap();
+    let packed = pack(ask(&library(dir.path()), "app").download.unwrap());
     let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).unwrap();
@@ -106,4 +110,69 @@ fn a_zip_file_can_be_read_from_its_start() {
         assert_eq!(packed[end..end + 16], descriptor, "{}", entry.name());
         assert_eq!(&packed[end + 16..end + 18], b"PK", "{}", entry.name());
     }
+}
+
+#[test]
+fn a_folder_is_listed_at_each_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("logs/eventlog_v2_app");
+    fs::create_dir_all(&log).unwrap();
+    write_log(&log.join("events_1_app"), "app", None);
+    fs::write(log.join("appstatus_app.inprogress"), "").unwrap();
+    let library = library(dir.path());
+    fs::rename(log.join("appstatus_app.inprogress"), log.join("appstatus_app")).unwrap();
+    fs::write(log.join("events_2_app"), "").unwrap();
+    let (_, entries) = unpack(ask(&library, "app"));
+    let expected = ["", "appstatus_app", "events_1_app", "events_2_app"];
+    assert_eq!(names(&entries), expected.map(|name| format!("eventlog_v2_app/{name}")));
+    fs::remove_file(log.join("events_1_app")).unwrap();
+    fs::remove_file(log.join("events_2_app")).unwrap();
+    assert_eq!(ask(&library, "app").status, 404);
+}
+
+#[test]
+fn entries_have_the_current_time() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("logs")).unwrap();
+    write_log(&dir.path().join("logs/x"), "x", None);
+    let packed = pack(ask(&library(dir.path()), "x").download.unwrap());
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    let year = zip.by_index_raw(0).unwrap().last_modified().unwrap().year();
+    assert!(year >= 2026, "{year}");
+}
+
+/// Without this, a client could take the zip file for a complete one.
+#[test]
+fn a_zip_file_has_no_end_when_a_log_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    write_log(&logs.join("x_1"), "x", Some("1"));
+    write_log(&logs.join("x_2"), "x", Some("2"));
+    let download = ask(&library(dir.path()), "x").download.unwrap();
+    fs::remove_file(logs.join("x_2")).unwrap();
+    let parts: Vec<_> = download.parts().collect();
+    let [Err(error)] = &parts[..] else { panic!("{parts:?}") };
+    assert!(format!("{error:#}").contains("x_2"), "{error:#}");
+}
+
+/// Like Spark's server, which sends Latin-1.
+#[test]
+fn an_id_can_have_any_letters() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("logs")).unwrap();
+    write_log(&dir.path().join("logs/x"), "\u{ef}\u{65e5}\u{1f600}\\n", None);
+    let library = library(dir.path());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    runtime.spawn(shs_api::server::serve(listener, library));
+    let path = "/api/v1/applications/%C3%AF%E6%97%A5%F0%9F%98%80%0A/logs";
+    write!(client, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer).unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200 "), "{}", answer.escape_ascii());
+    let name = b"filename=eventLogs-\xef    .zip\r\n";
+    let found = answer.windows(name.len()).any(|bytes| bytes == name);
+    assert!(found, "{}", answer.escape_ascii());
 }

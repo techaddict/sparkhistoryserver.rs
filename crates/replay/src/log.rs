@@ -12,12 +12,12 @@ const IN_PROGRESS: &str = ".inprogress";
 /// A single file, or a folder of `events_<n>_<app>` files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLog {
+    /// The file or folder.
+    pub path: PathBuf,
     /// The folder's name. `None` for a single file.
     pub folder: Option<String>,
     /// The files to read, in write order.
     pub files: Vec<PathBuf>,
-    /// All files, for a download.
-    pub all_files: Vec<PathBuf>,
     /// False while the application writes the log, and for good if it was killed. Then the end of
     /// a file can be missing.
     pub completed: bool,
@@ -31,15 +31,9 @@ impl EventLog {
             let files = vec![path.to_owned()];
             let completed = !name(path).trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
             let modified = modified(path)?;
-            return Ok(Self { folder: None, all_files: files.clone(), files, completed, modified });
+            return Ok(Self { path: path.to_owned(), folder: None, files, completed, modified });
         }
-        let entries =
-            std::fs::read_dir(path).with_context(|| format!("open {}", path.display()))?;
-        let mut all_files =
-            entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
-        // Hadoop's checksums of local files, which Spark doesn't see.
-        all_files.retain(|path| !(name(path).starts_with('.') && name(path).ends_with(".crc")));
-        all_files.sort();
+        let all_files = list(path)?;
         let status = all_files.iter().find(|path| name(path).starts_with("appstatus_"));
         let status = status.with_context(|| format!("{} has no appstatus file", path.display()))?;
         let completed = !name(status).ends_with(IN_PROGRESS);
@@ -68,8 +62,32 @@ impl EventLog {
             files.last().with_context(|| format!("{} has no event files", path.display()))?;
         let modified = modified(last)?;
         let folder = Some(name(path).into_owned());
-        Ok(Self { folder, files, all_files, completed, modified })
+        Ok(Self { path: path.to_owned(), folder, files, completed, modified })
     }
+
+    /// All files that are there now, for a download. While the application runs, files are added
+    /// and renamed.
+    pub fn all_files(&self) -> Result<Vec<PathBuf>> {
+        if self.folder.is_none() {
+            return Ok(vec![self.path.clone()]);
+        }
+        let files = list(&self.path)?;
+        for start in ["appstatus_", "events_"] {
+            let found = files.iter().any(|path| name(path).starts_with(start));
+            ensure!(found, "{} has no {start} file", self.path.display());
+        }
+        Ok(files)
+    }
+}
+
+fn list(folder: &Path) -> Result<Vec<PathBuf>> {
+    let entries =
+        std::fs::read_dir(folder).with_context(|| format!("open {}", folder.display()))?;
+    let mut files = entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
+    // Hadoop's checksums of local files, which Spark doesn't see.
+    files.retain(|path| !(name(path).starts_with('.') && name(path).ends_with(".crc")));
+    files.sort();
+    Ok(files)
 }
 
 fn name(path: &Path) -> std::borrow::Cow<'_, str> {

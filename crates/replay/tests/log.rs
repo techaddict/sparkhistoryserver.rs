@@ -21,7 +21,7 @@ fn rolling_files_come_in_number_order() {
     let dir = folder(&["events_10_app", "events_9_app", "appstatus_app", "events_8_app.zstd"]);
     let log = EventLog::find(dir.path()).unwrap();
     assert_eq!(names(&log.files), ["events_8_app.zstd", "events_9_app", "events_10_app"]);
-    assert_eq!(log.all_files.len(), 4);
+    assert_eq!(log.all_files().unwrap().len(), 4);
     assert!(log.completed);
 }
 
