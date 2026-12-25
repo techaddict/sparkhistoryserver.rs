@@ -115,20 +115,19 @@ fn answers_match_a_spark_server_for_more_rules() {
 
 fn check_saved(library: &Library, answers: &str, count: usize) {
     let answers = std::fs::read_to_string(tests(answers)).unwrap();
-    let known = answers.lines().filter(|line| !line.contains("/taskTable"));
-    let results = known.map(|line| {
+    let results = answers.lines().map(|line| {
         let saved: Value = serde_json::from_str(line).unwrap();
         check(library, saved["request"].as_str().unwrap(), saved["answer"].clone())
     });
     assert_all_match(results.collect(), count);
 }
 
-/// SQL queries, streaming, Spark Connect, and logs in every compression. The answers are those of
-/// a Spark history server built from branch-4.4 at 972cdf7a.
+/// SQL queries, streaming, Spark Connect, task tables, and logs in every compression. The answers
+/// are those of a Spark history server built from branch-4.4 at 972cdf7a.
 #[test]
 fn answers_match_a_spark_4_4_server() {
     let (_store, library) = open("live/logs");
-    check_saved(&library, "live/answers.jsonl", 277);
+    check_saved(&library, "live/answers.jsonl", 417);
 }
 
 /// The same with limits so low that Spark drops rows of every kind.
@@ -136,7 +135,7 @@ fn answers_match_a_spark_4_4_server() {
 fn answers_match_a_spark_4_4_server_with_low_limits() {
     let limits = std::fs::read_to_string(tests("live/limits.conf")).unwrap();
     let (_store, library) = open_limited("live/logs", &Limits::from_properties(&limits).unwrap());
-    check_saved(&library, "live/answers-limited.jsonl", 190);
+    check_saved(&library, "live/answers-limited.jsonl", 250);
 }
 
 #[test]
@@ -212,7 +211,14 @@ fn unusual_requests_get_sparks_answers() {
 fn bad_requests_to_the_tables_get_sparks_status() {
     let (_store, library) = open("live/logs");
     let app = "/api/v1/applications/local-1798141814918";
+    let table = "columnNameToSort=Index&order[0][dir]=asc";
     for (path, query, status) in [
+        ("stages/0/0/taskTable", format!("{table}&numTasks=9&start=0&length=5"), 200),
+        ("stages/999/0/taskTable", format!("{table}&numTasks=9&start=0&length=5"), 200),
+        ("stages/0/0/taskTable", "numTasks=9&start=0&length=5".into(), 500),
+        ("stages/0/0/taskTable", format!("{table}&start=0&length=5"), 500),
+        ("stages/0/0/taskTable", format!("{table}&numTasks=9&start=0&length=0"), 500),
+        ("stages/0/0/taskTable", format!("{table}&numTasks=9&start=0"), 500),
         ("sql/x", String::new(), 404),
         ("sql/999999", String::new(), 404),
         ("sql", "length=x".into(), 404),

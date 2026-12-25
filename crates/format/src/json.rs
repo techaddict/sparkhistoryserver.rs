@@ -18,7 +18,7 @@ pub fn optional_date<S: Serializer>(ms: &Option<i64>, serializer: S) -> Result<S
 }
 
 /// Days since 1970 to a date, after Howard Hinnant's `civil_from_days`.
-fn civil(days: i64) -> (i64, i64, i64) {
+pub fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let day_of_era = z.rem_euclid(146_097);

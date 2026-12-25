@@ -86,6 +86,9 @@ pub fn handle(app: &OpenApp, page: &[&str], path: &str, query: &Query) -> Reply 
         ["stages", id, attempt, "taskList"] => {
             stages::task_list(app, number(id)?, number(attempt)?, query)
         }
+        ["stages", id, attempt, "taskTable"] => {
+            stages::task_table(app, number(id)?, number(attempt)?, query)
+        }
         ["executors"] => executors(app, true),
         ["allexecutors"] => executors(app, false),
         ["allmiscellaneousprocess"] => json(&app.executors()?.processes),

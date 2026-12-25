@@ -1,9 +1,11 @@
 //! Task lists and summaries, read from a stage's task block.
+pub mod table;
+
 use crate::quantiles::{Doubles, doubles, pick, positions};
 use crate::response::Failure;
 use anyhow::{Context, Result};
-use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shs_format::columns::{self as c, METRIC_COUNT, metric as m};
 use shs_format::json;
@@ -12,19 +14,36 @@ use std::collections::BTreeMap;
 
 pub const STATUSES: [&str; 5] = ["RUNNING", "KILLED", "FAILED", "SUCCESS", "UNKNOWN"];
 
+/// What to sort tasks by.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sort {
     Id,
-    RunTime,
-    RunTimeDescending,
+    /// A column of numbers.
+    Number(u32),
+    Text(u32),
+    Metric(usize),
+    ShuffleRead,
+    SchedulerDelay,
+    GettingResult,
+    /// The first one's name and value.
+    Accumulators,
 }
 
-impl Sort {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Order {
+    pub sort: Sort,
+    pub descending: bool,
+}
+
+impl Order {
+    pub const ID: Self = Self { sort: Sort::Id, descending: false };
+
     pub fn parse(text: &str) -> Option<Self> {
+        let by_run_time = |descending| Self { sort: Sort::Metric(m::RUN_TIME), descending };
         match text.to_ascii_lowercase().as_str() {
-            "id" => Some(Self::Id),
-            "runtime" | "increasing_runtime" => Some(Self::RunTime),
-            "-runtime" | "decreasing_runtime" => Some(Self::RunTimeDescending),
+            "id" => Some(Self::ID),
+            "runtime" | "increasing_runtime" => Some(by_run_time(false)),
+            "-runtime" | "decreasing_runtime" => Some(by_run_time(true)),
             _ => None,
         }
     }
@@ -209,6 +228,16 @@ impl Texts {
     fn get(&self, row: usize) -> &str {
         &self.dict[self.codes[row] as usize]
     }
+
+    /// The place of each row's text in alphabetical order. Equal texts have the same place.
+    fn ranks(&self) -> Vec<i64> {
+        let mut sorted: Vec<&str> = self.dict.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let place = |text: &String| sorted.binary_search(&text.as_str()).unwrap_or_default() as i64;
+        let places: Vec<_> = self.dict.iter().map(place).collect();
+        self.codes.iter().map(|code| places[*code as usize]).collect()
+    }
 }
 
 /// The times of a stage's tasks.
@@ -238,14 +267,45 @@ impl Times {
     /// The part of the task's time that no other number explains.
     fn scheduler_delay(&self, row: usize, metric: &impl Fn(usize) -> i64) -> i64 {
         let known = metric(m::RUN_TIME) + metric(m::DESERIALIZE_TIME);
-        let known = known + metric(m::SERIALIZATION_TIME) + self.getting_result(row);
-        (self.duration[row] - known).max(0)
+        self.delay(row, known + metric(m::SERIALIZATION_TIME))
+    }
+
+    fn delay(&self, row: usize, known: i64) -> i64 {
+        (self.duration[row] - known - self.getting_result(row)).max(0)
     }
 }
 
 fn kept_rows(block: &TaskBlock) -> Result<Vec<usize>> {
     let dropped = block.ints(c::DROPPED)?;
     Ok((0..block.rows()).filter(|row| dropped[*row] == 0).collect())
+}
+
+/// A task without metrics counts as -1.
+fn without_metrics_first(block: &TaskBlock, mut values: Vec<i64>) -> Result<Vec<i64>> {
+    for (value, has_metrics) in values.iter_mut().zip(block.ints(c::HAS_METRICS)?) {
+        if has_metrics == 0 {
+            *value = -1;
+        }
+    }
+    Ok(values)
+}
+
+/// The text by which Spark sorts a task's accumulators.
+fn first_accumulator(list: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Accumulator {
+        name: Option<String>,
+        value: Option<String>,
+    }
+    if list.is_empty() {
+        return Ok(String::new());
+    }
+    let list: Vec<Accumulator> = serde_json::from_str(list).context("bad accumulators")?;
+    let null = || "null".to_owned();
+    let text = |first: Accumulator| {
+        format!("{}:{}", first.name.unwrap_or_else(null), first.value.unwrap_or_else(null))
+    };
+    Ok(list.into_iter().next().map(text).unwrap_or_default())
 }
 
 impl<'a> Tasks<'a> {
@@ -256,18 +316,18 @@ impl<'a> Tasks<'a> {
     /// The rows of one page, in order.
     pub fn page(
         &self,
-        sort: Sort,
+        order: Order,
         statuses: &[&str],
         offset: usize,
         length: usize,
     ) -> Result<Vec<usize>> {
         let Some(block) = self.block else { return Ok(Vec::new()) };
         let mut rows = kept_rows(block)?;
-        if sort != Sort::Id {
-            let keys = self.sort_keys(block)?;
+        if order.sort != Sort::Id {
+            let keys = self.sort_keys(block, order.sort)?;
             rows.sort_by_key(|row| keys[*row]);
         }
-        if sort == Sort::RunTimeDescending {
+        if order.descending {
             rows.reverse();
         }
         if !statuses.is_empty() {
@@ -277,19 +337,52 @@ impl<'a> Tasks<'a> {
         Ok(rows.into_iter().skip(offset).take(length).collect())
     }
 
-    /// Spark sorts tasks that failed by `-time - 1`, so they come before all that succeeded.
-    fn sort_keys(&self, block: &TaskBlock) -> Result<Vec<i64>> {
-        let status = Texts::read(block, c::STATUS)?;
-        let has_metrics = block.ints(c::HAS_METRICS)?;
-        let mut times = block.ints(m::RUN_TIME as u32 + c::METRICS)?;
-        for (row, time) in times.iter_mut().enumerate() {
-            if has_metrics[row] == 0 {
-                *time = -1;
-            } else if status.get(row) != "SUCCESS" {
-                *time = -*time - 1;
+    fn sort_keys(&self, block: &TaskBlock, sort: Sort) -> Result<Vec<i64>> {
+        let metric = |metric: usize| block.ints(c::METRICS + metric as u32);
+        match sort {
+            Sort::Id => block.ints(c::TASK_ID),
+            Sort::Number(column) => block.ints(column),
+            Sort::Text(column) => Ok(Texts::read(block, column)?.ranks()),
+            Sort::Metric(number) => {
+                // Spark puts a task that failed at `-value - 1`, before all that succeeded.
+                let mut values = metric(number)?;
+                let status = Texts::read(block, c::STATUS)?;
+                for (row, value) in values.iter_mut().enumerate() {
+                    if status.get(row) != "SUCCESS" {
+                        *value = -*value - 1;
+                    }
+                }
+                without_metrics_first(block, values)
+            }
+            Sort::ShuffleRead => {
+                let (local, remote) = (metric(m::LOCAL_BYTES)?, metric(m::REMOTE_BYTES)?);
+                let status = Texts::read(block, c::STATUS)?;
+                let sum = |row| match status.get(row) {
+                    "SUCCESS" => local[row] + remote[row],
+                    _ => -local[row] - remote[row] - 2,
+                };
+                without_metrics_first(block, (0..block.rows()).map(sum).collect())
+            }
+            Sort::SchedulerDelay => {
+                let times = Times::read(block, self.log_modified)?;
+                let known = [m::RUN_TIME, m::DESERIALIZE_TIME, m::SERIALIZATION_TIME];
+                let known = [metric(known[0])?, metric(known[1])?, metric(known[2])?];
+                let delay = |row| times.delay(row, known.iter().map(|values| values[row]).sum());
+                without_metrics_first(block, (0..block.rows()).map(delay).collect())
+            }
+            Sort::GettingResult => {
+                let times = Times::read(block, self.log_modified)?;
+                let values = (0..block.rows()).map(|row| times.getting_result(row)).collect();
+                without_metrics_first(block, values)
+            }
+            Sort::Accumulators => {
+                let mut lists = Texts::read(block, c::ACCUMULATORS)?;
+                for text in &mut lists.dict {
+                    *text = first_accumulator(text)?;
+                }
+                Ok(lists.ranks())
             }
         }
-        Ok(times)
     }
 
     /// Writes the rows as a JSON list, or as an object by task ID.

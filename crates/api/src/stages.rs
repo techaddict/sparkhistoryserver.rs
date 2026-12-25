@@ -3,7 +3,7 @@ use crate::app::OpenApp;
 use crate::quantiles::{self, Double, Doubles, doubles, pick};
 use crate::query::Query;
 use crate::response::{Failure, Reply, json, json_text, not_found};
-use crate::tasks::{Logs, STATUSES, Sort, TaskSummary, Tasks, TasksById};
+use crate::tasks::{Logs, Order, STATUSES, TaskSummary, Tasks, TasksById, table};
 use serde::Serialize;
 use shs_format::peaks;
 use shs_format::proto::{ExecutorStageSummary, SpeculationStageSummary, StageData, StageDetail};
@@ -155,7 +155,7 @@ fn write_stage(
             ExecutorDistributions::new(&detail, &options.quantiles);
     }
     if options.details {
-        let rows = tasks.page(Sort::Id, &options.task_statuses, 0, usize::MAX)?;
+        let rows = tasks.page(Order::ID, &options.task_statuses, 0, usize::MAX)?;
         view.tasks = Some(TasksById(tasks.view(rows, logs)?));
         let executors = detail.executors.into_iter().map(|(id, summary)| {
             let is_blacklisted_for_stage = summary.is_excluded_for_stage;
@@ -181,16 +181,22 @@ pub fn task_summary(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Repl
 pub fn task_list(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
     let offset: i32 = query.number("offset")?.unwrap_or(0);
     let length: i32 = query.number("length")?.unwrap_or(20);
-    let sort = match query.given("sortBy") {
-        Some(name) => Sort::parse(name).ok_or_else(|| not_found(""))?,
-        None => Sort::Id,
+    let order = match query.given("sortBy") {
+        Some(name) => Order::parse(name).ok_or_else(|| not_found(""))?,
+        None => Order::ID,
     };
     let statuses = query.choices("status", &STATUSES)?;
     let block = app.task_block(id, attempt)?;
     let logs = app.executor_logs()?;
     let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
-    let rows = tasks.page(sort, &statuses, offset.max(0) as usize, length.max(0) as usize)?;
+    let rows = tasks.page(order, &statuses, offset.max(0) as usize, length.max(0) as usize)?;
     json(&tasks.view(rows, &logs)?)
+}
+
+pub fn task_table(app: &OpenApp, id: i32, attempt: i32, query: &Query) -> Reply {
+    let block = app.task_block(id, attempt)?;
+    let tasks = Tasks::new(block.as_ref(), app.info.last_updated);
+    table::answer(&tasks, &app.executor_logs()?, query)
 }
 
 /// Spark's `ExecutorMetricsDistributions`: each number's quantiles over the stage's executors.

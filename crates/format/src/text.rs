@@ -1,4 +1,5 @@
 //! Numbers as text, the way Java and Spark's UI write them.
+use crate::json::{civil, format_date};
 
 /// Java's `%.<decimals>f`. It rounds the shortest decimal form of the number, half up.
 pub fn fixed(value: f64, decimals: usize) -> String {
@@ -62,6 +63,38 @@ pub fn duration(ms: i64) -> String {
     }
 }
 
+/// `UIUtils.formatDuration` in Spark, for most of its pages.
+pub fn short_duration(ms: i64) -> String {
+    let seconds = ms as f64 / 1e3;
+    match ms {
+        ..100 => format!("{ms} ms"),
+        100..1_000 => format!("{} s", fixed(seconds, 1)),
+        1_000..60_000 => format!("{} s", fixed(seconds, 0)),
+        60_000..600_000 => format!("{} min", fixed(seconds / 60.0, 1)),
+        600_000..3_600_000 => format!("{} min", fixed(seconds / 60.0, 0)),
+        _ => format!("{} h", fixed(seconds / 60.0 / 60.0, 1)),
+    }
+}
+
+/// `UIUtils.formatDate` in Spark: `2015/02/03 16:43:07`, in GMT.
+pub fn clock_time(ms: i64) -> String {
+    let text = format_date(ms).replace('-', "/").replace('T', " ");
+    text.split('.').next().unwrap_or_default().to_owned()
+}
+
+/// Java's `Date.toString`: `Tue Feb 03 16:43:07 UTC 2015`.
+pub fn java_date(ms: i64) -> String {
+    let days = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    let months =
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let days_since_1970 = ms.div_euclid(86_400_000);
+    let day = days[days_since_1970.rem_euclid(7) as usize];
+    let (year, month, date) = civil(days_since_1970);
+    let text = clock_time(ms);
+    let time = text.split(' ').nth(1).unwrap_or_default();
+    format!("{day} {} {date:02} {time} UTC {year}", months[month as usize - 1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +126,16 @@ mod tests {
             [-5, 999, 1000, 1250, 60_000, 3_600_000, 3_618_000].map(duration),
             ["-5 ms", "999 ms", "1.0 s", "1.3 s", "1.0 m", "1.00 h", "1.00 h"]
         );
+        assert_eq!(
+            [99, 100, 1_500, 59_999, 90_000, 630_000, 5_400_000].map(short_duration),
+            ["99 ms", "0.1 s", "2 s", "60 s", "1.5 min", "11 min", "1.5 h"]
+        );
+    }
+
+    #[test]
+    fn dates_look_as_in_java() {
+        assert_eq!(clock_time(1_422_981_787_191), "2015/02/03 16:43:07");
+        assert_eq!(java_date(1_422_981_787_191), "Tue Feb 03 16:43:07 UTC 2015");
+        assert_eq!(java_date(-1), "Wed Dec 31 23:59:59 UTC 1969");
     }
 }
