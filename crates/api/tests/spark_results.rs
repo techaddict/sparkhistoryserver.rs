@@ -124,8 +124,8 @@ fn check_saved(library: &Library, answers: &str, count: usize) {
     assert_all_match(results.collect(), count);
 }
 
-/// SQL queries, and logs in every compression. The answers are those of a Spark history server
-/// built from branch-4.4 at 972cdf7a.
+/// SQL queries, streaming, and logs in every compression. The answers are those of a Spark history
+/// server built from branch-4.4 at 972cdf7a.
 #[test]
 fn answers_match_a_spark_4_4_server() {
     let (_store, library) = open("live/logs");

@@ -489,3 +489,29 @@ message RddNode {
   // Whether it gives the same rows each time: DETERMINATE, UNORDERED or INDETERMINATE.
   string output_level = 6;
 }
+
+// ---- Structured Streaming ----
+
+message StreamingQueries {
+  // By run ID.
+  repeated StreamingQuery queries = 1;
+}
+
+message StreamingQuery {
+  string run_id = 1;
+  string id = 2;
+  optional string name = 3;
+  int64 start_time = 4;
+  bool active = 5;
+  optional string exception = 6;
+  // The first key of the blocks with its reports, how many blocks there are, and how many reports.
+  uint32 number = 7;
+  uint32 report_blocks = 8;
+  uint32 reports = 9;
+  bool dropped = 10;
+}
+
+message StreamingProgress {
+  // JSON, as the log has it.
+  repeated string reports = 1;
+}

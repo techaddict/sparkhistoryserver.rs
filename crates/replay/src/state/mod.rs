@@ -8,6 +8,7 @@ mod shared;
 mod sql;
 mod stages;
 mod storage;
+mod streaming;
 mod tasks;
 
 use crate::events::*;
@@ -30,6 +31,7 @@ use stages::{ACTIVE, COMPLETE, Job, PENDING, RUNNING, SKIPPED, Stage};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
+use streaming::Streaming;
 pub use tasks::TaskRow;
 use tasks::Tasks;
 
@@ -61,6 +63,7 @@ pub struct State {
     rdds: BTreeMap<i32, Rdd>,
     tasks: Tasks,
     sql: Sql,
+    streaming: Streaming,
     /// The stages in each scheduler pool.
     pools: BTreeMap<String, BTreeSet<i32>>,
     /// By block and executor.
@@ -100,6 +103,7 @@ impl State {
             rdds: BTreeMap::new(),
             tasks: Tasks::default(),
             sql: Sql::new(limits.sql_executions),
+            streaming: Streaming::new(limits.streaming_queries),
             pools: BTreeMap::new(),
             stream_blocks: BTreeMap::new(),
             graphs: Graphs::default(),
@@ -171,6 +175,9 @@ impl State {
             Event::SqlMetrics(e) => self.sql.metrics_added(e, &mut self.writer)?,
             Event::SqlEnd(e) => self.sql.ended(e, &mut self.writer)?,
             Event::DriverUpdates(e) => self.sql.driver_updates(e),
+            Event::QueryStarted(e) => self.streaming.started(e),
+            Event::QueryProgress(e) => self.streaming.progress(e, &mut self.writer)?,
+            Event::QueryTerminated(e) => self.streaming.terminated(e),
         }
         Ok(())
     }
@@ -771,6 +778,7 @@ impl State {
 
         let mut writer = self.writer;
         self.sql.finish(&mut writer)?;
+        self.streaming.finish(&mut writer)?;
         self.graphs.write(&mut writer)?;
         writer.add(BlockKind::App, 0, 0, &pack(&app)?)?;
         writer.add(BlockKind::Jobs, 0, 0, &pack(&Jobs { jobs })?)?;

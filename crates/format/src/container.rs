@@ -36,6 +36,9 @@ pub enum BlockKind {
     SqlDetail = 11,
     /// Key: stage ID. Several share a block, which is a `SharedBlock`.
     RddGraph = 12,
+    StreamingQueries = 13,
+    /// Keys: query number and block number.
+    StreamingProgress = 14,
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.

@@ -7,6 +7,7 @@ use anyhow::Result;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::de::StrRead;
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -48,6 +49,9 @@ pub enum Event {
     SqlMetrics(SqlMetrics),
     SqlEnd(SqlEnd),
     DriverUpdates(DriverUpdates),
+    QueryStarted(QueryStarted),
+    QueryProgress(QueryProgress),
+    QueryTerminated(QueryTerminated),
 }
 
 #[derive(Debug, Deserialize)]
@@ -748,6 +752,54 @@ pub struct DriverUpdates {
     pub updates: Vec<(i64, i64)>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryStarted {
+    pub id: String,
+    pub run_id: String,
+    pub name: Option<String>,
+    /// Spark 2 logs none, and Spark 4.4 then does not show the query.
+    pub timestamp: Option<String>,
+}
+
+/// A report about one batch of a streaming query.
+#[derive(Debug)]
+pub struct QueryProgress {
+    pub run_id: String,
+    /// JSON, as it is in the log.
+    pub report: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryTerminated {
+    pub run_id: String,
+    pub exception: Option<String>,
+}
+
+fn parse_streaming(name: &str, line: &str) -> Result<Option<Event>> {
+    #[derive(Deserialize)]
+    struct Progress<'a> {
+        #[serde(borrow)]
+        progress: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Run {
+        run_id: String,
+    }
+    Ok(Some(match name {
+        "QueryStartedEvent" => Event::QueryStarted(serde_json::from_str(line)?),
+        "QueryProgressEvent" => {
+            let report = serde_json::from_str::<Progress>(line)?.progress.get();
+            let Run { run_id } = serde_json::from_str(report)?;
+            Event::QueryProgress(QueryProgress { run_id, report: report.to_owned() })
+        }
+        "QueryTerminatedEvent" => Event::QueryTerminated(serde_json::from_str(line)?),
+        _ => return Ok(None),
+    }))
+}
+
 /// Turns the plan into its graph here, as events are read in parallel.
 fn graph<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Graph>, D::Error> {
     Ok(Option::<PlanInfo>::deserialize(deserializer)?.and_then(|plan| Graph::new(&plan)))
@@ -799,6 +851,8 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
     if let Some(name) = name.strip_prefix("org.apache.spark.sql.") {
         return if let Some(name) = name.strip_prefix("execution.ui.SparkListener") {
             parse_sql(name, line)
+        } else if let Some(name) = name.strip_prefix("streaming.StreamingQueryListener$") {
+            parse_streaming(name, line)
         } else {
             Ok(None)
         };

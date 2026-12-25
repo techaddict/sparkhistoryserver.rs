@@ -4,7 +4,9 @@ use prost::Message;
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, RddGraph, Rdds, SharedBlock, Stages};
+use shs_format::proto::{
+    App, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress, StreamingQueries, StreamingQuery,
+};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -19,6 +21,21 @@ fn rows(rows: Vec<impl Serialize>, ours: &[&str]) -> Vec<Value> {
         fields.retain(|name, _| name != "dropped" && !ours.contains(&name.as_str()));
     }
     rows
+}
+
+/// The time and batch of each report of a query that Spark still has.
+fn reports(reader: &Reader, query: &StreamingQuery, limit: u64) -> Vec<Value> {
+    let mut reports = Vec::new();
+    for block in 0..query.report_blocks {
+        let (kind, number) = (BlockKind::StreamingProgress, u64::from(query.number));
+        let block: StreamingProgress = reader.message(kind, number, block.into()).unwrap().unwrap();
+        for report in block.reports {
+            let report: Value = serde_json::from_str(&report).unwrap();
+            reports.push(json!([report["timestamp"], report["batchId"]]));
+        }
+    }
+    assert_eq!(reports.len(), query.reports as usize);
+    reports.split_off(reports.len().saturating_sub(limit as usize))
 }
 
 /// The graph with its clusters inside each other, as Spark has them.
@@ -52,12 +69,19 @@ fn stored(reader: &Reader) -> Value {
         }
     }
     let pools = stages.pools.into_iter().map(|pool| (pool.name, json!(pool.stage_ids)));
+    let queries: StreamingQueries = read(reader, BlockKind::StreamingQueries, 0);
+    let limit = app.limits["spark.sql.streaming.ui.retainedProgressUpdates"];
+    let kept = queries.queries.iter().filter(|query| !query.dropped && query.reports > 0);
+    let kept = kept.map(|query| (query.run_id.clone(), json!(reports(reader, query, limit))));
+    let kept: Map<_, _> = kept.collect();
     let rdds: Rdds = read(reader, BlockKind::Rdds, 0);
     json!({
         "succeededJobs": app.succeeded_jobs,
         "completedStages": app.completed_stages,
         "graphs": graphs,
         "pools": pools.collect::<Map<_, _>>(),
+        "streamingQueries": rows(queries.queries, &["number", "reportBlocks", "reports"]),
+        "streamingReports": kept,
         "streamBlocks": rows(rdds.stream_blocks, &[]),
     })
 }

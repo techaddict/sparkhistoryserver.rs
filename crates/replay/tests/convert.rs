@@ -3,7 +3,9 @@ use common::*;
 use prost::Message;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, Jobs, RddGraph, SharedBlock, Stages};
+use shs_format::proto::{
+    App, Jobs, RddGraph, SharedBlock, Stages, StreamingProgress, StreamingQueries,
+};
 use shs_replay::convert::{Stats, convert};
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -334,4 +336,38 @@ fn stops_at_a_deeper_plan_than_spark_can_read() {
         let stopped = stopped(start(nodes)).unwrap();
         assert!(stopped.contains("line 2: too many levels"), "{stopped}");
     }
+}
+
+fn streaming(event: &str, fields: &str) -> String {
+    let class = "org.apache.spark.sql.streaming.StreamingQueryListener$";
+    format!(r#"{{"Event":"{class}{event}",{fields}}}"#)
+}
+
+#[test]
+fn keeps_every_report_of_a_streaming_query() {
+    let started = r#""id":"q","runId":"r","name":null,"timestamp":"2026-12-24T19:56:34.683Z""#;
+    let mut lines = vec![app_start(), streaming("QueryStartedEvent", started)];
+    let report = r#""progress":{"runId":"r","batchId":1}"#;
+    lines.extend((0..201).map(|_| streaming("QueryProgressEvent", report)));
+    lines.push(app_end());
+    let history = history(&lines);
+    let queries: StreamingQueries = history.message(BlockKind::StreamingQueries);
+    let query = &queries.queries[0];
+    assert_eq!((query.start_time, query.reports, query.report_blocks), (1_798_142_194_683, 201, 2));
+    for (block, count) in [(0, 200), (1, 1)] {
+        let kind = BlockKind::StreamingProgress;
+        let block: StreamingProgress = history.reader.message(kind, 0, block).unwrap().unwrap();
+        assert_eq!(block.reports.len(), count);
+    }
+}
+
+/// Spark 4.4 does not show such a query, but reads on.
+#[test]
+fn reads_past_a_streaming_query_of_spark_2() {
+    let lines = [
+        streaming("QueryStartedEvent", r#""id":"q","runId":"r","name":"old""#),
+        streaming("QueryProgressEvent", r#""progress":{"runId":"r","batchId":0}"#),
+        streaming("QueryTerminatedEvent", r#""id":"q","runId":"r","exception":null"#),
+    ];
+    assert_eq!(stopped(lines.join("\n")), None);
 }
