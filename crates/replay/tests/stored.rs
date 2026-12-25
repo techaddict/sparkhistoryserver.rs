@@ -1,9 +1,10 @@
 //! Compares what the REST API does not show with what Spark 4.4 stores for the same logs. See
 //! `crates/api/tests/live/README.md`.
+use prost::Message;
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, RddGraph, Rdds, Stages};
+use shs_format::proto::{App, RddGraph, RddGraphs, Rdds, Stages};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -20,6 +21,19 @@ fn rows(rows: Vec<impl Serialize>, ours: &[&str]) -> Vec<Value> {
     rows
 }
 
+/// The graph with its clusters inside each other, as Spark has them.
+fn tree(graph: RddGraph) -> Value {
+    let mut clusters: Vec<_> = (graph.clusters.into_iter())
+        .map(|c| (c.parent, json!({"id": c.id, "name": c.name, "nodes": c.nodes, "clusters": []})))
+        .collect();
+    // Each comes after the one it is in, so the last one is complete.
+    while clusters.len() > 1 {
+        let (parent, cluster) = clusters.pop().unwrap();
+        clusters[parent as usize].1["clusters"].as_array_mut().unwrap().insert(0, cluster);
+    }
+    json!({"edges": graph.edges, "incomingEdges": graph.incoming_edges, "root": clusters[0].1})
+}
+
 /// The same shape as in the saved files.
 fn stored(reader: &Reader) -> Value {
     fn read<T: prost::Message + Default>(reader: &Reader, kind: BlockKind, key: u64) -> T {
@@ -29,9 +43,12 @@ fn stored(reader: &Reader) -> Value {
     let stages: Stages = read(reader, BlockKind::Stages, 0);
     let mut graphs = Map::new();
     for stage in stages.stages.iter().filter(|stage| !stage.dropped) {
-        let graph = reader.message::<RddGraph>(BlockKind::RddGraph, stage.stage_id as u64, 0);
-        if let Some(graph) = graph.unwrap() {
-            graphs.insert(stage.stage_id.to_string(), to_value(graph).unwrap());
+        let id = stage.stage_id;
+        let block: RddGraphs = read(reader, BlockKind::RddGraph, id as u64);
+        if let Some(graph) = block.graphs.get(&id).filter(|_| !stages.dropped_graphs.contains(&id))
+        {
+            let graph = tree(RddGraph::decode(&graph[..]).unwrap());
+            graphs.insert(id.to_string(), graph);
         }
     }
     let pools = stages.pools.into_iter().map(|pool| (pool.name, json!(pool.stage_ids)));

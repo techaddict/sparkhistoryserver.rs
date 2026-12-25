@@ -112,6 +112,8 @@ message Stages {
   repeated Pool pools = 3;
   // Stages of which every task is dropped, whatever its own mark says.
   repeated StageId dropped_tasks = 2;
+  // IDs of stages whose graph Spark would not have, even if it has the stage.
+  repeated int32 dropped_graphs = 4;
 }
 
 // A scheduler pool, with the stages that were in it at the end.
@@ -447,18 +449,27 @@ message GraphEdge {
 
 // ---- The graph of a stage's RDDs ----
 
+// Graphs of several stages, which share one block to save space.
+message RddGraphs {
+  // Encoded `RddGraph`s by stage ID, so that reading one does not decode the others.
+  map<int32, bytes> graphs = 1;
+}
+
 message RddGraph {
   repeated GraphEdge edges = 1;
   // From RDDs of other stages.
   repeated GraphEdge incoming_edges = 2;
-  RddCluster root = 3;
+  // The first one is the stage. The others are operations, each after the one it is in. This is a
+  // list because thousands can be nested, more than Protobuf can decode.
+  repeated RddCluster clusters = 3;
 }
 
 message RddCluster {
   string id = 1;
   string name = 2;
   repeated RddNode nodes = 3;
-  repeated RddCluster clusters = 4;
+  // Position in `clusters` of the one that this is in. The stage itself has 0.
+  uint32 parent = 4;
 }
 
 message RddNode {

@@ -17,6 +17,7 @@ use crate::scala_order::ConcurrentKeys;
 use anyhow::{Context, Result, ensure};
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
+use rdd_graph::Graphs;
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
     App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, JobData, Jobs, Pool,
@@ -25,7 +26,7 @@ use shs_format::proto::{
 };
 use sql::Sql;
 use stages::{ACTIVE, COMPLETE, Job, PENDING, RUNNING, SKIPPED, Stage};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
 pub use tasks::TaskRow;
@@ -63,8 +64,7 @@ pub struct State {
     pools: BTreeMap<String, BTreeSet<i32>>,
     /// By block and executor.
     stream_blocks: BTreeMap<(String, String), StreamBlock>,
-    /// The checksum of each stage's graph that is in the file.
-    graphs: HashMap<i32, u32>,
+    graphs: Graphs,
     succeeded_jobs: i32,
     completed_stages: i32,
     limits: Limits,
@@ -101,7 +101,7 @@ impl State {
             sql: Sql::new(limits.sql_executions),
             pools: BTreeMap::new(),
             stream_blocks: BTreeMap::new(),
-            graphs: HashMap::new(),
+            graphs: Graphs::default(),
             succeeded_jobs: 0,
             completed_stages: 0,
             limits,
@@ -469,12 +469,7 @@ impl State {
         self.jobs.insert(e.id, Job::new(&e, &stages));
         self.running_jobs.insert(e.id);
         for info in stages {
-            let graph = pack(&rdd_graph::build(&info))?;
-            // Many jobs can share a stage, so write its graph only if it is new.
-            let checksum = crc32c::crc32c(&graph);
-            if self.graphs.insert(info.id, checksum) != Some(checksum) {
-                self.writer.replace(BlockKind::RddGraph, info.id as u64, 0, &graph)?;
-            }
+            self.graphs.add(&info, &mut self.writer)?;
             self.stage(info).add_job(e.id);
         }
         Ok(())
@@ -515,7 +510,15 @@ impl State {
             (!matches!(stage.status, ACTIVE | PENDING)).then(|| stage.info.completed.unwrap_or(-1));
         if self.kept_stages.save(&key, age) || last {
             let count = number_to_remove(self.kept_stages.len(), self.limits.stages);
-            for dropped in self.kept_stages.drop_oldest(count) {
+            let dropped = self.kept_stages.drop_oldest(count);
+            if !dropped.is_empty() {
+                // Spark deletes a graph with the last attempt of its stage, and does not bring it
+                // back when a later attempt is saved.
+                let left: HashSet<i32> = self.kept_stages.keys().map(|key| key.0).collect();
+                let gone = dropped.iter().map(|key| key.0).filter(|id| !left.contains(id));
+                self.graphs.dropped.extend(gone);
+            }
+            for dropped in dropped {
                 self.tasks.drop_all(dropped);
                 if let Some(stage) = self.stages.get_mut(&dropped) {
                     stage.drop_executors();
@@ -762,6 +765,7 @@ impl State {
             pools: (self.pools.into_iter())
                 .map(|(name, stages)| Pool { name, stage_ids: stages.into_iter().collect() })
                 .collect(),
+            dropped_graphs: self.graphs.dropped.iter().copied().collect(),
         };
         for stage in &mut stages.stages {
             stage.dropped = !self.kept_stages.contains(&(stage.stage_id, stage.attempt_id));
@@ -774,6 +778,7 @@ impl State {
 
         let mut writer = self.writer;
         self.sql.finish(&mut writer)?;
+        self.graphs.write(&mut writer)?;
         writer.add(BlockKind::App, 0, 0, &pack(&app)?)?;
         writer.add(BlockKind::Jobs, 0, 0, &pack(&Jobs { jobs })?)?;
         writer.add(BlockKind::Stages, 0, 0, &pack(&stages)?)?;

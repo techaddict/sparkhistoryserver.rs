@@ -50,6 +50,26 @@ fn drops_the_oldest_jobs_and_stages_and_all_their_tasks() {
 }
 
 #[test]
+fn a_later_attempt_does_not_bring_the_graph_back() {
+    let dropped = |lines: &[String]| {
+        let history = limited(lines, Limits { stages: 2, ..Limits::default() });
+        let stages: Stages = history.message(BlockKind::Stages);
+        let kept = stages.stages.iter().any(|stage| stage.stage_id == 0 && !stage.dropped);
+        (kept, stages.dropped_graphs)
+    };
+    let mut lines = vec![app_start()];
+    for id in 0..3 {
+        lines.extend([job_start(id, &[id]), stage_start(id, ""), stage_end(id)]);
+    }
+    assert_eq!(dropped(&lines), (false, vec![0]));
+    lines.push(stage_start(0, "").replace(r#""Stage Attempt ID":0"#, r#""Stage Attempt ID":1"#));
+    assert_eq!(dropped(&lines), (true, vec![0]));
+    // A job writes the graphs of all its stages.
+    lines.push(job_start(3, &[0]));
+    assert_eq!(dropped(&lines), (true, vec![]));
+}
+
+#[test]
 fn drops_the_tasks_that_ended_first() {
     let mut lines = vec![app_start(), stage_start(0, "")];
     for id in 0..25 {

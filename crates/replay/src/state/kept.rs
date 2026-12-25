@@ -38,6 +38,10 @@ impl<K: Clone + Eq + Hash + Ord> Kept<K> {
         self.entries.len()
     }
 
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
     pub fn contains(&self, key: &K) -> bool {
         self.entries.contains_key(key)
     }

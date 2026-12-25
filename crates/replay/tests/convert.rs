@@ -1,8 +1,9 @@
 mod common;
 use common::*;
+use prost::Message;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, Jobs, Stages};
+use shs_format::proto::{App, Jobs, RddGraph, RddGraphs, Stages};
 use shs_replay::convert::{Stats, convert};
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -241,4 +242,58 @@ fn a_log_without_an_application_is_an_error() {
             .unwrap_err()
             .to_string();
     assert!(error.contains("no application start"), "{error}");
+}
+
+/// A job whose only stage has one RDD for each of `scopes`. Each scope is a list of IDs, the
+/// outermost first.
+fn job_with_scopes(id: u32, scopes: impl Iterator<Item = std::ops::Range<u32>>) -> String {
+    let rdds = scopes.enumerate().map(|(rdd, ids)| {
+        let scope = ids.fold("null".to_string(), |around, id| {
+            format!(r#"{{"id":"{id}","name":"map","parent":{around}}}"#)
+        });
+        format!(
+            r#"{{"RDD ID":{rdd},"Name":"numbers","Number of Partitions":3,"Scope":{scope:?},"Storage Level":{{"Use Disk":false,"Use Memory":false,"Deserialized":false,"Replication":1}}}}"#
+        )
+    });
+    let rdds = format!(r#""Stage ID":{id},"RDD Info":[{}],"#, rdds.collect::<Vec<_>>().join(","));
+    job_start(id, &[id]).replacen(&format!(r#""Stage ID":{id},"#), &rdds, 1)
+}
+
+/// How deep the RDDs of the stage's graph are.
+fn depths(history: &History, stage: i32) -> Vec<usize> {
+    let block = history.reader.message(BlockKind::RddGraph, stage as u64, 0).unwrap();
+    let block: RddGraphs = block.unwrap();
+    let graph = RddGraph::decode(&block.graphs[&stage][..]).unwrap();
+    let mut depths: Vec<usize> = Vec::new();
+    for cluster in &graph.clusters {
+        depths.push(depths.get(cluster.parent as usize).map_or(0, |parent| parent + 1));
+    }
+    let nodes = graph.clusters.iter().zip(depths);
+    nodes.flat_map(|(cluster, depth)| cluster.nodes.iter().map(move |_| depth)).collect()
+}
+
+#[test]
+fn keeps_graphs_with_many_levels() {
+    let chain = (0..30_000).map(|id| id..id + 2);
+    let history = history(&[
+        app_start(),
+        job_with_scopes(0, std::iter::once(0..1000)),
+        // Large enough to end a block.
+        job_with_scopes(1, chain),
+        job_with_scopes(2, std::iter::once(0..2)),
+    ]);
+    assert_eq!(depths(&history, 0), [1000]);
+    assert_eq!(depths(&history, 1), (2..30_002).collect::<Vec<_>>());
+    assert_eq!(depths(&history, 2), [2]);
+}
+
+#[test]
+fn stops_at_more_scopes_than_spark_can_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("app-1");
+    let lines = [app_start(), job_with_scopes(0, std::iter::once(0..1001)), app_end()];
+    fs::write(&log, lines.join("\n")).unwrap();
+    let stats = convert(&EventLog::find(&log).unwrap(), dir.path(), &Limits::default()).unwrap();
+    let stopped = stats.stopped.unwrap();
+    assert!(stopped.contains("line 2: too many nested scopes"), "{stopped}");
 }

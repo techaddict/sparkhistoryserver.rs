@@ -3,6 +3,7 @@ use crate::accumulables::Accumulables;
 use crate::metrics::{ExecutorMetrics, Metrics};
 use crate::reason::Reason;
 use anyhow::Result;
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -427,8 +428,9 @@ pub struct RddInfo {
     pub partitions: i32,
     #[serde(rename = "Storage Level")]
     pub level: StorageLevel,
-    #[serde(rename = "Scope", default, deserialize_with = "scope")]
-    pub scope: Option<Scope>,
+    /// The innermost comes first.
+    #[serde(rename = "Scope", default, deserialize_with = "scopes")]
+    pub scopes: Vec<Scope>,
     #[serde(rename = "Callsite", default, deserialize_with = "or_default")]
     pub callsite: String,
     #[serde(rename = "Parent IDs", default, deserialize_with = "or_default")]
@@ -439,20 +441,91 @@ pub struct RddInfo {
     pub output_level: Option<String>,
 }
 
-/// The operation that made an RDD, and the one around it.
-#[derive(Debug, Deserialize)]
+/// The operation that made an RDD, or one around it.
+#[derive(Debug, Default)]
 pub struct Scope {
-    #[serde(default, deserialize_with = "or_default")]
     pub id: String,
-    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
-    pub parent: Option<Box<Scope>>,
 }
 
-/// The log has a scope as text with JSON in it.
-fn scope<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Scope>, D::Error> {
-    let text: Option<Cow<str>> = Option::deserialize(deserializer)?;
-    text.map(|text| serde_json::from_str(&text)).transpose().map_err(serde::de::Error::custom)
+/// Spark's JSON parser allows no more levels.
+const MAX_SCOPES: usize = 1000;
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum ScopeField {
+    Id,
+    Name,
+    Parent,
+    #[serde(other)]
+    Other,
+}
+
+/// Adds a scope and then those around it, which the log has inside each other.
+struct Scopes<'a>(&'a mut Vec<Scope>);
+
+impl<'de> DeserializeSeed<'de> for Scopes<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_option(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Scopes<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a scope")
+    }
+
+    fn visit_none<E>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let position = self.0.len();
+        if position == MAX_SCOPES {
+            return Err(serde::de::Error::custom("too many nested scopes"));
+        }
+        self.0.push(Scope::default());
+        while let Some(field) = map.next_key()? {
+            match field {
+                ScopeField::Id => {
+                    self.0[position].id = map.next_value::<Option<_>>()?.unwrap_or_default();
+                }
+                ScopeField::Name => {
+                    self.0[position].name = map.next_value::<Option<_>>()?.unwrap_or_default();
+                }
+                ScopeField::Parent => {
+                    self.0.truncate(position + 1);
+                    map.next_value_seed(Scopes(self.0))?;
+                }
+                ScopeField::Other => {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The log has the scopes as text with JSON in it. They can have more levels than the parser allows
+/// by default.
+fn scopes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scope>, D::Error> {
+    let mut scopes = Vec::new();
+    if let Some(text) = Option::<Cow<str>>::deserialize(deserializer)? {
+        let mut json = serde_json::Deserializer::from_str(&text);
+        json.disable_recursion_limit();
+        (Scopes(&mut scopes).deserialize(serde_stacker::Deserializer::new(&mut json)))
+            .and_then(|()| json.end())
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(scopes)
 }
 
 #[derive(Debug, Deserialize)]
@@ -650,7 +723,7 @@ pub fn parse(line: &str) -> Result<Option<Event>> {
     let event = parse_known(line)?;
     if event.is_none() {
         // Like Spark, this ignores text after the event.
-        serde::de::IgnoredAny::deserialize(&mut serde_json::Deserializer::from_str(line))?;
+        IgnoredAny::deserialize(&mut serde_json::Deserializer::from_str(line))?;
     }
     Ok(event)
 }

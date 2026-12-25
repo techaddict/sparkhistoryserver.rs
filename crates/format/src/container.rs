@@ -34,7 +34,7 @@ pub enum BlockKind {
     SqlExecutions = 10,
     /// Key: execution ID.
     SqlDetail = 11,
-    /// Key: stage ID.
+    /// Key: stage ID. Several stages share a block, which is an `RddGraphs`.
     RddGraph = 12,
 }
 
@@ -83,17 +83,30 @@ impl Writer {
     /// Adds a block, or puts it in place of the one with the same key. The old bytes stay in the
     /// file as unused space, so this is for rare cases.
     pub fn replace(&mut self, kind: BlockKind, key_a: u64, key_b: u64, bytes: &[u8]) -> Result<()> {
+        self.replace_all(kind, &[(key_a, key_b)], bytes)
+    }
+
+    /// Like `replace`, but the block can be found by each of the keys.
+    pub fn replace_all(
+        &mut self,
+        kind: BlockKind,
+        keys: &[(u64, u64)],
+        bytes: &[u8],
+    ) -> Result<()> {
         self.out.write_all(bytes)?;
-        let block = BlockRef {
-            kind: kind as u32,
-            key_a,
-            key_b,
-            file: 0,
-            offset: self.offset,
-            len: bytes.len() as u64,
-            crc32c: crc32c::crc32c(bytes),
-        };
-        self.blocks.insert((kind as u32, key_a, key_b), block);
+        let crc32c = crc32c::crc32c(bytes);
+        for &(key_a, key_b) in keys {
+            let block = BlockRef {
+                kind: kind as u32,
+                key_a,
+                key_b,
+                file: 0,
+                offset: self.offset,
+                len: bytes.len() as u64,
+                crc32c,
+            };
+            self.blocks.insert((kind as u32, key_a, key_b), block);
+        }
         self.offset += bytes.len() as u64;
         Ok(())
     }
