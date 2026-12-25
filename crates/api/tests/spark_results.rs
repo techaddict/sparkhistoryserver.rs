@@ -104,12 +104,28 @@ fn answers_match_what_spark_saved() {
 #[test]
 fn answers_match_a_spark_server_for_more_rules() {
     let (_store, library) = open("rules/logs");
-    let answers = std::fs::read_to_string(tests("rules/answers.jsonl")).unwrap();
-    let results = answers.lines().map(|line| {
+    check_saved(&library, "rules/answers.jsonl", 59);
+}
+
+fn check_saved(library: &Library, answers: &str, count: usize) {
+    let answers = std::fs::read_to_string(tests(answers)).unwrap();
+    let later = |line: &&str| {
+        !line.contains("/taskTable") && !line.contains("/connect/") && !line.contains("/sql")
+    };
+    let known = answers.lines().filter(later);
+    let results = known.map(|line| {
         let saved: Value = serde_json::from_str(line).unwrap();
-        check(&library, saved["request"].as_str().unwrap(), saved["answer"].clone())
+        check(library, saved["request"].as_str().unwrap(), saved["answer"].clone())
     });
-    assert_all_match(results.collect(), 59);
+    assert_all_match(results.collect(), count);
+}
+
+/// Logs in every compression. The answers are those of a Spark history server built from
+/// branch-4.4 at 972cdf7a.
+#[test]
+fn answers_match_a_spark_4_4_server() {
+    let (_store, library) = open("live/logs");
+    check_saved(&library, "live/answers.jsonl", 84);
 }
 
 #[test]

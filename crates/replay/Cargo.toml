@@ -6,11 +6,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+lz4_flex.workspace = true
 prost.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shs-format = { path = "../format" }
+snap.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

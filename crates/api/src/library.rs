@@ -7,7 +7,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use shs_format::json::date;
 use shs_format::proto::App;
-use shs_replay::{convert::convert, log};
+use shs_replay::convert::convert;
+use shs_replay::log::EventLog;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -38,17 +39,24 @@ impl Library {
             if name.to_string_lossy().starts_with(['.', '_']) {
                 continue; // Spark skips hidden files too
             }
-            match log::files(&logs.join(&name)).and_then(|files| log::modified(&files)) {
-                Ok(modified) => found.push((Reverse(modified), name)),
+            let path = logs.join(&name);
+            if path.is_dir() && !name.to_string_lossy().starts_with("eventlog_v2_") {
+                continue;
+            }
+            match EventLog::find(&path) {
+                Ok(log) => found.push((Reverse(log.modified), name, log)),
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
         }
         // Spark starts with the newest log. When two have the same attempt, the last one stays, and
         // the last one also gives the application its name.
-        found.sort();
-        for (Reverse(modified), name) in found {
-            match open_one(&logs.join(&name), &store.join(&name), modified) {
-                Ok(app) => {
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, name, log) in found {
+            match open_one(&log, &store.join(&name)) {
+                Ok((app, stopped)) => {
+                    if let Some(stopped) = stopped {
+                        report(&format!("the rest was not read: {stopped}"));
+                    }
                     let entry = apps.entry(app.info.id.clone()).or_default();
                     entry.name = app.info.name.clone();
                     entry.attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
@@ -139,14 +147,15 @@ impl Library {
     }
 }
 
-fn open_one(log_path: &Path, dir: &Path, modified: i64) -> Result<OpenApp> {
+/// Also returns why the conversion stopped early, if it did.
+fn open_one(log: &EventLog, dir: &Path) -> Result<(OpenApp, Option<String>)> {
     if let Ok(app) = OpenApp::open(dir)
-        && app.info.log_modified == modified
+        && app.info.log_modified == log.modified
     {
-        return Ok(app);
+        return Ok((app, None));
     }
-    convert(log_path, dir)?;
-    OpenApp::open(dir)
+    let stats = convert(log, dir)?;
+    Ok((OpenApp::open(dir)?, stats.stopped))
 }
 
 fn day(query: &Query, name: &str, default: &str) -> Result<i64, Failure> {

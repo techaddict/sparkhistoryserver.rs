@@ -5,6 +5,7 @@ use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
+use shs_replay::log::EventLog;
 use std::path::Path;
 use std::time::Instant;
 
@@ -18,15 +19,18 @@ fn main() -> Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["convert", log, out] => run_convert(Path::new(log), Path::new(out)),
         ["bench", dir] => run_bench(Path::new(dir)),
-        ["serve", logs, store] => run_serve(Path::new(logs), Path::new(store), "127.0.0.1:18080"),
-        ["serve", logs, store, address] => run_serve(Path::new(logs), Path::new(store), address),
+        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080"),
+        ["serve", logs, store, address] => run_serve(logs, store, address),
         _ => bail!("{USAGE}"),
     }
 }
 
 fn run_convert(log: &Path, out: &Path) -> Result<()> {
     let start = Instant::now();
-    let stats = convert(log, out)?;
+    let stats = convert(&EventLog::find(log)?, out)?;
+    if let Some(stopped) = &stats.stopped {
+        eprintln!("the rest was not read: {stopped}");
+    }
     let seconds = start.elapsed().as_secs_f64();
     let size = std::fs::metadata(out.join("app.shs"))?.len() as f64;
     println!(
@@ -64,9 +68,10 @@ fn run_bench(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_serve(logs: &Path, store: &Path, address: &str) -> Result<()> {
+fn run_serve(logs: &str, store: &str, address: &str) -> Result<()> {
     let start = Instant::now();
-    let library = Library::open(logs, store, |problem| eprintln!("{problem}"))?;
+    let library =
+        Library::open(Path::new(logs), Path::new(store), |problem| eprintln!("{problem}"))?;
     let seconds = start.elapsed().as_secs_f64();
     println!("{} applications ready in {seconds:.1} s", library.len());
     tokio::runtime::Runtime::new()?.block_on(async {

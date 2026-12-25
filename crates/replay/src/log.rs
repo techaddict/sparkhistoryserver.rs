@@ -1,50 +1,105 @@
-//! Opens single-file and rolling event logs as one stream of lines.
+//! Finds an event log's files and opens each as a stream of lines.
+use crate::codecs::Blocks;
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-/// The log's files in write order. A rolling log is a folder of `events_<n>_<app>` files.
-pub fn files(path: &Path) -> Result<Vec<PathBuf>> {
-    if path.is_file() {
-        return Ok(vec![path.to_owned()]);
-    }
-    let mut parts = Vec::new();
-    for entry in std::fs::read_dir(path).with_context(|| format!("open {}", path.display()))? {
-        let path = entry?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if let Some(rest) = name.strip_prefix("events_") {
-            let number = rest.split('_').next().unwrap_or_default();
-            let number: u64 =
-                number.parse().with_context(|| format!("bad log file name {name}"))?;
-            ensure!(!name.ends_with(".compact"), "compacted logs are not supported yet: {name}");
-            parts.push((number, path));
+const COMPACTED: &str = ".compact";
+const IN_PROGRESS: &str = ".inprogress";
+
+/// A single file, or a folder of `events_<n>_<app>` files.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventLog {
+    /// The files to read, in write order.
+    pub files: Vec<PathBuf>,
+    /// All files, for a download.
+    pub all_files: Vec<PathBuf>,
+    /// False while the application writes the log, and for good if it was killed. Then the end of
+    /// a file can be missing.
+    pub completed: bool,
+    /// When the log last changed, in milliseconds since 1970.
+    pub modified: i64,
+}
+
+impl EventLog {
+    pub fn find(path: &Path) -> Result<Self> {
+        if !path.is_dir() {
+            let files = vec![path.to_owned()];
+            let completed = !name(path).trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
+            let modified = modified(path)?;
+            return Ok(Self { all_files: files.clone(), files, completed, modified });
         }
+        let entries =
+            std::fs::read_dir(path).with_context(|| format!("open {}", path.display()))?;
+        let mut all_files =
+            entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
+        all_files.sort();
+        let status = all_files.iter().find(|path| name(path).starts_with("appstatus_"));
+        let status = status.with_context(|| format!("{} has no appstatus file", path.display()))?;
+        let completed = !name(status).ends_with(IN_PROGRESS);
+
+        let mut parts = Vec::new();
+        for path in &all_files {
+            let name = name(path);
+            if let Some(rest) = name.strip_prefix("events_") {
+                let number = rest.split('_').next().unwrap_or_default();
+                let number: u64 =
+                    number.parse().with_context(|| format!("bad log file name {name}"))?;
+                parts.push((number, name.ends_with(COMPACTED), path.clone()));
+            }
+        }
+        parts.sort();
+        // A compacted file holds what still matters of all files up to its number.
+        if let Some(last) = parts.iter().rposition(|(_, compacted, _)| *compacted) {
+            parts.drain(..last);
+        }
+        for pair in parts.windows(2) {
+            let (last, next) = (pair[0].0, pair[1].0);
+            ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
+        }
+        let files: Vec<_> = parts.into_iter().map(|(_, _, path)| path).collect();
+        let last =
+            files.last().with_context(|| format!("{} has no event files", path.display()))?;
+        let modified = modified(last)?;
+        Ok(Self { files, all_files, completed, modified })
     }
-    ensure!(!parts.is_empty(), "{} has no event files", path.display());
-    parts.sort();
-    for pair in parts.windows(2) {
-        let (last, next) = (pair[0].0, pair[1].0);
-        ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
-    }
-    Ok(parts.into_iter().map(|(_, path)| path).collect())
 }
 
-/// When the log last changed, in milliseconds since 1970.
-pub fn modified(files: &[PathBuf]) -> Result<i64> {
-    let last = files.last().context("the log has no files")?;
-    let time = std::fs::metadata(last)?.modified()?;
-    Ok(time.duration_since(UNIX_EPOCH)?.as_millis() as i64)
+fn name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
-pub fn open(path: &Path) -> Result<Box<dyn Read + Send>> {
+fn modified(path: &Path) -> Result<i64> {
+    let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
+    Ok(meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64)
+}
+
+/// With `cut_off_is_end`, a compressed file without its end is read as far as it goes.
+pub fn open(path: &Path, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    match name.trim_end_matches(".inprogress").rsplit_once('.').map(|(_, codec)| codec) {
-        None => Ok(Box::new(BufReader::new(file))),
-        Some("zstd") => Ok(Box::new(zstd::Decoder::new(file)?)),
-        Some(codec) => bail!("unsupported event log codec {codec}"),
+    let name = name(path);
+    let name = name.trim_end_matches(COMPACTED).trim_end_matches(IN_PROGRESS);
+    let input: Box<dyn Read + Send> = match name.rsplit_once('.') {
+        None => return Ok(Box::new(file)),
+        Some((_, "zstd")) => Box::new(zstd::Decoder::new(file)?),
+        Some((_, codec)) => match Blocks::new(codec, BufReader::new(file)) {
+            Some(blocks) => Box::new(blocks),
+            None => bail!("unknown event log codec {codec}"),
+        },
+    };
+    Ok(if cut_off_is_end { Box::new(UntilCut(input)) } else { input })
+}
+
+struct UntilCut(Box<dyn Read + Send>);
+
+impl Read for UntilCut {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self.0.read(buffer) {
+            Err(error) if error.kind() == ErrorKind::UnexpectedEof => Ok(0),
+            read => read,
+        }
     }
 }
 

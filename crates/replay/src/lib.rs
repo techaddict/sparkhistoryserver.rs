@@ -1,5 +1,6 @@
 //! Turns Spark event logs into history files.
 mod accumulables;
+mod codecs;
 mod columns;
 pub mod convert;
 pub mod events;

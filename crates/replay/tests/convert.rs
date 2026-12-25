@@ -3,7 +3,8 @@ use common::*;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::{App, Jobs, Stages};
-use shs_replay::convert::convert;
+use shs_replay::convert::{Stats, convert};
+use shs_replay::log::EventLog;
 use std::fs;
 
 const GC_TIME: u32 = METRICS + metric::GC_TIME as u32;
@@ -52,7 +53,7 @@ fn converts_a_single_plain_file() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     fs::write(&log, lines().join("\n")).unwrap(); // no newline at the end
-    let stats = convert(&log, &dir.path().join("out")).unwrap();
+    let stats = convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap();
     assert_eq!((stats.events, stats.tasks), (13, 3));
     check(&history(&lines()));
 }
@@ -69,7 +70,7 @@ fn converts_a_rolling_zstd_log_in_number_order() {
         let packed = zstd::encode_all(text.as_bytes(), 1).unwrap();
         fs::write(log.join(format!("events_{number}_app-1.zstd")), packed).unwrap();
     }
-    convert(&log, &dir.path().join("out")).unwrap();
+    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap();
     let reader = Reader::open(&dir.path().join("out")).unwrap();
     check(&History::new(dir, reader));
 }
@@ -82,7 +83,10 @@ fn bad_input_is_an_error_and_leaves_no_file() {
         let log = dir.path().join("app-1");
         let text = [app_start().as_bytes(), bad, app_end().as_bytes()].join(&b'\n');
         fs::write(&log, text).unwrap();
-        let error = format!("{:#}", convert(&log, &dir.path().join("out")).unwrap_err());
+        let error = format!(
+            "{:#}",
+            convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap_err()
+        );
         assert!(error.contains("app-1, line 2:"), "{error}");
         assert!(Reader::open(&dir.path().join("out")).is_err());
     }
@@ -95,19 +99,62 @@ fn events_with_other_spacing_are_read() {
     check(&history(&spaced));
 }
 
-#[test]
-fn a_bad_line_is_named_by_file_and_number() {
+fn rolling(status: &str, files: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("eventlog_v2_app");
     fs::create_dir(&log).unwrap();
-    let good = app_end();
-    fs::write(log.join("events_1_app"), format!("{good}\n")).unwrap();
+    fs::write(log.join(status), "").unwrap();
+    for (position, text) in files.iter().enumerate() {
+        fs::write(log.join(format!("events_{}_app", position + 1)), text).unwrap();
+    }
+    dir
+}
+
+fn convert_rolling(dir: &tempfile::TempDir) -> anyhow::Result<Stats> {
+    let log = EventLog::find(&dir.path().join("eventlog_v2_app")).unwrap();
+    convert(&log, &dir.path().join("out"))
+}
+
+#[test]
+fn a_bad_line_is_named_by_file_and_number() {
     // The bad lines are over 4 MB into the file, so the count must carry over between chunks.
+    let good = app_end() + "\n";
+    let text = format!("{}no event\n{good}", good.repeat(100_000));
+    let error = convert_rolling(&rolling("appstatus_app", &[&good, &text])).unwrap_err();
+    assert!(format!("{error:#}").contains("events_2_app, line 100001:"), "{error:#}");
+}
+
+#[test]
+fn stops_at_an_event_that_lacks_a_field() {
+    let start = app_start() + "\n";
     let bad = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":"x"}"#;
-    let text = format!("{}\n{bad}\n{bad}\n", format!("{good}\n").repeat(100_000));
-    fs::write(log.join("events_2_app"), text).unwrap();
-    let error = format!("{:#}", convert(&log, &dir.path().join("out")).unwrap_err());
-    assert!(error.contains("events_2_app, line 100002:"), "{error}");
+    let files = [&start, &format!("{start}{bad}\n{}", app_end()), &app_end()];
+    let dir = rolling("appstatus_app", &files.map(|text| text.as_str()));
+    let stats = convert_rolling(&dir).unwrap();
+    let stopped = stats.stopped.unwrap();
+    assert!(stopped.contains("events_2_app, line 2:"), "{stopped}");
+    assert_eq!(stats.events, 2);
+    let reader = Reader::open(&dir.path().join("out")).unwrap();
+    assert!(!reader.message::<App>(BlockKind::App, 0, 0).unwrap().unwrap().completed);
+}
+
+#[test]
+fn half_a_line_may_end_a_file_of_an_application_that_did_not_end() {
+    let (start, end) = (app_start() + "\n", app_end());
+    // Both the first and the last file are cut off, the last one inside a character.
+    let files = [format!("{start}{{\"Event\":"), format!("{end}\n{{\"Event\":\"é")];
+    let files = [files[0].as_bytes(), &files[1].as_bytes()[..files[1].len() - 1]];
+    for (status, fits) in [("appstatus_app.inprogress", true), ("appstatus_app", false)] {
+        let dir = rolling(status, &["", ""]);
+        for (position, text) in files.iter().enumerate() {
+            let name = format!("eventlog_v2_app/events_{}_app", position + 1);
+            fs::write(dir.path().join(name), text).unwrap();
+        }
+        assert_eq!(convert_rolling(&dir).ok().map(|stats| stats.events), fits.then_some(2));
+    }
+    // The same line is an error when more follows.
+    let text = format!("{start}{{\"Event\":\n{end}");
+    assert!(convert_rolling(&rolling("appstatus_app.inprogress", &[&text])).is_err());
 }
 
 #[test]
@@ -115,6 +162,7 @@ fn a_log_without_an_application_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     fs::write(&log, app_end()).unwrap();
-    let error = convert(&log, &dir.path().join("out")).unwrap_err().to_string();
+    let error =
+        convert(&EventLog::find(&log).unwrap(), &dir.path().join("out")).unwrap_err().to_string();
     assert!(error.contains("no application start"), "{error}");
 }
