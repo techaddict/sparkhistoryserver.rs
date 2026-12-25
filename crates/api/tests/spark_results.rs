@@ -236,3 +236,23 @@ fn the_older_of_two_logs_of_one_attempt_is_shown() {
     let attempts = app["attempts"].as_array().unwrap().iter();
     assert_eq!(attempts.map(|attempt| &attempt["attemptId"]).collect::<Vec<_>>(), ["2", "1"]);
 }
+
+/// The list of applications has the end from after the event that stopped the replay. The driver's
+/// time comes from the replay, so it still runs until now.
+#[test]
+fn a_stopped_replay_has_an_end_only_in_the_list() {
+    let (logs, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let log = r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app-1","Timestamp":1000,"User":"u"}
+{"Event":"SparkListenerBlockManagerAdded","Block Manager ID":{"Executor ID":"driver","Host":"h","Port":7},"Maximum Memory":9,"Timestamp":1000}
+{"Event":"SparkListenerJobStart","Job ID":0}
+{"Event":"SparkListenerApplicationEnd","Timestamp":3000}"#;
+    std::fs::write(logs.path().join("app-1"), log).unwrap();
+    let library = Library::open(logs.path(), store.path(), &Limits::default(), |_| {}).unwrap();
+    let get = |path: &str| -> Value {
+        let path = format!("/api/v1/applications/app-1{path}");
+        serde_json::from_slice(&shs_api::get(&library, &path, "").body).unwrap()
+    };
+    let app = &get("")["attempts"][0];
+    assert_eq!((&app["completed"], &app["duration"]), (&true.into(), &2000.into()));
+    assert!(get("/executors")[0]["totalDuration"].as_i64().unwrap() > 1_000_000_000_000);
+}

@@ -151,6 +151,14 @@ impl State {
         app.exit_code = e.exit_code;
     }
 
+    /// The end that Spark's application list shows although the replay stopped before it.
+    pub fn listed_end(&mut self, e: AppEnd) {
+        if let Some(app) = self.app.as_mut().filter(|app| !app.completed) {
+            app.end_not_replayed = true;
+            self.app_end(e);
+        }
+    }
+
     fn environment(&mut self, mut e: EnvironmentUpdate) {
         if let Some(cpus) = e.spark.get("spark.task.cpus").and_then(|cpus| parse_cpus(cpus)) {
             self.cpus_per_task = cpus;

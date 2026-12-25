@@ -491,8 +491,18 @@ struct Name {
     event: String,
 }
 
-/// Returns `None` for events the replay ignores. Spark puts the name first, so it is read cheaply.
+/// Returns `None` for events the replay ignores. They must still be JSON.
 pub fn parse(line: &str) -> Result<Option<Event>> {
+    let event = parse_known(line)?;
+    if event.is_none() {
+        // Like Spark, this ignores text after the event.
+        serde::de::IgnoredAny::deserialize(&mut serde_json::Deserializer::from_str(line))?;
+    }
+    Ok(event)
+}
+
+/// Spark puts the name first, so it is read cheaply.
+fn parse_known(line: &str) -> Result<Option<Event>> {
     const PREFIX: &str = "{\"Event\":\"";
     let name = match line.strip_prefix(PREFIX) {
         Some(rest) => Cow::Borrowed(rest.split('"').next().unwrap_or_default()),

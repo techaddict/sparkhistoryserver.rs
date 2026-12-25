@@ -138,8 +138,54 @@ fn stops_at_an_event_that_lacks_a_field() {
     let stopped = stats.stopped.unwrap();
     assert!(stopped.contains("events_2_app, line 2:"), "{stopped}");
     assert_eq!(stats.events, 2);
-    let reader = Reader::open(&dir.path().join("out")).unwrap();
-    assert!(!reader.message::<App>(BlockKind::App, 0, 0).unwrap().unwrap().completed);
+}
+
+/// Spark's list of applications comes from a pass of its own, which such an event does not stop.
+#[test]
+fn a_stopped_replay_still_gives_the_end_of_the_application() {
+    let start = app_start() + "\n";
+    let no_field = r#"{"Event":"SparkListenerUnpersistRDD"}"#;
+    let bad_end = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":"x"}"#;
+    let (end, long) = (app_end(), format!("{}\n", job_end(0)).repeat(20_000));
+    let stopped = format!("{start}{no_field}\nnot an event\n{end}\n");
+    let bad = format!("{start}{bad_end}\n");
+    let running = format!("{{\"Event\":\"SparkListenerEnvironmentUpdate\"}}\n{stopped}");
+    for (status, files, ended) in [
+        ("appstatus_app", vec![&stopped[..]], true),
+        ("appstatus_app", vec![&stopped, "\n"], true), // not in the last file
+        ("appstatus_app", vec![&bad, &end], true),
+        ("appstatus_app", vec![&format!("{bad}{end}")], false),
+        ("appstatus_app", vec![&format!("{bad}{long}{end}")], true), // far behind the bad event
+        ("appstatus_app", vec![&format!("{start}{no_field}\n")], false),
+        // Of a log in progress, Spark reads only the environment and the start.
+        ("appstatus_app.inprogress", vec![&running], false),
+    ] {
+        let dir = rolling(status, &files);
+        assert!(convert_rolling(&dir).unwrap().stopped.is_some());
+        let reader = Reader::open(&dir.path().join("out")).unwrap();
+        let app: App = reader.message(BlockKind::App, 0, 0).unwrap().unwrap();
+        let expected = if ended { (true, 40, 39, true) } else { (false, -1, 0, false) };
+        let found = (app.completed, app.end_time, app.duration, app.end_not_replayed);
+        assert_eq!(found, expected, "{status} {}", &files[0][..files[0].len().min(300)]);
+    }
+}
+
+#[test]
+fn an_ignored_event_must_be_json_too() {
+    for name in ["SparkListenerTaskGettingResult", "org.example.New"] {
+        let good = format!("{}\n{{\"Event\":\"{name}\",\"x\":[1]}}", app_start());
+        let cut = &good[..good.len() - 2];
+        for (status, text, fits) in [
+            ("appstatus_app", good.clone(), true),
+            ("appstatus_app", format!("{good} more"), true), // Spark's parser stops at the end too
+            ("appstatus_app", cut.to_owned(), false),
+            ("appstatus_app.inprogress", cut.to_owned(), true),
+            ("appstatus_app.inprogress", format!("{cut}\n{}", app_end()), false),
+        ] {
+            let result = convert_rolling(&rolling(status, &[&text]));
+            assert_eq!(result.is_ok(), fits, "{status} {text}: {result:?}");
+        }
+    }
 }
 
 #[test]

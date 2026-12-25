@@ -104,20 +104,32 @@ impl Read for UntilCut {
 }
 
 /// Fills `chunk` with whole lines, about `target` bytes. Returns false at the end of the input.
-/// `carry` keeps the start of a line that did not fit.
+/// `carry` keeps the start of a line that did not fit. A line much longer than `max_line` is not
+/// kept in memory, and becomes an empty one.
 pub fn next_chunk(
     input: &mut dyn Read,
     carry: &mut Vec<u8>,
     chunk: &mut Vec<u8>,
     target: usize,
+    max_line: usize,
 ) -> Result<bool> {
     chunk.clear();
     chunk.append(carry);
+    let mut skipping = false;
     loop {
+        // All of the chunk is one line so far. It may have a byte more for a `\r`.
+        if skipping || chunk.len() > max_line + 1 {
+            skipping = true;
+            *chunk = Vec::new();
+        }
         let start = chunk.len();
         let read = input.take(target as u64).read_to_end(chunk)?;
         if read == 0 {
             return Ok(!chunk.is_empty());
+        }
+        if skipping && let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
+            chunk.drain(..end);
+            skipping = false;
         }
         if let Some(end) = chunk[start..].iter().rposition(|&byte| byte == b'\n') {
             let end = start + end;

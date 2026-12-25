@@ -1,5 +1,5 @@
 //! Reads a log once: chunks are parsed in parallel, then applied in log order.
-use crate::events::{Event, parse};
+use crate::events::{AppEnd, Event, parse};
 use crate::limits::Limits;
 use crate::log::{self, EventLog};
 use crate::state::State;
@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde_json::error::Category;
 use shs_format::container::Writer;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -14,6 +15,12 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 const CHUNK_BYTES: usize = 4 << 20;
 /// Spark skips longer lines.
 const MAX_LINE_BYTES: usize = 256 << 20;
+/// `spark.history.fs.endEventReparseChunkSize`. Spark takes it off the size of the file on disk,
+/// also when that is compressed.
+const LIST_TAIL_BYTES: u64 = 1 << 20;
+/// The events that Spark reads for its list of applications.
+const LISTED: [&[u8]; 4] =
+    [b"ApplicationStart\"", b"ApplicationEnd\"", b"LogStart\"", b"EnvironmentUpdate\","];
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Stats {
@@ -105,8 +112,58 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
         }
         Ok(())
     })?;
+    // Of a log in progress, Spark's list needs no more than the start and the environment.
+    if stats.stopped.is_some()
+        && log.completed
+        && let Some(end) = find_end(log)?
+    {
+        state.listed_end(end);
+    }
     stats.tasks = state.finish()?;
     Ok(stats)
+}
+
+/// Finds the application's end as Spark does for its list of applications: near the end of the last
+/// file, or else by reading the whole log.
+fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
+    let mut end = None;
+    if let Some(last) = log.files.last() {
+        let size = std::fs::metadata(last)?.len();
+        last_end(last, size.saturating_sub(LIST_TAIL_BYTES), &mut end)?;
+    }
+    if end.is_none() {
+        for file in &log.files {
+            if !last_end(file, 0, &mut end)? {
+                break;
+            }
+        }
+    }
+    Ok(end)
+}
+
+/// Looks only at the events that Spark's list needs. Returns false if one of them is bad, as Spark
+/// then reads no further.
+fn last_end(path: &Path, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
+    let mut input = log::open(path, false)?;
+    let context = || format!("read {}", path.display());
+    std::io::copy(&mut (&mut input).take(skip), &mut std::io::sink()).with_context(context)?;
+    let (mut carry, mut text) = (Vec::new(), Vec::new());
+    while log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
+        .with_context(context)?
+    {
+        for line in text.split(|&byte| byte == b'\n') {
+            let name = line.strip_prefix(b"{\"Event\":\"SparkListener");
+            if !name.is_some_and(|name| LISTED.iter().any(|listed| name.starts_with(listed))) {
+                continue;
+            }
+            match std::str::from_utf8(line).map(parse) {
+                Ok(Ok(Some(Event::AppEnd(event)))) => *end = Some(event),
+                Ok(Ok(_)) => {}
+                _ => return Ok(false),
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
@@ -115,7 +172,7 @@ fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>
     let mut carry = Vec::new();
     loop {
         let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
-        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES)
+        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
             .with_context(|| format!("read {}", path.display()))?;
         if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
             return Ok(());

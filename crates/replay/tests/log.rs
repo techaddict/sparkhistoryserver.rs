@@ -1,7 +1,7 @@
 use lz4_flex::block::compress;
 use shs_replay::log::{self, EventLog};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 fn folder(names: &[&str]) -> tempfile::TempDir {
@@ -108,7 +108,8 @@ fn unpacks_every_codec_of_spark() {
         // Without its end, the file is an error or gives what comes before the cut.
         let path = dir.path().join(format!("app.{codec}"));
         fs::write(&path, &packed[..packed.len() - 1]).unwrap();
-        assert!(read(&path, false).is_err(), "{codec}");
+        // For lz4 only the end mark is cut, which Spark does not need.
+        assert_eq!(read(&path, false).ok(), (codec == "lz4").then(|| text.clone()), "{codec}");
         let start = read(&path, true).unwrap();
         assert!(start.len() >= 18 && text.starts_with(&start), "{codec}: {start:?}");
     }
@@ -137,11 +138,57 @@ fn damaged_blocks_are_errors() {
 }
 
 #[test]
+fn a_part_of_a_block_header_ends_lz4_and_snappy() {
+    let dir = tempfile::tempdir().unwrap();
+    for (codec, header) in [("lz4", 21), ("snappy", 4)] {
+        let (path, packed) = (dir.path().join(format!("app.{codec}")), packed(codec));
+        for more in 0..header {
+            fs::write(&path, [&packed[..], &packed[..more]].concat()).unwrap();
+            assert_eq!(read(&path, false).unwrap(), b"hello hello hello ".repeat(2), "{codec}");
+        }
+    }
+}
+
+#[test]
+fn a_block_cannot_claim_a_huge_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let huge = 0xffff_fff0_u32;
+    let snappy_block = |block: &[u8]| [&(block.len() as u32).to_be_bytes(), block].concat();
+    for (codec, bad) in [
+        (
+            "lz4",
+            [&lz4_block(0x26, b"", 9)[..9], &huge.to_le_bytes(), &[9, 0, 0, 0], &[0; 4]].concat(),
+        ),
+        ("snappy", huge.to_be_bytes().to_vec()),
+        ("snappy", snappy_block(b"\xff\xff\xff\xff\x0f\0a")), // unpacked size
+    ] {
+        let path = dir.path().join(format!("app.{codec}"));
+        fs::write(&path, [bad, vec![0; 100]].concat()).unwrap();
+        // It would be `UnexpectedEof` if the block had been read.
+        assert_eq!(read(&path, true).unwrap_err().kind(), ErrorKind::InvalidData, "{codec}");
+    }
+}
+
+#[test]
+fn lines_over_the_limit_are_not_kept() {
+    let long = "x".repeat(1000);
+    let text = format!("a\n{long}\nb\r\n{long}{long}\n\nc\n{long}");
+    let (mut input, mut carry, mut chunk) = (text.as_bytes(), Vec::new(), Vec::new());
+    let mut chunks = Vec::new();
+    while log::next_chunk(&mut input, &mut carry, &mut chunk, 7, 20).unwrap() {
+        assert!(chunk.len() < 40, "{}", chunk.len());
+        chunks.extend_from_slice(&chunk);
+    }
+    // They still count as lines.
+    assert_eq!(String::from_utf8(chunks).unwrap(), "a\n\nb\r\n\n\nc\n");
+}
+
+#[test]
 fn chunks_never_split_a_line() {
     let text = b"aaaa\nbb\ncccccccccccccccccccc\nd";
     let (mut input, mut carry, mut chunk) = (&text[..], Vec::new(), Vec::new());
     let mut chunks = Vec::new();
-    while log::next_chunk(&mut input, &mut carry, &mut chunk, 6).unwrap() {
+    while log::next_chunk(&mut input, &mut carry, &mut chunk, 6, 100).unwrap() {
         chunks.push(String::from_utf8(chunk.clone()).unwrap());
     }
     assert_eq!(chunks.concat().as_bytes(), text);

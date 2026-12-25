@@ -41,19 +41,25 @@ impl<R: Read> Read for Blocks<R> {
     }
 }
 
-/// Fills `buffer`, or returns false when the input is at its end.
-fn fill(input: &mut dyn Read, buffer: &mut [u8]) -> Result<bool> {
-    let first = loop {
-        match input.read(buffer) {
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            read => break read?,
+/// The largest block that lz4-java writes.
+const MAX_LZ4_BLOCK: usize = 1 << 25;
+/// The largest block that snappy-java reads.
+const MAX_SNAPPY_BLOCK: usize = 512 << 20;
+/// Three packed bytes of snappy become 64 at most.
+const MAX_SNAPPY_RATIO: usize = 22;
+
+/// Reads until `buffer` is full or the input ends, and returns how much it read.
+fn fill(input: &mut dyn Read, buffer: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match input.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-    };
-    if first == 0 {
-        return Ok(false);
     }
-    input.read_exact(&mut buffer[first..])?;
-    Ok(true)
+    Ok(filled)
 }
 
 /// Reads `len` bytes. The length can be wrong, so it does not reserve memory for more than a
@@ -70,15 +76,16 @@ fn damaged(what: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("damaged {what} block"))
 }
 
-/// `LZ4BlockOutputStream` of lz4-java. An empty block ends a stream, and another may follow.
+/// `LZ4BlockOutputStream` of lz4-java. An empty block ends a stream, and another may follow. Like
+/// lz4-java, this takes a part of a header for the end.
 fn lz4(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool> {
     let mut header = [0; 21]; // magic, method, packed size, size, checksum
-    if !fill(input, &mut header)? {
+    if fill(input, &mut header)? < header.len() {
         return Ok(false);
     }
     let size = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| header[at + i])) as usize;
     let (packed_len, len) = (size(9), size(13));
-    if &header[..8] != b"LZ4Block" || len > 1 << 25 {
+    if &header[..8] != b"LZ4Block" || packed_len.max(len) > MAX_LZ4_BLOCK {
         return Err(damaged("lz4"));
     }
     match header[8] & 0xf0 {
@@ -95,16 +102,25 @@ fn lz4(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<
 }
 
 /// `SnappyOutputStream` of snappy-java. A new stream starts with a header of 16 bytes.
+/// Like snappy-java, this takes a part of a block's size for the end.
 fn snappy(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool> {
     let mut word = [0; 4];
-    if !fill(input, &mut word)? {
+    if fill(input, &mut word)? < word.len() {
         return Ok(false);
     }
     if word == [0x82, b'S', b'N', b'A'] {
         input.read_exact(&mut [0; 12])?;
         return Ok(true);
     }
-    take(input, u32::from_be_bytes(word) as usize, packed)?;
+    let packed_len = u32::from_be_bytes(word) as usize;
+    if packed_len > MAX_SNAPPY_BLOCK {
+        return Err(damaged("snappy"));
+    }
+    take(input, packed_len, packed)?;
+    let len = snap::raw::decompress_len(packed).map_err(|_| damaged("snappy"))?;
+    if len > MAX_SNAPPY_BLOCK.min(packed_len * MAX_SNAPPY_RATIO) {
+        return Err(damaged("snappy"));
+    }
     *out = snap::raw::Decoder::new().decompress_vec(packed).map_err(|_| damaged("snappy"))?;
     Ok(true)
 }
@@ -112,8 +128,10 @@ fn snappy(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Resu
 /// `LZFOutputStream` of compress-lzf.
 fn lzf(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool> {
     let mut header = [0; 5]; // "ZV", type, size
-    if !fill(input, &mut header)? {
-        return Ok(false);
+    match fill(input, &mut header)? {
+        0 => return Ok(false),
+        5 => {}
+        _ => return Err(ErrorKind::UnexpectedEof.into()),
     }
     let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
     match &header[..3] {

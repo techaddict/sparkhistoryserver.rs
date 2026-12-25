@@ -168,7 +168,7 @@ fn executors(app: &OpenApp, active_only: bool) -> Reply {
 fn show_app_as_driver(app: &App, driver: &mut ExecutorSummary) {
     driver.total_duration = match app.end_time {
         0 => driver.total_duration,
-        end if end < 0 => crate::now() - app.start_time,
+        end if end < 0 || app.end_not_replayed => crate::now() - app.start_time,
         end => end - app.start_time,
     };
     if let Some(peaks) = &driver.peak_memory_metrics
