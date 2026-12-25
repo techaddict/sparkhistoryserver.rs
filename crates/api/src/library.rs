@@ -1,8 +1,9 @@
 //! The applications in a folder of event logs, and the history files made from them.
-use crate::app::OpenApp;
+use crate::app::{OpenApp, no_such_app};
 use crate::dates;
+use crate::download::Download;
 use crate::query::Query;
-use crate::response::{Failure, Reply, bad_request, json, not_found};
+use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use shs_format::json::date;
@@ -18,7 +19,12 @@ use std::path::Path;
 struct Application {
     name: String,
     /// The newest is first.
-    attempts: Vec<OpenApp>,
+    attempts: Vec<Attempt>,
+}
+
+struct Attempt {
+    app: OpenApp,
+    log: EventLog,
 }
 
 pub struct Library {
@@ -65,9 +71,9 @@ impl Library {
                     }
                     let entry = apps.entry(app.info.id.clone()).or_default();
                     entry.name = app.info.name.clone();
-                    entry.attempts.retain(|other| other.info.attempt_id != app.info.attempt_id);
-                    entry.attempts.push(app);
-                    entry.attempts.sort_by_key(|app| Reverse(app.info.start_time));
+                    entry.attempts.retain(|other| other.app.info.attempt_id != app.info.attempt_id);
+                    entry.attempts.push(Attempt { app, log });
+                    entry.attempts.sort_by_key(|attempt| Reverse(attempt.app.info.start_time));
                 }
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
@@ -78,7 +84,8 @@ impl Library {
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
     pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
-        self.apps.get(id)?.attempts.iter().find(|app| app.attempt() == attempt)
+        let mut attempts = self.apps.get(id)?.attempts.iter().map(|attempt| &attempt.app);
+        attempts.find(|app| app.attempt() == attempt)
     }
 
     pub fn len(&self) -> usize {
@@ -96,13 +103,13 @@ impl Library {
             (day(query, "minEndDate", "2010-01-01")?, day(query, "maxEndDate", "3000-01-01")?);
         let limit: Option<i32> = query.number("limit")?;
         let mut apps: Vec<_> = self.apps.iter().collect();
-        apps.sort_by_key(|(id, app)| Reverse((app.attempts[0].info.end_time, *id)));
+        apps.sort_by_key(|(id, app)| Reverse((app.attempts[0].app.info.end_time, *id)));
         let shown = apps.into_iter().filter(|(_, app)| {
             let attempts = &app.attempts;
-            let running = !attempts[0].info.completed;
+            let running = !attempts[0].app.info.completed;
             let status = if running { "RUNNING" } else { "COMPLETED" };
             (statuses.is_empty() || statuses.contains(&status))
-                && attempts.iter().any(|app| {
+                && attempts.iter().any(|Attempt { app, .. }| {
                     let end_fits = match running {
                         true => ended.1 > crate::now(),
                         false => (ended.0..=ended.1).contains(&app.info.end_time),
@@ -125,11 +132,40 @@ impl Library {
         json(&self.attempt_view(&app.info))
     }
 
+    /// The event logs of one attempt, or of all when none is given.
+    pub fn logs(&self, id: &str, attempt: Option<&str>) -> Reply {
+        // Spark takes an application without a plain attempt when it has one with the ID 1.
+        let known = self.attempt(id, attempt).is_some()
+            || (attempt.is_none() && self.attempt(id, Some("1")).is_some());
+        let app = self.apps.get(id).filter(|_| known);
+        let app = app.ok_or_else(|| no_such_app(id, attempt.or(Some("1"))))?;
+        let wanted =
+            app.attempts.iter().filter(|one| attempt.is_none() || one.app.attempt() == attempt);
+        let suffix = attempt.map(|attempt| format!("-{attempt}")).unwrap_or_default();
+        let download = Download {
+            file_name: format!("eventLogs-{id}{suffix}.zip"),
+            logs: wanted.map(|attempt| attempt.log.clone()).collect(),
+        };
+        if download.check().is_err() {
+            return Err(not_found(format!("Event logs are not available for app: {id}.")));
+        }
+        Ok(Response {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: Vec::new(),
+            download: Some(download),
+        })
+    }
+
     fn view<'a>(&'a self, app: &'a Application) -> AppView<'a> {
         AppView {
-            id: &app.attempts[0].info.id,
+            id: &app.attempts[0].app.info.id,
             name: &app.name,
-            attempts: app.attempts.iter().map(|app| self.attempt_view(&app.info)).collect(),
+            attempts: app
+                .attempts
+                .iter()
+                .map(|attempt| self.attempt_view(&attempt.app.info))
+                .collect(),
         }
     }
 

@@ -1,0 +1,109 @@
+//! The zip file with an application's event logs.
+use shs_api::library::Library;
+use shs_api::{Response, get};
+use shs_replay::limits::Limits;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::Path;
+
+fn write_log(path: &Path, id: &str, attempt: Option<&str>) {
+    let attempt = attempt.map(|attempt| format!(r#","App Attempt ID":"{attempt}""#));
+    let attempt = attempt.unwrap_or_default();
+    let line = format!(
+        r#"{{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"{id}","Timestamp":1,"User":"u"{attempt}}}"#
+    );
+    fs::write(path, line).unwrap();
+}
+
+fn library(dir: &Path) -> Library {
+    let logs = dir.join("logs");
+    Library::open(&logs, &dir.join("store"), &Limits::default(), |text| panic!("{text}")).unwrap()
+}
+
+fn ask(library: &Library, page: &str) -> Response {
+    get(library, &format!("/api/v1/applications/{page}/logs"), "")
+}
+
+/// The zip file's name, and the size of each entry.
+fn unpack(response: Response) -> (String, BTreeMap<String, usize>) {
+    assert_eq!((response.status, response.content_type), (200, "application/octet-stream"));
+    let download = response.download.unwrap();
+    let mut packed = Vec::new();
+    download.write(&mut packed).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(packed)).unwrap();
+    let mut entries = BTreeMap::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).unwrap();
+        let mut text = Vec::new();
+        entry.read_to_end(&mut text).unwrap();
+        entries.insert(entry.name().to_owned(), text.len());
+    }
+    (download.file_name, entries)
+}
+
+fn names(entries: &BTreeMap<String, usize>) -> Vec<&str> {
+    entries.keys().map(String::as_str).collect()
+}
+
+#[test]
+fn a_folder_comes_with_all_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("logs/eventlog_v2_app");
+    fs::create_dir_all(&log).unwrap();
+    write_log(&log.join("events_2_app"), "app", None);
+    for name in ["events_1_app", "appstatus_app", ".appstatus_app.crc"] {
+        fs::write(log.join(name), "").unwrap();
+    }
+    let (name, entries) = unpack(ask(&library(dir.path()), "app"));
+    assert_eq!(name, "eventLogs-app.zip");
+    let expected = ["", "appstatus_app", "events_1_app", "events_2_app"];
+    assert_eq!(names(&entries), expected.map(|name| format!("eventlog_v2_app/{name}")));
+    let size = fs::metadata(log.join("events_2_app")).unwrap().len();
+    assert_eq!(entries["eventlog_v2_app/events_2_app"] as u64, size);
+}
+
+#[test]
+fn without_an_attempt_all_attempts_come_if_there_is_a_first_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    for (file, id, attempt) in [("x_1", "x", "1"), ("x_2", "x", "2"), ("y_2", "y", "2")] {
+        write_log(&logs.join(file), id, Some(attempt));
+    }
+    let library = library(dir.path());
+    let (name, entries) = unpack(ask(&library, "x"));
+    assert_eq!((name.as_str(), names(&entries)), ("eventLogs-x.zip", vec!["x_1", "x_2"]));
+    let (name, entries) = unpack(ask(&library, "x/2"));
+    assert_eq!((name.as_str(), names(&entries)), ("eventLogs-x-2.zip", vec!["x_2"]));
+    for unknown in ["y", "x/3", "z"] {
+        assert_eq!(ask(&library, unknown).status, 404, "{unknown}");
+    }
+    fs::remove_file(logs.join("x_1")).unwrap();
+    assert_eq!(ask(&library, "x/1").status, 404);
+    assert_eq!(ask(&library, "x/2").status, 200);
+}
+
+/// Java's `ZipInputStream`, which reads a zip file from its start, takes a data descriptor only
+/// after a deflated entry, and only with 32-bit sizes for an entry below 4 GiB.
+#[test]
+fn a_zip_file_can_be_read_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("logs/eventlog_v2_app");
+    fs::create_dir_all(&log).unwrap();
+    write_log(&log.join("events_1_app"), "app", None);
+    fs::write(log.join("appstatus_app"), "").unwrap();
+    let mut packed = Vec::new();
+    ask(&library(dir.path()), "app").download.unwrap().write(&mut packed).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    for index in 0..zip.len() {
+        let entry = zip.by_index_raw(index).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated, "{}", entry.name());
+        let end = (entry.data_start().unwrap() + entry.compressed_size()) as usize;
+        let sizes = [entry.crc32(), entry.compressed_size() as u32, entry.size() as u32];
+        let mut descriptor = b"PK\x07\x08".to_vec();
+        descriptor.extend(sizes.iter().flat_map(|value| value.to_le_bytes()));
+        assert_eq!(packed[end..end + 16], descriptor, "{}", entry.name());
+        assert_eq!(&packed[end + 16..end + 18], b"PK", "{}", entry.name());
+    }
+}

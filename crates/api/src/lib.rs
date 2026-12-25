@@ -3,6 +3,7 @@
 mod app;
 mod connect;
 mod dates;
+pub mod download;
 pub mod library;
 mod quantiles;
 mod query;
@@ -53,6 +54,9 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
             if let (Some(attempt), []) = (attempt, page) {
                 return library.one_attempt(id, attempt);
             }
+            if page == ["logs"] {
+                return library.logs(id, attempt);
+            }
             let app = library.attempt(id, attempt).ok_or_else(|| app::no_such_app(id, attempt))?;
             app::handle(app, page, path, query)
         }
@@ -60,7 +64,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
     }
 }
 
-const PAGES: [&str; 11] = [
+const PAGES: [&str; 12] = [
     "jobs",
     "stages",
     "executors",
@@ -72,6 +76,7 @@ const PAGES: [&str; 11] = [
     "threads",
     "sql",
     "connect",
+    "logs",
 ];
 
 /// Milliseconds since 1970.

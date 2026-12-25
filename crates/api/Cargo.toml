@@ -16,6 +16,8 @@ serde_json.workspace = true
 shs-format = { path = "../format" }
 shs-replay = { path = "../replay" }
 tokio.workspace = true
+tokio-stream.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

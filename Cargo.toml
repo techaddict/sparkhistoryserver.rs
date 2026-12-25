@@ -26,6 +26,8 @@ serde_json = { version = "1", features = ["raw_value", "unbounded_depth"] }
 serde_stacker = "0.1"
 snap = "1"
 tempfile = "3"
+tokio-stream = "0.1"
+zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio = { version = "1", features = ["net", "rt-multi-thread"] }
 zstd = "0.13"
 

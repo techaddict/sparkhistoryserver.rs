@@ -1,4 +1,5 @@
 //! What a request gives back.
+use crate::download::Download;
 use serde::Serialize;
 
 #[derive(Debug, PartialEq)]
@@ -6,6 +7,8 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// Sent in place of `body`.
+    pub download: Option<Download>,
 }
 
 /// A request that can't be answered: its status and message.
@@ -21,7 +24,7 @@ pub fn json(value: &impl Serialize) -> Reply {
 
 /// An answer that is JSON already.
 pub fn json_text(body: Vec<u8>) -> Response {
-    Response { status: 200, content_type: "application/json", body }
+    Response { status: 200, content_type: "application/json", body, download: None }
 }
 
 pub fn not_found(message: impl Into<String>) -> Failure {
@@ -38,7 +41,7 @@ pub fn unavailable(message: impl Into<String>) -> Failure {
 
 impl From<Failure> for Response {
     fn from(Failure(status, message): Failure) -> Self {
-        Self { status, content_type: "text/plain", body: message.into_bytes() }
+        Self { status, content_type: "text/plain", body: message.into_bytes(), download: None }
     }
 }
 

@@ -12,6 +12,8 @@ const IN_PROGRESS: &str = ".inprogress";
 /// A single file, or a folder of `events_<n>_<app>` files.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLog {
+    /// The folder's name. `None` for a single file.
+    pub folder: Option<String>,
     /// The files to read, in write order.
     pub files: Vec<PathBuf>,
     /// All files, for a download.
@@ -29,12 +31,14 @@ impl EventLog {
             let files = vec![path.to_owned()];
             let completed = !name(path).trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
             let modified = modified(path)?;
-            return Ok(Self { all_files: files.clone(), files, completed, modified });
+            return Ok(Self { folder: None, all_files: files.clone(), files, completed, modified });
         }
         let entries =
             std::fs::read_dir(path).with_context(|| format!("open {}", path.display()))?;
         let mut all_files =
             entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
+        // Hadoop's checksums of local files, which Spark doesn't see.
+        all_files.retain(|path| !(name(path).starts_with('.') && name(path).ends_with(".crc")));
         all_files.sort();
         let status = all_files.iter().find(|path| name(path).starts_with("appstatus_"));
         let status = status.with_context(|| format!("{} has no appstatus file", path.display()))?;
@@ -63,7 +67,8 @@ impl EventLog {
         let last =
             files.last().with_context(|| format!("{} has no event files", path.display()))?;
         let modified = modified(last)?;
-        Ok(Self { files, all_files, completed, modified })
+        let folder = Some(name(path).into_owned());
+        Ok(Self { folder, files, all_files, completed, modified })
     }
 }
 
