@@ -13,10 +13,14 @@ pub struct History {
 }
 
 pub fn history(lines: &[String]) -> History {
+    limited(lines, Limits::default())
+}
+
+pub fn limited(lines: &[String], limits: Limits) -> History {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     std::fs::write(&log, lines.join("\n")).unwrap();
-    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &Limits::default()).unwrap();
+    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &limits).unwrap();
     let reader = Reader::open(&dir.path().join("out")).unwrap();
     History::new(dir, reader)
 }

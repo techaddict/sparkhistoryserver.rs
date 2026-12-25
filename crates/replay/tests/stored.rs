@@ -3,7 +3,7 @@
 use prost::Message;
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, Reader, progress_id};
 use shs_format::proto::{
     App, Clients, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress, StreamingQueries,
     StreamingQuery,
@@ -26,15 +26,18 @@ fn rows(rows: Vec<impl Serialize>, ours: &[&str]) -> Vec<Value> {
 
 /// The time and batch of each report of a query that Spark still has.
 fn reports(reader: &Reader, query: &StreamingQuery, limit: u64) -> Vec<Value> {
+    let ids: Vec<_> =
+        (0..query.report_blocks).map(|block| progress_id(query.number, block)).collect();
     let mut reports = Vec::new();
-    for block in 0..query.report_blocks {
-        let (kind, number) = (BlockKind::StreamingProgress, u64::from(query.number));
-        let block: StreamingProgress = reader.message(kind, number, block.into()).unwrap().unwrap();
+    // They are in the file in the order of the log.
+    let add = |_, block: StreamingProgress| {
         for report in block.reports {
-            let report: Value = serde_json::from_str(&report).unwrap();
+            let report: Value = serde_json::from_str(&report)?;
             reports.push(json!([report["timestamp"], report["batchId"]]));
         }
-    }
+        Ok(())
+    };
+    reader.shared(BlockKind::StreamingProgress, &ids, add).unwrap();
     assert_eq!(reports.len(), query.reports as usize);
     reports.split_off(reports.len().saturating_sub(limit as usize))
 }

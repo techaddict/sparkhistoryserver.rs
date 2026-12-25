@@ -758,7 +758,9 @@ pub struct DriverUpdates {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryStarted {
+    #[serde(default, deserialize_with = "or_default")]
     pub id: String,
+    #[serde(default, deserialize_with = "or_default")]
     pub run_id: String,
     pub name: Option<String>,
     /// Spark 2 logs none, and Spark 4.4 then does not show the query.
@@ -776,31 +778,39 @@ pub struct QueryProgress {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryTerminated {
+    #[serde(default, deserialize_with = "or_default")]
     pub run_id: String,
     pub exception: Option<String>,
 }
 
+/// Events of Spark 2.0 have no run ID and no progress. Spark's listener fails on them, and the
+/// replay goes on.
 fn parse_streaming(name: &str, line: &str) -> Result<Option<Event>> {
     #[derive(Deserialize)]
     struct Progress<'a> {
         #[serde(borrow)]
-        progress: &'a RawValue,
+        progress: Option<&'a RawValue>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Run {
-        run_id: String,
+        run_id: Option<String>,
     }
-    Ok(Some(match name {
-        "QueryStartedEvent" => Event::QueryStarted(serde_json::from_str(line)?),
+    Ok(match name {
+        "QueryStartedEvent" => Some(read(line)?)
+            .filter(|e: &QueryStarted| !e.run_id.is_empty())
+            .map(Event::QueryStarted),
         "QueryProgressEvent" => {
-            let report = serde_json::from_str::<Progress>(line)?.progress.get();
-            let Run { run_id } = serde_json::from_str(report)?;
-            Event::QueryProgress(QueryProgress { run_id, report: report.to_owned() })
+            let Some(report) = read::<Progress>(line)?.progress else { return Ok(None) };
+            let report = report.get().to_owned();
+            let Run { run_id } = serde_json::from_str(&report)?;
+            run_id.map(|run_id| Event::QueryProgress(QueryProgress { run_id, report }))
         }
-        "QueryTerminatedEvent" => Event::QueryTerminated(serde_json::from_str(line)?),
-        _ => return Ok(None),
-    }))
+        "QueryTerminatedEvent" => Some(read(line)?)
+            .filter(|e: &QueryTerminated| !e.run_id.is_empty())
+            .map(Event::QueryTerminated),
+        _ => None,
+    })
 }
 
 /// A server through which clients run queries.
@@ -868,7 +878,7 @@ fn parse_client(server: Server, name: &str, line: &str) -> Result<Option<Event>>
         "OperationClosed" => ClientStep::Closed,
         _ => return Ok(None),
     };
-    Ok(Some(Event::Client(server, step, serde_json::from_str(line)?)))
+    Ok(Some(Event::Client(server, step, read(line)?)))
 }
 
 /// Turns the plan into its graph here, as events are read in parallel.
@@ -876,22 +886,23 @@ fn graph<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Graph>, D:
     Ok(Option::<PlanInfo>::deserialize(deserializer)?.and_then(|plan| Graph::new(&plan)))
 }
 
+/// Reads an event. Like Spark, this ignores text after its JSON.
+fn read<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Result<T> {
+    T::deserialize(&mut serde_json::Deserializer::from_str(line))
+}
+
 /// Reads an event that has a plan.
 fn with_plan<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T> {
-    Ok(deep(line, |json| {
-        let event = T::deserialize(serde_stacker::Deserializer::new(&mut *json))?;
-        json.end()?;
-        Ok(event)
-    })?)
+    Ok(deep(line, |json| T::deserialize(serde_stacker::Deserializer::new(json)))?)
 }
 
 fn parse_sql(name: &str, line: &str) -> Result<Option<Event>> {
     Ok(Some(match name {
         "SQLExecutionStart" => Event::SqlStart(with_plan(line)?),
         "SQLAdaptiveExecutionUpdate" => Event::SqlPlanUpdate(with_plan(line)?),
-        "SQLAdaptiveSQLMetricUpdates" => Event::SqlMetrics(serde_json::from_str(line)?),
-        "SQLExecutionEnd" => Event::SqlEnd(serde_json::from_str(line)?),
-        "DriverAccumUpdates" => Event::DriverUpdates(serde_json::from_str(line)?),
+        "SQLAdaptiveSQLMetricUpdates" => Event::SqlMetrics(read(line)?),
+        "SQLExecutionEnd" => Event::SqlEnd(read(line)?),
+        "DriverAccumUpdates" => Event::DriverUpdates(read(line)?),
         _ => return Ok(None),
     }))
 }
@@ -906,8 +917,7 @@ struct Name {
 pub fn parse(line: &str) -> Result<Option<Event>> {
     let event = parse_known(line)?;
     if event.is_none() {
-        // Like Spark, this ignores text after the event.
-        IgnoredAny::deserialize(&mut serde_json::Deserializer::from_str(line))?;
+        read::<IgnoredAny>(line)?;
     }
     Ok(event)
 }
@@ -917,7 +927,7 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
     const PREFIX: &str = "{\"Event\":\"";
     let name = match line.strip_prefix(PREFIX) {
         Some(rest) => Cow::Borrowed(rest.split('"').next().unwrap_or_default()),
-        None => Cow::Owned(serde_json::from_str::<Name>(line)?.event),
+        None => Cow::Owned(read::<Name>(line)?.event),
     };
     if let Some(name) = name.strip_prefix("org.apache.spark.sql.") {
         const CONNECT: &str = "connect.service.SparkListenerConnect";
@@ -938,35 +948,35 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
     let name = name.strip_prefix("org.apache.spark.scheduler.").unwrap_or(&name);
     let Some(name) = name.strip_prefix("SparkListener") else { return Ok(None) };
     Ok(Some(match name {
-        "TaskStart" => Event::TaskStart(serde_json::from_str(line)?),
-        "TaskEnd" => Event::TaskEnd(serde_json::from_str(line)?),
-        "LogStart" => Event::LogStart(serde_json::from_str(line)?),
-        "ApplicationStart" => Event::AppStart(serde_json::from_str(line)?),
-        "ApplicationEnd" => Event::AppEnd(serde_json::from_str(line)?),
-        "EnvironmentUpdate" => Event::Environment(serde_json::from_str(line)?),
-        "ResourceProfileAdded" => Event::ResourceProfile(serde_json::from_str(line)?),
-        "ExecutorAdded" => Event::ExecutorAdded(serde_json::from_str(line)?),
-        "ExecutorRemoved" => Event::ExecutorRemoved(serde_json::from_str(line)?),
+        "TaskStart" => Event::TaskStart(read(line)?),
+        "TaskEnd" => Event::TaskEnd(read(line)?),
+        "LogStart" => Event::LogStart(read(line)?),
+        "ApplicationStart" => Event::AppStart(read(line)?),
+        "ApplicationEnd" => Event::AppEnd(read(line)?),
+        "EnvironmentUpdate" => Event::Environment(read(line)?),
+        "ResourceProfileAdded" => Event::ResourceProfile(read(line)?),
+        "ExecutorAdded" => Event::ExecutorAdded(read(line)?),
+        "ExecutorRemoved" => Event::ExecutorRemoved(read(line)?),
         "ExecutorBlacklisted" | "ExecutorExcluded" | "NodeBlacklisted" | "NodeExcluded" => {
-            Event::Excluded(serde_json::from_str(line)?, true)
+            Event::Excluded(read(line)?, true)
         }
         "ExecutorUnblacklisted" | "ExecutorUnexcluded" | "NodeUnblacklisted" | "NodeUnexcluded" => {
-            Event::Excluded(serde_json::from_str(line)?, false)
+            Event::Excluded(read(line)?, false)
         }
         "ExecutorBlacklistedForStage"
         | "ExecutorExcludedForStage"
         | "NodeBlacklistedForStage"
-        | "NodeExcludedForStage" => Event::ExcludedForStage(serde_json::from_str(line)?),
-        "BlockManagerAdded" => Event::BlockManagerAdded(serde_json::from_str(line)?),
-        "BlockUpdated" => Event::BlockUpdated(serde_json::from_str(line)?),
-        "UnpersistRDD" => Event::Unpersist(serde_json::from_str(line)?),
-        "MiscellaneousProcessAdded" => Event::ProcessAdded(serde_json::from_str(line)?),
-        "ExecutorMetricsUpdate" => Event::MetricsUpdate(serde_json::from_str(line)?),
-        "StageExecutorMetrics" => Event::StageMetrics(serde_json::from_str(line)?),
-        "JobStart" => Event::JobStart(serde_json::from_str(line)?),
-        "JobEnd" => Event::JobEnd(serde_json::from_str(line)?),
-        "StageSubmitted" => Event::StageSubmitted(serde_json::from_str(line)?),
-        "StageCompleted" => Event::StageCompleted(serde_json::from_str(line)?),
+        | "NodeExcludedForStage" => Event::ExcludedForStage(read(line)?),
+        "BlockManagerAdded" => Event::BlockManagerAdded(read(line)?),
+        "BlockUpdated" => Event::BlockUpdated(read(line)?),
+        "UnpersistRDD" => Event::Unpersist(read(line)?),
+        "MiscellaneousProcessAdded" => Event::ProcessAdded(read(line)?),
+        "ExecutorMetricsUpdate" => Event::MetricsUpdate(read(line)?),
+        "StageExecutorMetrics" => Event::StageMetrics(read(line)?),
+        "JobStart" => Event::JobStart(read(line)?),
+        "JobEnd" => Event::JobEnd(read(line)?),
+        "StageSubmitted" => Event::StageSubmitted(read(line)?),
+        "StageCompleted" => Event::StageCompleted(read(line)?),
         _ => return Ok(None),
     }))
 }

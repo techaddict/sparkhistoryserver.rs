@@ -45,6 +45,11 @@ impl<K: Clone + Eq + Hash + Ord> Kept<K> {
         self.entries.len()
     }
 
+    /// How many entries may be dropped.
+    pub fn droppable(&self) -> usize {
+        self.droppable.len()
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.entries.keys()
     }

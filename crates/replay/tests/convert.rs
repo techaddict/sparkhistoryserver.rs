@@ -2,9 +2,9 @@ mod common;
 use common::*;
 use prost::Message;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, Reader, progress_id};
 use shs_format::proto::{
-    App, Jobs, RddGraph, SharedBlock, Stages, StreamingProgress, StreamingQueries,
+    App, Jobs, RddGraph, SharedBlock, Stages, StreamingProgress, StreamingQueries, StreamingQuery,
 };
 use shs_replay::convert::{Stats, convert};
 use shs_replay::limits::Limits;
@@ -343,6 +343,18 @@ fn streaming(event: &str, fields: &str) -> String {
     format!(r#"{{"Event":"{class}{event}",{fields}}}"#)
 }
 
+fn report_counts(history: &History, query: &StreamingQuery) -> Vec<usize> {
+    let ids: Vec<_> =
+        (0..query.report_blocks).map(|block| progress_id(query.number, block)).collect();
+    let mut counts = vec![0; ids.len()];
+    let count = |at: usize, block: StreamingProgress| {
+        counts[at] = block.reports.len();
+        Ok(())
+    };
+    history.reader.shared(BlockKind::StreamingProgress, &ids, count).unwrap();
+    counts
+}
+
 #[test]
 fn keeps_every_report_of_a_streaming_query() {
     let started = r#""id":"q","runId":"r","name":null,"timestamp":"2026-12-24T19:56:34.683Z""#;
@@ -353,12 +365,41 @@ fn keeps_every_report_of_a_streaming_query() {
     let history = history(&lines);
     let queries: StreamingQueries = history.message(BlockKind::StreamingQueries);
     let query = &queries.queries[0];
-    assert_eq!((query.start_time, query.reports, query.report_blocks), (1_798_142_194_683, 201, 2));
-    for (block, count) in [(0, 200), (1, 1)] {
-        let kind = BlockKind::StreamingProgress;
-        let block: StreamingProgress = history.reader.message(kind, 0, block).unwrap().unwrap();
-        assert_eq!(block.reports.len(), count);
-    }
+    assert_eq!((query.start_time, query.reports), (1_798_142_194_683, 201));
+    assert_eq!(report_counts(&history, query), [200, 1]);
+}
+
+#[test]
+fn a_streaming_query_can_start_again_with_the_same_run_id() {
+    let started = |id: &str, run: &str, second: u32| {
+        let fields = format!(
+            r#""id":"{id}","runId":"{run}","name":"{id}","timestamp":"2026-12-24T19:56:{second}.683Z""#
+        );
+        streaming("QueryStartedEvent", &fields)
+    };
+    let report = streaming("QueryProgressEvent", r#""progress":{"runId":"r","batchId":1}"#);
+    let ended = |run: &str| {
+        streaming("QueryTerminatedEvent", &format!(r#""runId":"{run}","exception":"failed""#))
+    };
+    let lines = [
+        app_start(),
+        started("a", "r", 34),
+        report.clone(),
+        ended("r"),
+        started("other", "s", 34),
+        ended("s"), // drops the first
+        started("b", "r", 35),
+        report,
+        app_end(),
+    ];
+    let history = limited(&lines, Limits { streaming_queries: 1, ..Limits::default() });
+    let queries: StreamingQueries = history.message(BlockKind::StreamingQueries);
+    let query = &queries.queries[0];
+    assert_eq!((query.id.as_str(), query.name.as_deref()), ("b", Some("b")));
+    assert_eq!((query.start_time, query.number), (1_798_142_195_683, 0));
+    assert_eq!((query.active, &query.exception, query.dropped), (true, &None, false));
+    assert_eq!(report_counts(&history, query), [1, 1]);
+    assert!(!queries.queries[1].dropped);
 }
 
 /// Spark 4.4 does not show such a query, but reads on.
@@ -370,4 +411,57 @@ fn reads_past_a_streaming_query_of_spark_2() {
         streaming("QueryTerminatedEvent", r#""id":"q","runId":"r","exception":null"#),
     ];
     assert_eq!(stopped(lines.join("\n")), None);
+}
+
+/// Events of Spark 2.0 have a `queryStatus` and no IDs. Spark 4.4 does not show such a query either.
+#[test]
+fn reads_past_a_streaming_query_of_spark_2_0() {
+    let status =
+        r#""queryStatus":{"name":"q","id":0,"timestamp":1480000000000,"sourceStatuses":[]}"#;
+    let lines = [
+        app_start(),
+        streaming("QueryStartedEvent", status),
+        streaming("QueryProgressEvent", status),
+        streaming("QueryTerminatedEvent", &format!(r#"{status},"exception":null"#)),
+        job_start(0, &[]),
+        job_end(0),
+        app_end(),
+    ];
+    assert_eq!(stopped(lines.join("\n")), None);
+    let jobs: Jobs = history(&lines).message(BlockKind::Jobs);
+    assert_eq!(jobs.jobs[0].status, "SUCCEEDED");
+}
+
+#[test]
+fn a_streaming_query_needs_no_id_but_a_run_id() {
+    let time = r#""timestamp":"2026-12-24T19:56:34.683Z""#;
+    let lines = [
+        app_start(),
+        streaming("QueryStartedEvent", &format!(r#""runId":"r",{time}"#)),
+        streaming("QueryStartedEvent", &format!(r#""id":"q",{time}"#)),
+        streaming("QueryProgressEvent", r#""progress":{"batchId":1}"#),
+        streaming("QueryProgressEvent", r#""progress":null"#),
+        app_end(),
+    ];
+    assert_eq!(stopped(lines.join("\n")), None);
+    let queries: StreamingQueries = history(&lines).message(BlockKind::StreamingQueries);
+    let queries: Vec<_> = queries.queries.iter().map(|q| (&*q.id, &*q.run_id, q.reports)).collect();
+    assert_eq!(queries, [("", "r", 0)]);
+}
+
+/// Spark reads one JSON value from a line, and nothing after it.
+#[test]
+fn ignores_text_after_an_event() {
+    let plan = r#"{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart","executionId":1,"sparkPlanInfo":{"nodeName":"n"},"time":1}"#;
+    let name_last =
+        r#"{"Job ID":1,"Stage IDs":[],"Stage Infos":[],"Event":"SparkListenerJobStart"}"#;
+    let mut lines = vec![app_start(), job_start(0, &[]), job_end(0)];
+    lines.extend([plan.into(), name_last.into(), app_end()]);
+    for text in ["}", " garbage", "\0\0", r#"{"Event":"SparkListenerJobEnd"}"#] {
+        let lines: Vec<_> = lines.iter().map(|line| format!("{line}{text}")).collect();
+        assert_eq!(stopped(lines.join("\n")), None, "{text}");
+        let jobs: Jobs = history(&lines).message(BlockKind::Jobs);
+        assert_eq!(jobs.jobs.len(), 2);
+        assert_eq!(jobs.jobs[0].status, "SUCCEEDED");
+    }
 }

@@ -1,19 +1,21 @@
 //! Structured Streaming, after `StreamingQueryStatusListener` in Spark.
 use super::kept::Kept;
+use super::shared::Shared;
 use crate::events::{QueryProgress, QueryStarted, QueryTerminated};
 use anyhow::Result;
-use shs_format::container::{BlockKind, Writer, pack};
+use prost::Message;
+use shs_format::container::{BlockKind, Writer, pack, progress_id};
 use shs_format::json::days;
 use shs_format::proto::{StreamingProgress, StreamingQueries, StreamingQuery};
 use std::collections::BTreeMap;
 
-/// Reports per block. The page shows the newest ones, so it needs few blocks.
-const BLOCK: usize = 200;
+/// Reports per message. The page shows the newest ones, so it needs few messages.
+const REPORTS: usize = 200;
 
-#[derive(Default)]
 pub struct Streaming {
     /// By run ID. Each has the reports that are not written yet.
     queries: BTreeMap<String, (StreamingQuery, Vec<String>)>,
+    written: Shared,
     kept: Kept<String>,
     ended: i64,
     limit: usize,
@@ -21,53 +23,71 @@ pub struct Streaming {
 
 impl Streaming {
     pub fn new(limit: usize) -> Self {
-        Self { limit, ..Default::default() }
+        Self {
+            queries: BTreeMap::new(),
+            written: Shared::new(BlockKind::StreamingProgress),
+            kept: Kept::default(),
+            ended: 0,
+            limit,
+        }
     }
 
     pub fn started(&mut self, e: QueryStarted) {
         let Some(start_time) = e.timestamp.as_deref().and_then(time) else { return };
-        let query = StreamingQuery {
-            run_id: e.run_id.clone(),
+        self.kept.save(&e.run_id, None);
+        let number = self.queries.len() as u32;
+        let (query, _) = self
+            .queries
+            .entry(e.run_id.clone())
+            .or_insert_with(|| (StreamingQuery { number, ..Default::default() }, Vec::new()));
+        // A query can start again with the same run ID. It keeps its number and its reports.
+        *query = StreamingQuery {
+            run_id: e.run_id,
             id: e.id,
             name: e.name,
             start_time,
             active: true,
-            number: self.queries.len() as u32,
-            ..Default::default()
+            exception: None,
+            dropped: false,
+            ..std::mem::take(query)
         };
-        self.kept.save(&e.run_id, None);
-        self.queries.entry(e.run_id).or_insert((query, Vec::new()));
     }
 
     pub fn progress(&mut self, e: QueryProgress, writer: &mut Writer) -> Result<()> {
         let Some((query, reports)) = self.queries.get_mut(&e.run_id) else { return Ok(()) };
         query.reports += 1;
         reports.push(e.report);
-        if reports.len() == BLOCK { write(query, reports, writer) } else { Ok(()) }
+        if reports.len() == REPORTS {
+            write(query, reports, &mut self.written, writer)
+        } else {
+            Ok(())
+        }
     }
 
-    pub fn terminated(&mut self, e: QueryTerminated) {
-        let Some((query, _)) = self.queries.get_mut(&e.run_id) else { return };
+    pub fn terminated(&mut self, e: QueryTerminated, writer: &mut Writer) -> Result<()> {
+        let Some((query, reports)) = self.queries.get_mut(&e.run_id) else { return Ok(()) };
+        write(query, reports, &mut self.written, writer)?;
         if !self.kept.contains(&e.run_id) {
-            return;
+            return Ok(());
         }
         query.active = false;
         query.exception = e.exception;
         self.ended += 1;
         // Spark takes the time of the replay as the end, so those that ended first go first.
         self.kept.save(&e.run_id, Some(self.ended));
-        let ended = self.queries.values().filter(|(query, _)| !query.active && !query.dropped);
-        for dropped in self.kept.drop_oldest(ended.count().saturating_sub(self.limit)) {
+        for dropped in self.kept.drop_oldest(self.kept.droppable().saturating_sub(self.limit)) {
             if let Some((query, _)) = self.queries.get_mut(&dropped) {
                 query.dropped = true;
             }
         }
+        Ok(())
     }
 
     pub fn finish(mut self, writer: &mut Writer) -> Result<()> {
         for (query, reports) in self.queries.values_mut() {
-            write(query, reports, writer)?;
+            write(query, reports, &mut self.written, writer)?;
         }
+        self.written.write(writer)?;
         let queries = self.queries.into_values().map(|(query, _)| query).collect::<Vec<_>>();
         match queries.is_empty() {
             true => Ok(()),
@@ -78,14 +98,19 @@ impl Streaming {
     }
 }
 
-fn write(query: &mut StreamingQuery, reports: &mut Vec<String>, writer: &mut Writer) -> Result<()> {
+fn write(
+    query: &mut StreamingQuery,
+    reports: &mut Vec<String>,
+    written: &mut Shared,
+    writer: &mut Writer,
+) -> Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
     let progress = StreamingProgress { reports: std::mem::take(reports) };
-    let (number, block) = (query.number.into(), query.report_blocks.into());
+    let id = progress_id(query.number, query.report_blocks);
     query.report_blocks += 1;
-    writer.add(BlockKind::StreamingProgress, number, block, &pack(&progress)?)
+    written.add(id, progress.encode_to_vec(), writer)
 }
 
 /// Reads `2026-12-24T19:56:34.683Z`, the only form that Spark reads here.

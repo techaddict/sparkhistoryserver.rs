@@ -37,10 +37,15 @@ pub enum BlockKind {
     /// Key: stage ID. Several share a block, which is a `SharedBlock`.
     RddGraph = 12,
     StreamingQueries = 13,
-    /// Keys: query number and block number.
+    /// Key: `progress_id`. Several share a block, which is a `SharedBlock`.
     StreamingProgress = 14,
     /// Key: 0 for Spark Connect, 1 for the Thrift server.
     Clients = 15,
+}
+
+/// The key of one `StreamingProgress` of a streaming query.
+pub fn progress_id(query: u32, block: u32) -> i64 {
+    i64::from(query) << 32 | i64::from(block)
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.

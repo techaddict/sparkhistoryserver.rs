@@ -197,7 +197,7 @@ impl State {
             Event::DriverUpdates(e) => self.sql.driver_updates(e),
             Event::QueryStarted(e) => self.streaming.started(e),
             Event::QueryProgress(e) => self.streaming.progress(e, &mut self.writer)?,
-            Event::QueryTerminated(e) => self.streaming.terminated(e),
+            Event::QueryTerminated(e) => self.streaming.terminated(e, &mut self.writer)?,
             Event::Client(Server::Connect, step, e) => self.connect.apply(step, *e),
             Event::Client(Server::Thrift, step, e) => self.thrift.apply(step, *e),
         }

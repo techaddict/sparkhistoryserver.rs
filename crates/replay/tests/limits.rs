@@ -1,20 +1,9 @@
 mod common;
 use common::*;
 use shs_format::columns::{DROPPED, TASK_ID};
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::BlockKind;
 use shs_format::proto::{App, Executors, Jobs, StageDetail, Stages};
-use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
-use shs_replay::log::EventLog;
-
-fn limited(lines: &[String], limits: Limits) -> History {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("app-1");
-    std::fs::write(&log, lines.join("\n")).unwrap();
-    convert(&EventLog::find(&log).unwrap(), &dir.path().join("out"), &limits).unwrap();
-    let reader = Reader::open(&dir.path().join("out")).unwrap();
-    History::new(dir, reader)
-}
 
 #[test]
 fn reads_the_limits_from_sparks_settings() {

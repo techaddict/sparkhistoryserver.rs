@@ -504,7 +504,7 @@ message StreamingQuery {
   int64 start_time = 4;
   bool active = 5;
   optional string exception = 6;
-  // The first key of the blocks with its reports, how many blocks there are, and how many reports.
+  // Its number in the keys of its reports, how many `StreamingProgress` it has, and how many reports.
   uint32 number = 7;
   uint32 report_blocks = 8;
   uint32 reports = 9;
