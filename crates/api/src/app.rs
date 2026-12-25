@@ -10,10 +10,10 @@ use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
 use shs_format::proto::{
     App, Environment, ExecutorSummary, Executors, Jobs, Rdds, ResourceProfileInfo,
-    ResourceProfiles, RuntimeInfo, StageData, StageDetail, StageId, Stages,
+    ResourceProfiles, RuntimeInfo, StageData, StageDetail, Stages,
 };
 use shs_format::tasks::TaskBlock;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -24,23 +24,24 @@ const DRIVER: &str = "driver";
 pub struct OpenApp {
     pub info: App,
     reader: Reader,
+    /// Stages whose tasks Spark dropped. It can still save such a stage once more.
+    dropped_tasks: HashSet<(i32, i32)>,
 }
 
 impl OpenApp {
     pub fn open(dir: &Path) -> Result<Self> {
         let reader = Reader::open(dir)?;
         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
-        Ok(Self { info, reader })
+        let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
+        let dropped = stages.dropped_tasks.iter().map(|stage| (stage.stage_id, stage.attempt_id));
+        Ok(Self { info, reader, dropped_tasks: dropped.collect() })
     }
 
     pub fn stages(&self) -> Result<Vec<StageData>> {
-        let mut stages = self.all_stages()?.stages;
+        let all: Stages = self.reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
+        let mut stages = all.stages;
         stages.retain(|stage| !stage.dropped);
         Ok(stages)
-    }
-
-    fn all_stages(&self) -> Result<Stages> {
-        Ok(self.reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default())
     }
 
     pub fn stage_detail(&self, stage: i32, attempt: i32) -> Result<StageDetail> {
@@ -49,9 +50,7 @@ impl OpenApp {
     }
 
     pub fn task_block(&self, stage: i32, attempt: i32) -> Result<Option<TaskBlock>> {
-        // Spark can drop a stage's tasks and still save the stage once more.
-        let dropped = self.all_stages()?.dropped_tasks;
-        if dropped.contains(&StageId { stage_id: stage, attempt_id: attempt }) {
+        if self.dropped_tasks.contains(&(stage, attempt)) {
             return Ok(None);
         }
         let bytes = self.reader.read(BlockKind::Tasks, stage as u64, attempt as u64)?;
@@ -166,7 +165,7 @@ fn executors(app: &OpenApp, active_only: bool) -> Reply {
 
 /// The driver's time is the application's, and its garbage collection comes from its peaks.
 fn show_app_as_driver(app: &App, driver: &mut ExecutorSummary) {
-    driver.total_duration = match app.end_time {
+    driver.total_duration = match app.unlisted_end_time.unwrap_or(app.end_time) {
         0 => driver.total_duration,
         end if end < 0 || app.end_not_replayed => crate::now() - app.start_time,
         end => end - app.start_time,

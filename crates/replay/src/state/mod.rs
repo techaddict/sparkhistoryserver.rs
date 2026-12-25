@@ -8,7 +8,9 @@ mod tasks;
 
 use crate::events::*;
 use crate::limits::{Limits, number_to_remove};
+use crate::log::EventLog;
 use crate::metrics::ExecutorMetrics;
+use crate::scala_order::ConcurrentKeys;
 use anyhow::{Context, Result, ensure};
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
@@ -33,6 +35,7 @@ pub struct State {
     app: Option<App>,
     spark_version: String,
     log_modified: i64,
+    log_completed: bool,
     environment: Option<Environment>,
     profiles: BTreeMap<i32, ResourceProfileInfo>,
     cpus_per_task: f64,
@@ -41,6 +44,8 @@ pub struct State {
     running_jobs: BTreeSet<i32>,
     /// Stages that have not ended, or still have tasks running.
     stages: BTreeMap<StageKey, Stage>,
+    /// The keys of `stages`, in the order in which Spark goes through them.
+    stage_order: ConcurrentKeys,
     ended_stages: BTreeMap<StageKey, StageData>,
     executors: BTreeMap<String, Executor>,
     /// Removed executors that can still get metrics from a stage.
@@ -54,24 +59,25 @@ pub struct State {
     kept_jobs: Kept<i32>,
     kept_stages: Kept<StageKey>,
     kept_executors: Kept<String>,
-    /// Stages dropped after their detail block was written.
+    /// Stages dropped after a detail block was written for them.
     dropped_details: HashSet<StageKey>,
 }
 
 impl State {
-    /// `log_modified` is when the event log last changed.
-    pub fn new(writer: Writer, log_modified: i64, limits: Limits) -> Self {
+    pub fn new(writer: Writer, log: &EventLog, limits: Limits) -> Self {
         Self {
             writer,
             app: None,
             spark_version: String::new(),
-            log_modified,
+            log_modified: log.modified,
+            log_completed: log.completed,
             environment: None,
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
             jobs: BTreeMap::new(),
             running_jobs: BTreeSet::new(),
             stages: BTreeMap::new(),
+            stage_order: ConcurrentKeys::default(),
             ended_stages: BTreeMap::new(),
             executors: BTreeMap::new(),
             dead_executors: BTreeMap::new(),
@@ -139,12 +145,18 @@ impl State {
         if let (Some(logs), Some(driver)) = (e.driver_logs, self.executors.get_mut(DRIVER)) {
             driver.info.executor_logs = logs;
             driver.info.attributes = e.driver_attributes.unwrap_or_default();
+            self.executor_saved(DRIVER, true);
         }
         Ok(())
     }
 
     fn app_end(&mut self, e: AppEnd) {
         let Some(app) = &mut self.app else { return };
+        // For its list, Spark reads a log in progress only up to the start and the environment.
+        if !self.log_completed && self.environment.is_some() {
+            app.unlisted_end_time = Some(e.time);
+            return;
+        }
         app.end_time = e.time;
         app.duration = e.time - app.start_time;
         app.completed = true;
@@ -407,6 +419,7 @@ impl State {
             }
             std::collections::btree_map::Entry::Vacant(entry) => {
                 self.kept_stages.start_over(&key);
+                self.stage_order.insert(key);
                 entry.insert(Stage::new(info))
             }
         }
@@ -432,9 +445,11 @@ impl State {
             let count = number_to_remove(self.kept_stages.len(), self.limits.stages);
             for dropped in self.kept_stages.drop_oldest(count) {
                 self.tasks.drop_all(dropped);
-                match self.stages.get_mut(&dropped) {
-                    Some(stage) => stage.drop_executors(),
-                    None => drop(self.dropped_details.insert(dropped)),
+                if let Some(stage) = self.stages.get_mut(&dropped) {
+                    stage.drop_executors();
+                }
+                if self.ended_stages.contains_key(&dropped) {
+                    self.dropped_details.insert(dropped);
                 }
             }
         }
@@ -451,6 +466,8 @@ impl State {
                 skipped.push(*key);
             }
         }
+        // Each save can drop stages, so the order decides which are left.
+        self.stage_order.sort(&mut skipped);
         job.ended(e.result.result == "JobSucceeded", e.time);
         for key in skipped {
             self.stage_saved(key, true);
@@ -548,11 +565,17 @@ impl State {
             executor.task_ended(&e);
             idle = (executor.info.active_tasks == 0).then(|| e.info.executor.clone());
         }
+        let last_executor = over.then(|| e.info.executor.clone());
         if had_start {
             self.tasks.end(e);
         }
-        if over {
+        if let Some(id) = last_executor {
             self.stage_saved(key, true);
+            // Spark saves the executor's part after the stage, so it is there even if the stage was
+            // just dropped.
+            if let Some(stage) = self.stages.get_mut(&key) {
+                stage.save_idle_executor(&id);
+            }
             saved_jobs.into_iter().for_each(|id| self.job_saved(id, false));
         }
         self.limit_tasks(key);
@@ -577,14 +600,19 @@ impl State {
     /// Moves a stage to the ended ones and writes the parts that only its own page needs.
     fn end_stage(&mut self, key: StageKey) -> Result<()> {
         let Some(stage) = self.stages.remove(&key) else { return Ok(()) };
+        self.stage_order.remove(key);
         let (data, mut detail) = stage.finish();
         self.ended_stages.insert(key, data);
         let (a, b) = block_key(key);
         // When two jobs share a stage, Spark can start the stage over after it ended. It then
-        // shows the new stage, with the executors of both.
+        // shows the new stage, with the executors of both. Dropping a stage removes its executors,
+        // but not its speculation summary.
         let dropped = self.dropped_details.remove(&key);
-        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)?.filter(|_| !dropped) {
+        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)? {
             let mut old: StageDetail = unpack(&old)?;
+            if dropped {
+                old.executors.clear();
+            }
             old.executors.append(&mut detail.executors);
             old.speculation = detail.speculation.or(old.speculation);
             detail = old;

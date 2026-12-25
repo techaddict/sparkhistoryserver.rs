@@ -39,7 +39,7 @@ struct Chunk {
 
 /// A reader, the parsers and this thread each work ahead of the next, a few chunks at most.
 pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats> {
-    let mut state = State::new(Writer::create(out_dir)?, log.modified, limits.clone());
+    let mut state = State::new(Writer::create(out_dir)?, log, limits.clone());
     let mut stats = Stats::default();
     let threads = rayon::current_num_threads();
     let (send_chunk, chunks) = sync_channel::<Result<Chunk>>(threads);

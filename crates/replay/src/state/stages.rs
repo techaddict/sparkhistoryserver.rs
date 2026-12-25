@@ -355,6 +355,12 @@ impl Stage {
         self.executors.values_mut().for_each(|executor| executor.saved = None);
     }
 
+    pub fn save_idle_executor(&mut self, id: &str) {
+        if self.active_by_executor.get(id) == Some(&0) {
+            self.executor(id).save();
+        }
+    }
+
     /// For stages still open at the end of the log.
     pub fn save_executors(&mut self) {
         self.executors.values_mut().for_each(StageExecutor::save);

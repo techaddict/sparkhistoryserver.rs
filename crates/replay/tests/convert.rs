@@ -170,6 +170,30 @@ fn a_stopped_replay_still_gives_the_end_of_the_application() {
     }
 }
 
+/// For its list, Spark stops reading a log in progress once it has the start and the environment.
+#[test]
+fn a_log_in_progress_is_listed_as_running_although_the_application_ended() {
+    let environment = r#"{"Event":"SparkListenerEnvironmentUpdate","JVM Information":{},"Spark Properties":{},"System Properties":{},"Classpath Entries":{}}"#;
+    let (start, end) = (app_start(), app_end().replace('}', r#","ExitCode":3}"#));
+    let usual = [&start[..], environment, &end].join("\n");
+    let late = [&start[..], &end, environment].join("\n");
+    for (status, text, listed) in [
+        ("appstatus_app", &usual, true),
+        ("appstatus_app.inprogress", &usual, false),
+        ("appstatus_app.inprogress", &late, true),
+    ] {
+        let dir = rolling(status, &[text]);
+        convert_rolling(&dir).unwrap();
+        let reader = Reader::open(&dir.path().join("out")).unwrap();
+        let app: App = reader.message(BlockKind::App, 0, 0).unwrap().unwrap();
+        let found = (app.completed, app.end_time, app.duration, app.exit_code);
+        let expected = if listed { (true, 40, 39, Some(3)) } else { (false, -1, 0, None) };
+        assert_eq!(found, expected, "{status} {text}");
+        assert_eq!(app.unlisted_end_time, (!listed).then_some(40));
+        assert_eq!(app.last_updated == app.log_modified, listed);
+    }
+}
+
 #[test]
 fn an_ignored_event_must_be_json_too() {
     for name in ["SparkListenerTaskGettingResult", "org.example.New"] {

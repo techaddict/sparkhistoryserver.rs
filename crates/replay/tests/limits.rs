@@ -2,7 +2,7 @@ mod common;
 use common::*;
 use shs_format::columns::{DROPPED, TASK_ID};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, Executors, Jobs, Stages};
+use shs_format::proto::{App, Executors, Jobs, StageDetail, Stages};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -99,4 +99,70 @@ fn saving_a_dropped_entry_again_drops_nothing() {
     let history = limited(&lines, Limits { dead_executors: 1, ..Limits::default() });
     let executors: Executors = history.message(BlockKind::Executors);
     assert!(executors.executors.iter().all(|executor| !executor.dropped));
+}
+
+/// Spark saves the driver when the application starts with links to its logs. It is then one of the
+/// saved executors, but still active, so that one removed executor is not over the limit.
+#[test]
+fn a_driver_with_logs_is_a_saved_executor() {
+    let start = |more: &str| app_start().replace(r#""User":"u""#, &format!(r#""User":"u"{more}"#));
+    let kept = |start: String| {
+        let mut lines = vec![block_manager_added("driver", 0), start];
+        for id in ["1", "2"] {
+            lines.push(executor_added(id));
+            lines.push(format!(
+                r#"{{"Event":"SparkListenerExecutorRemoved","Timestamp":9,"Executor ID":"{id}","Removed Reason":"idle"}}"#
+            ));
+        }
+        let history = limited(&lines, Limits { dead_executors: 1, ..Limits::default() });
+        let executors: Executors = history.message(BlockKind::Executors);
+        let kept = executors.executors.into_iter().filter(|executor| !executor.dropped);
+        kept.map(|executor| executor.id).collect::<Vec<_>>()
+    };
+    assert_eq!(kept(start("")), ["1", "2", "driver"]);
+    assert_eq!(kept(start(r#","Driver Logs":{"stdout":"http://x"}"#)), ["2", "driver"]);
+}
+
+/// Two of the 22 stages are dropped when the 21st is saved: those with the lowest IDs among the
+/// saved ones. Stage 51 is saved last. Spark's listener drops the same two.
+#[test]
+fn skipped_stages_are_saved_in_the_order_of_sparks_map() {
+    let ids: Vec<u32> = (50..72).collect();
+    let lines = [app_start(), job_start(0, &ids), job_end(0)];
+    let history = limited(&lines, Limits { stages: 20, ..Limits::default() });
+    let stages: Stages = history.message(BlockKind::Stages);
+    let dropped = stages.stages.iter().filter(|stage| stage.dropped).map(|stage| stage.stage_id);
+    assert_eq!(dropped.collect::<Vec<_>>(), [50, 52]);
+}
+
+/// The executors and the number of speculative tasks of stage 0, which a later job shares.
+fn shared_stage(lines: &[String]) -> (Vec<String>, i32) {
+    let history = limited(lines, Limits { stages: 1, ..Limits::default() });
+    let detail: StageDetail =
+        history.reader.message(BlockKind::StageDetail, 0, 0).unwrap().unwrap();
+    let tasks = detail.speculation.map_or(0, |speculation| speculation.num_tasks);
+    (detail.executors.into_keys().collect(), tasks)
+}
+
+/// Spark deletes a dropped stage's executors, but not its speculation summary. The stage can be
+/// dropped before or after another job starts it over.
+#[test]
+fn a_dropped_stage_comes_back_without_its_old_executors() {
+    let speculative =
+        |line: String| line.replace(r#""Speculative":false"#, r#""Speculative":true"#);
+    let mut lines = vec![app_start(), job_start(0, &[0]), stage_start(0, "")];
+    lines.extend([speculative(task_start(0, 0)), speculative(task_end(0, 0)), stage_end(0)]);
+    let other = [stage_start(1, ""), stage_end(1)]; // one stage too many, so stage 0 goes
+    let again = [job_start(1, &[0])];
+    assert_eq!(shared_stage(&[&lines[..], &again].concat()), (vec!["1".to_owned()], 1));
+    assert_eq!(shared_stage(&[&lines[..], &other, &again].concat()), (vec![], 1));
+    assert_eq!(shared_stage(&[&lines[..], &again, &other].concat()), (vec![], 1));
+}
+
+/// Spark saves the executor of the last task after the stage, and so after it dropped the stage.
+#[test]
+fn the_last_executor_of_a_dropped_stage_stays() {
+    let mut lines = vec![app_start(), stage_start(0, ""), task_start(0, 0), stage_end(0)];
+    lines.extend([stage_start(1, ""), stage_end(1), task_end(0, 0), job_start(1, &[0])]);
+    assert_eq!(shared_stage(&lines).0, ["1"]);
 }

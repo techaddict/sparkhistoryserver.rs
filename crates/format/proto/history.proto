@@ -63,6 +63,8 @@ message App {
   optional int32 exit_code = 11;
   // The replay stopped before the application's end, which only the application list has.
   bool end_not_replayed = 16;
+  // The end of an application that the list shows as running, because its log is still in progress.
+  optional int64 unlisted_end_time = 17;
   // When the event log last changed.
   int64 log_modified = 12;
   // The limits by which entries are marked as dropped, by the name of Spark's setting.
