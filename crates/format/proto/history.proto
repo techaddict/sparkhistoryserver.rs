@@ -385,6 +385,14 @@ message TaskResourceRequest {
   double amount = 2;
 }
 
+// ---- Small messages of one kind ----
+
+// They share a block to save space.
+message SharedBlock {
+  // Encoded messages by ID, so that reading one does not decode the others.
+  map<int64, bytes> messages = 1;
+}
+
 // ---- SQL ----
 
 message SqlExecutions {
@@ -424,6 +432,12 @@ message SqlDetail {
   // Whether the metrics were added up, even if there are none.
   bool has_metrics = 7;
   bool has_graph = 8;
+  // The metrics that the nodes above don't have, such as those of an earlier plan, by type.
+  map<string, MetricIds> other_metrics = 9;
+}
+
+message MetricIds {
+  repeated int64 accumulator_ids = 1;
 }
 
 message PlanNode {
@@ -448,12 +462,6 @@ message GraphEdge {
 }
 
 // ---- The graph of a stage's RDDs ----
-
-// Graphs of several stages, which share one block to save space.
-message RddGraphs {
-  // Encoded `RddGraph`s by stage ID, so that reading one does not decode the others.
-  map<int32, bytes> graphs = 1;
-}
 
 message RddGraph {
   repeated GraphEdge edges = 1;

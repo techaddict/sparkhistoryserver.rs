@@ -2,8 +2,9 @@
 use crate::events::PlanInfo;
 use shs_format::proto::{GraphEdge, PlanMetric, PlanNode, SqlDetail};
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Graph {
     /// Children of a cluster are in the cluster.
     pub nodes: Vec<PlanNode>,
@@ -14,6 +15,7 @@ impl Graph {
     /// `None` for a plan that Spark can't draw, because a node lacks the child it must have.
     pub fn new(plan: &PlanInfo) -> Option<Self> {
         let mut builder = Builder::default();
+        builder.hash(plan);
         builder.add(plan, None, None)?;
         Some(builder.graph)
     }
@@ -25,8 +27,14 @@ impl Graph {
     }
 
     /// Every node, with a cluster after its children.
-    pub fn all_nodes(&self) -> impl Iterator<Item = &PlanNode> {
+    fn all_nodes(&self) -> impl Iterator<Item = &PlanNode> {
         self.nodes.iter().flat_map(|node| node.children.iter().chain([node]))
+    }
+
+    /// The type of each metric, by accumulator ID.
+    pub fn types(&self) -> impl Iterator<Item = (i64, &str)> {
+        let metrics = self.all_nodes().flat_map(|node| &node.metrics);
+        metrics.map(|metric| (metric.accumulator_id, metric.metric_type.as_str()))
     }
 }
 
@@ -34,32 +42,57 @@ impl Graph {
 struct Builder<'a> {
     graph: Graph,
     next_id: i64,
+    /// Of every node of the plan, with all below it. Large plans have thousands of nodes that only
+    /// differ further down, so comparing them one by one takes too long.
+    hashes: HashMap<*const PlanInfo, u64>,
     /// The nodes that a later part of the plan can use again, by their plan. Plans that look the
     /// same are the same.
     reusable: HashMap<Same<'a>, i64>,
 }
 
-/// Compares plans as Spark does: by name, text and children.
-struct Same<'a>(&'a PlanInfo);
+struct Same<'a> {
+    plan: &'a PlanInfo,
+    hash: u64,
+}
 
 impl PartialEq for Same<'_> {
     fn eq(&self, other: &Self) -> bool {
-        self.0.name == other.0.name
-            && self.0.text == other.0.text
-            && self.0.children.len() == other.0.children.len()
-            && self.0.children.iter().zip(&other.0.children).all(|(a, b)| Same(a) == Same(b))
+        self.hash == other.hash && same(self.plan, other.plan)
     }
 }
 
 impl Eq for Same<'_> {}
 
-impl std::hash::Hash for Same<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.text.hash(state);
+impl Hash for Same<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.hash.hash(state);
     }
 }
 
+/// Compares plans as Spark does: by name, text and children.
+fn same(a: &PlanInfo, b: &PlanInfo) -> bool {
+    a.name == b.name
+        && a.text == b.text
+        && a.children.len() == b.children.len()
+        && a.children.iter().zip(&b.children).all(|(a, b)| same(a, b))
+}
+
 impl<'a> Builder<'a> {
+    fn hash(&mut self, plan: &PlanInfo) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        (&plan.name, &plan.text).hash(&mut hasher);
+        for child in &plan.children {
+            self.hash(child).hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        self.hashes.insert(plan, hash);
+        hash
+    }
+
+    fn same(&self, plan: &'a PlanInfo) -> Same<'a> {
+        Same { plan, hash: self.hashes[&std::ptr::from_ref(plan)] }
+    }
+
     /// `parent` is a node ID, and `cluster` a position in the graph's nodes.
     fn add(
         &mut self,
@@ -69,7 +102,7 @@ impl<'a> Builder<'a> {
     ) -> Option<()> {
         let name = plan.name.as_deref()?;
         let child = plan.children.first();
-        let known = |plan| self.reusable.get(&Same(plan)).copied();
+        let known = |plan| self.reusable.get(&self.same(plan)).copied();
         match name {
             _ if name.starts_with("WholeStageCodegen") => {
                 let node = self.node(plan);
@@ -101,7 +134,7 @@ impl<'a> Builder<'a> {
                     None => self.graph.nodes.push(node),
                 }
                 if name.contains("Exchange") || name == "Subquery" {
-                    self.reusable.insert(Same(plan), id);
+                    self.reusable.insert(self.same(plan), id);
                 }
                 if let Some(parent) = parent {
                     self.edge(id, parent);

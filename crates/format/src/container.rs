@@ -1,5 +1,5 @@
 //! File layout: MAGIC, version, blocks, index, index length, index checksum, MAGIC.
-use crate::proto::{BlockRef, Index};
+use crate::proto::{BlockRef, Index, SharedBlock};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::cell::RefCell;
@@ -32,9 +32,9 @@ pub enum BlockKind {
     ResourceProfiles = 8,
     Rdds = 9,
     SqlExecutions = 10,
-    /// Key: execution ID.
+    /// Key: execution ID. Several share a block, which is a `SharedBlock`.
     SqlDetail = 11,
-    /// Key: stage ID. Several stages share a block, which is an `RddGraphs`.
+    /// Key: stage ID. Several share a block, which is a `SharedBlock`.
     RddGraph = 12,
 }
 
@@ -194,6 +194,29 @@ impl Reader {
         key_b: u64,
     ) -> Result<Option<M>> {
         self.read(kind, key_a, key_b)?.map(|bytes| unpack(&bytes)).transpose()
+    }
+
+    /// Reads messages that are in shared blocks, and each block only once. Calls `each` with the
+    /// position of the ID and its message, in the order of the file.
+    pub fn shared<M: Message + Default>(
+        &self,
+        kind: BlockKind,
+        ids: &[i64],
+        mut each: impl FnMut(usize, M) -> Result<()>,
+    ) -> Result<()> {
+        let mut places: Vec<_> = (ids.iter().enumerate())
+            .filter_map(|(at, id)| Some((self.blocks.get(&(kind as u32, *id as u64, 0))?, at)))
+            .collect();
+        places.sort_unstable_by_key(|(block, at)| (block.offset, *at));
+        for places in places.chunk_by(|a, b| a.0.offset == b.0.offset) {
+            let block: SharedBlock =
+                self.message(kind, ids[places[0].1] as u64, 0)?.unwrap_or_default();
+            for (_, at) in places {
+                let bytes = block.messages.get(&ids[*at]).context("a shared block lacks an ID")?;
+                each(*at, M::decode(&bytes[..])?)?;
+            }
+        }
+        Ok(())
     }
 }
 

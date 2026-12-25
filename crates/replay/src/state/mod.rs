@@ -2,8 +2,9 @@
 //! it saves most things only when they end, and those still open once more at the end of the log.
 mod executors;
 mod kept;
-mod plan;
+pub(crate) mod plan;
 mod rdd_graph;
+mod shared;
 mod sql;
 mod stages;
 mod storage;
@@ -149,9 +150,10 @@ impl State {
             Event::StageMetrics(e) => {
                 self.executor_metrics((e.stage, e.attempt), &e.executor, &e.metrics, true);
             }
-            Event::JobStart(e) => {
-                self.sql.job_started(&e, &mut self.writer)?;
-                self.job_start(e)?;
+            Event::JobStart(mut e) => {
+                let stages = e.take_stages();
+                self.sql.job_started(&e, &stages, &mut self.writer)?;
+                self.job_start(&e, stages)?;
             }
             Event::JobEnd(e) => {
                 self.sql.job_ended(&e, &mut self.writer)?;
@@ -456,17 +458,8 @@ impl State {
 
     // ---- Jobs, stages and tasks ----
 
-    fn job_start(&mut self, mut e: JobStart) -> Result<()> {
-        let stages = e.stages.take().unwrap_or_else(|| {
-            let unknown = |id: &i32| StageInfo {
-                id: *id,
-                name: "unknown".into(),
-                details: Some("unknown".into()),
-                ..Default::default()
-            };
-            e.stage_ids.iter().map(unknown).collect()
-        });
-        self.jobs.insert(e.id, Job::new(&e, &stages));
+    fn job_start(&mut self, e: &JobStart, stages: Vec<StageInfo>) -> Result<()> {
+        self.jobs.insert(e.id, Job::new(e, &stages));
         self.running_jobs.insert(e.id);
         for info in stages {
             self.graphs.add(&info, &mut self.writer)?;

@@ -2,9 +2,11 @@
 use crate::accumulables::Accumulables;
 use crate::metrics::{ExecutorMetrics, Metrics};
 use crate::reason::Reason;
+use crate::state::plan::Graph;
 use anyhow::Result;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::de::StrRead;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -351,11 +353,24 @@ pub struct JobStart {
     #[serde(rename = "Submission Time")]
     pub time: Option<i64>,
     #[serde(rename = "Stage IDs")]
-    pub stage_ids: Vec<i32>,
+    stage_ids: Vec<i32>,
     #[serde(rename = "Stage Infos")]
-    pub stages: Option<Vec<StageInfo>>,
+    stages: Option<Vec<StageInfo>>,
     #[serde(rename = "Properties")]
     pub properties: Option<Properties>,
+}
+
+impl JobStart {
+    /// Before Spark 1.2, logs had only the IDs of the stages. Otherwise Spark does not use those.
+    pub fn take_stages(&mut self) -> Vec<StageInfo> {
+        let unknown = |id: &i32| StageInfo {
+            id: *id,
+            name: "unknown".into(),
+            details: Some("unknown".into()),
+            ..Default::default()
+        };
+        self.stages.take().unwrap_or_else(|| self.stage_ids.iter().map(unknown).collect())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -448,8 +463,54 @@ pub struct Scope {
     pub name: String,
 }
 
-/// Spark's JSON parser allows no more levels.
-const MAX_SCOPES: usize = 1000;
+/// Spark's JSON parser allows no more levels, and ours needs a limit too: code that goes through a
+/// plan could run out of stack.
+const MAX_LEVELS: usize = 1000;
+
+/// Reads the JSON at the start of `text`, which can have more levels than the parser allows by
+/// default.
+fn deep<'a, T>(
+    text: &'a str,
+    read: impl FnOnce(&mut serde_json::Deserializer<StrRead<'a>>) -> serde_json::Result<T>,
+) -> serde_json::Result<T> {
+    check_levels(text.as_bytes())?;
+    let mut json = serde_json::Deserializer::from_str(text);
+    json.disable_recursion_limit();
+    read(&mut json)
+}
+
+/// Fails if the JSON at the start of `text` has too many levels. The rest is left to the parser.
+fn check_levels(text: &[u8]) -> serde_json::Result<()> {
+    let (mut levels, mut at) = (0, 0);
+    while let Some(byte) = text.get(at) {
+        at += 1;
+        match byte {
+            b'"' => {
+                while let Some(skip) = text[at..].iter().position(|b| matches!(b, b'"' | b'\\')) {
+                    at += skip + 1;
+                    if text[at - 1] == b'"' {
+                        break;
+                    }
+                    at = text.len().min(at + 1);
+                }
+            }
+            b'{' | b'[' => {
+                levels += 1;
+                if levels > MAX_LEVELS {
+                    return Err(serde::de::Error::custom("too many levels"));
+                }
+            }
+            b'}' | b']' => {
+                levels = levels.saturating_sub(1);
+                if levels == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(field_identifier, rename_all = "lowercase")]
@@ -489,9 +550,6 @@ impl<'de> Visitor<'de> for Scopes<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let position = self.0.len();
-        if position == MAX_SCOPES {
-            return Err(serde::de::Error::custom("too many nested scopes"));
-        }
         self.0.push(Scope::default());
         while let Some(field) = map.next_key()? {
             match field {
@@ -514,15 +572,11 @@ impl<'de> Visitor<'de> for Scopes<'_> {
     }
 }
 
-/// The log has the scopes as text with JSON in it. They can have more levels than the parser allows
-/// by default.
+/// The log has the scopes as text with JSON in it. Like Spark, this ignores text after the JSON.
 fn scopes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Scope>, D::Error> {
     let mut scopes = Vec::new();
     if let Some(text) = Option::<Cow<str>>::deserialize(deserializer)? {
-        let mut json = serde_json::Deserializer::from_str(&text);
-        json.disable_recursion_limit();
-        (Scopes(&mut scopes).deserialize(serde_stacker::Deserializer::new(&mut json)))
-            .and_then(|()| json.end())
+        deep(&text, |json| Scopes(&mut scopes).deserialize(serde_stacker::Deserializer::new(json)))
             .map_err(serde::de::Error::custom)?;
     }
     Ok(scopes)
@@ -619,8 +673,9 @@ pub struct SqlStart {
     pub details: Option<String>,
     #[serde(rename = "physicalPlanDescription")]
     pub plan_description: Option<String>,
-    #[serde(rename = "sparkPlanInfo", deserialize_with = "or_default")]
-    pub plan: PlanInfo,
+    /// `None` for a plan that Spark can't draw.
+    #[serde(rename = "sparkPlanInfo", deserialize_with = "graph")]
+    pub graph: Option<Graph>,
     #[serde(deserialize_with = "or_default")]
     pub time: i64,
     #[serde(rename = "modifiedConfigs", deserialize_with = "or_default")]
@@ -658,8 +713,9 @@ pub struct SqlPlanUpdate {
     pub id: i64,
     #[serde(rename = "physicalPlanDescription")]
     pub plan_description: Option<String>,
-    #[serde(rename = "sparkPlanInfo", deserialize_with = "or_default")]
-    pub plan: PlanInfo,
+    /// `None` for a plan that Spark can't draw.
+    #[serde(rename = "sparkPlanInfo", deserialize_with = "graph")]
+    pub graph: Option<Graph>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -692,19 +748,24 @@ pub struct DriverUpdates {
     pub updates: Vec<(i64, i64)>,
 }
 
-/// Reads an event that has a plan. A plan can have more levels than the parser allows by default.
-fn deep<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T> {
-    let mut json = serde_json::Deserializer::from_str(line);
-    json.disable_recursion_limit();
-    let event = T::deserialize(serde_stacker::Deserializer::new(&mut json))?;
-    json.end()?;
-    Ok(event)
+/// Turns the plan into its graph here, as events are read in parallel.
+fn graph<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Graph>, D::Error> {
+    Ok(Option::<PlanInfo>::deserialize(deserializer)?.and_then(|plan| Graph::new(&plan)))
+}
+
+/// Reads an event that has a plan.
+fn with_plan<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T> {
+    Ok(deep(line, |json| {
+        let event = T::deserialize(serde_stacker::Deserializer::new(&mut *json))?;
+        json.end()?;
+        Ok(event)
+    })?)
 }
 
 fn parse_sql(name: &str, line: &str) -> Result<Option<Event>> {
     Ok(Some(match name {
-        "SQLExecutionStart" => Event::SqlStart(deep(line)?),
-        "SQLAdaptiveExecutionUpdate" => Event::SqlPlanUpdate(deep(line)?),
+        "SQLExecutionStart" => Event::SqlStart(with_plan(line)?),
+        "SQLAdaptiveExecutionUpdate" => Event::SqlPlanUpdate(with_plan(line)?),
         "SQLAdaptiveSQLMetricUpdates" => Event::SqlMetrics(serde_json::from_str(line)?),
         "SQLExecutionEnd" => Event::SqlEnd(serde_json::from_str(line)?),
         "DriverAccumUpdates" => Event::DriverUpdates(serde_json::from_str(line)?),

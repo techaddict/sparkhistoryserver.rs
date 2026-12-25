@@ -3,11 +3,12 @@ use common::*;
 use prost::Message;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, Jobs, RddGraph, RddGraphs, Stages};
+use shs_format::proto::{App, Jobs, RddGraph, SharedBlock, Stages};
 use shs_replay::convert::{Stats, convert};
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use std::fs;
+use std::time::{Duration, SystemTime};
 
 const GC_TIME: u32 = METRICS + metric::GC_TIME as u32;
 
@@ -184,6 +185,10 @@ fn a_log_in_progress_is_listed_as_running_although_the_application_ended() {
         ("appstatus_app.inprogress", &late, true),
     ] {
         let dir = rolling(status, &[text]);
+        // An hour old, so that its time can't be taken for the time of the conversion.
+        let written = SystemTime::now() - Duration::from_secs(3600);
+        let file = dir.path().join("eventlog_v2_app/events_1_app");
+        fs::File::options().append(true).open(file).unwrap().set_modified(written).unwrap();
         convert_rolling(&dir).unwrap();
         let reader = Reader::open(&dir.path().join("out")).unwrap();
         let app: App = reader.message(BlockKind::App, 0, 0).unwrap().unwrap();
@@ -262,8 +267,8 @@ fn job_with_scopes(id: u32, scopes: impl Iterator<Item = std::ops::Range<u32>>) 
 /// How deep the RDDs of the stage's graph are.
 fn depths(history: &History, stage: i32) -> Vec<usize> {
     let block = history.reader.message(BlockKind::RddGraph, stage as u64, 0).unwrap();
-    let block: RddGraphs = block.unwrap();
-    let graph = RddGraph::decode(&block.graphs[&stage][..]).unwrap();
+    let block: SharedBlock = block.unwrap();
+    let graph = RddGraph::decode(&block.messages[&stage.into()][..]).unwrap();
     let mut depths: Vec<usize> = Vec::new();
     for cluster in &graph.clusters {
         depths.push(depths.get(cluster.parent as usize).map_or(0, |parent| parent + 1));
@@ -288,12 +293,45 @@ fn keeps_graphs_with_many_levels() {
 }
 
 #[test]
-fn stops_at_more_scopes_than_spark_can_read() {
+fn ignores_text_after_a_scope() {
+    let job =
+        job_with_scopes(0, std::iter::once(0..2)).replace(r#"","Storage"#, r#" more","Storage"#);
+    assert!(job.contains("} more"));
+    assert_eq!(depths(&history(&[app_start(), job]), 0), [2]);
+}
+
+/// Why the log was not read to its end.
+fn stopped(line: String) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
-    let lines = [app_start(), job_with_scopes(0, std::iter::once(0..1001)), app_end()];
-    fs::write(&log, lines.join("\n")).unwrap();
-    let stats = convert(&EventLog::find(&log).unwrap(), dir.path(), &Limits::default()).unwrap();
-    let stopped = stats.stopped.unwrap();
-    assert!(stopped.contains("line 2: too many nested scopes"), "{stopped}");
+    fs::write(&log, [app_start(), line, app_end()].join("\n")).unwrap();
+    convert(&EventLog::find(&log).unwrap(), dir.path(), &Limits::default()).unwrap().stopped
+}
+
+#[test]
+fn stops_at_more_scopes_than_spark_can_read() {
+    let stopped = stopped(job_with_scopes(0, std::iter::once(0..1001))).unwrap();
+    assert!(stopped.contains("line 2: too many levels"), "{stopped}");
+}
+
+#[test]
+fn stops_at_a_deeper_plan_than_spark_can_read() {
+    // Brackets in a text don't count, also after an escaped quote.
+    let text = r#"\"[{"#.repeat(1000);
+    let start = |nodes: usize| {
+        let around = r#"{"nodeName":"Exchange","simpleString":"x","children":["#.repeat(nodes - 1);
+        let plan = format!(
+            r#"{around}{{"nodeName":"Scan","simpleString":"{text}"}}{}"#,
+            "]}".repeat(nodes - 1)
+        );
+        format!(
+            r#"{{"Event":"org.apache.spark.sql.execution.ui.SparkListenerSQLExecutionStart","executionId":0,"sparkPlanInfo":{plan},"time":5}}"#
+        )
+    };
+    // Each node is a list and an object, and the innermost has no list here.
+    assert_eq!(stopped(start(500)), None);
+    for nodes in [501, 20_000] {
+        let stopped = stopped(start(nodes)).unwrap();
+        assert!(stopped.contains("line 2: too many levels"), "{stopped}");
+    }
 }

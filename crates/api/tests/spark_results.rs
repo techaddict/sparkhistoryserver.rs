@@ -270,3 +270,42 @@ fn a_stopped_replay_has_an_end_only_in_the_list() {
     assert_eq!((&app["completed"], &app["duration"]), (&true.into(), &2000.into()));
     assert!(get("/executors")[0]["totalDuration"].as_i64().unwrap() > 1_000_000_000_000);
 }
+
+/// Spark answers 404 for the whole list when it has dropped the plan of a query that it still lists.
+#[test]
+fn a_query_without_a_plan_is_listed() {
+    let ui = "org.apache.spark.sql.execution.ui.SparkListener";
+    let start = |id: u32| {
+        format!(
+            r#"{{"Event":"{ui}SQLExecutionStart","executionId":{id},"sparkPlanInfo":{{"nodeName":"Scan"}},"time":5}}"#
+        )
+    };
+    let job = |id: u32| {
+        format!(
+            r#"{{"Event":"SparkListenerJobStart","Job ID":{id},"Stage IDs":[],"Properties":{{"spark.sql.execution.id":"{id}"}}}}"#
+        )
+    };
+    let lines = [
+        r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app-1","Timestamp":1,"User":"u"}"#.into(),
+        start(0),
+        job(0),
+        format!(r#"{{"Event":"{ui}SQLExecutionEnd","executionId":0,"time":9}}"#),
+        start(1),
+        job(1), // one query is over the limit, so query 0 is dropped
+        // Its last job ends, which saves it once more.
+        r#"{"Event":"SparkListenerJobEnd","Job ID":0,"Job Result":{"Result":"JobSucceeded"}}"#.into(),
+    ];
+    let (logs, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(logs.path().join("app-1"), lines.join("\n")).unwrap();
+    let limits = Limits { sql_executions: 1, ..Limits::default() };
+    let library =
+        Library::open(logs.path(), store.path(), &limits, |text| panic!("{text}")).unwrap();
+    let ask =
+        |path: &str| shs_api::get(&library, &format!("/api/v1/applications/app-1/{path}"), "");
+    let all: Value = serde_json::from_slice(&ask("sql").body).unwrap();
+    let found: Vec<_> = (all.as_array().unwrap().iter())
+        .map(|query| (query["id"].as_i64().unwrap(), query["nodes"].as_array().unwrap().len()))
+        .collect();
+    assert_eq!(found, [(0, 0), (1, 1)]);
+    assert_eq!((ask("sql/0").status, ask("sql/1").status), (404, 200));
+}

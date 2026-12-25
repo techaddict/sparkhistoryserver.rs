@@ -26,15 +26,30 @@ pub fn list(app: &OpenApp, query: &Query) -> Reply {
         false => executions.collect(),
     };
     let times = task_times(app)?;
-    let views = executions.into_iter().map(|e| View::new(app, e, &times, query));
-    json(&views.collect::<Result<Vec<_>, _>>()?)
+    // Spark answers 404 for the whole list when one query has no plan. We show it without one.
+    let mut views: Vec<_> = executions.iter().map(|_| None).collect();
+    let ids: Vec<_> = executions.iter().map(|execution| execution.id).collect();
+    app.reader.shared(BlockKind::SqlDetail, &ids, |at, detail| {
+        views[at] = Some(View::new(&executions[at], detail, &times, query));
+        Ok(())
+    })?;
+    json(&views.into_iter().flatten().collect::<Vec<_>>())
 }
 
 pub fn one(app: &OpenApp, id: &str, query: &Query) -> Reply {
     let id: i64 = id.parse().map_err(|_| not_found(""))?;
     let execution = executions(app)?.into_iter().find(|execution| execution.id == id);
     let unknown = || not_found(format!("unknown query execution id: {id}"));
-    json(&View::new(app, execution.ok_or_else(unknown)?, &task_times(app)?, query)?)
+    let execution = execution.ok_or_else(unknown)?;
+    let mut found = None;
+    app.reader.shared(BlockKind::SqlDetail, &[id], |_, detail: SqlDetail| {
+        found = Some(detail);
+        Ok(())
+    })?;
+    // Spark takes any missing entry for a missing application.
+    let detail = found.filter(|detail| detail.has_graph);
+    let detail = detail.ok_or_else(|| no_such_app(&app.info.id, app.attempt()))?;
+    json(&View::new(&execution, detail, &task_times(app)?, query))
 }
 
 /// By ID.
@@ -126,44 +141,33 @@ struct Metric {
 }
 
 impl View {
-    fn new(
-        app: &OpenApp,
-        execution: SqlExecution,
-        times: &TaskTimes,
-        query: &Query,
-    ) -> Result<Self, Failure> {
-        let detail = app.reader.message(BlockKind::SqlDetail, execution.id as u64, 0)?;
-        let detail: SqlDetail = detail.unwrap_or_default();
-        if !detail.has_graph {
-            // Spark takes any missing entry for a missing application.
-            return Err(no_such_app(&app.info.id, app.attempt()));
-        }
+    fn new(execution: &SqlExecution, detail: SqlDetail, times: &TaskTimes, query: &Query) -> Self {
         let (mut nodes, mut edges) = (Vec::new(), Vec::new());
         if query.flag("details", true) {
             nodes = plan_nodes(detail.nodes, &detail.metric_values);
             edges = detail.edges;
         }
-        Ok(Self {
+        Self {
             id: execution.id,
-            status: status(&execution),
+            status: status(execution),
             plan_description: match query.flag("planDescription", true) {
                 true => detail.physical_plan_description,
                 false => Some(String::new()),
             },
             submission_time: execution.submission_time,
-            duration: duration(&execution),
-            running_job_ids: jobs(&execution, RUNNING),
-            success_job_ids: jobs(&execution, "SUCCEEDED"),
-            failed_job_ids: jobs(&execution, FAILED),
+            duration: duration(execution),
+            running_job_ids: jobs(execution, RUNNING),
+            success_job_ids: jobs(execution, "SUCCEEDED"),
+            failed_job_ids: jobs(execution, FAILED),
             nodes,
             edges,
             root_execution_id: execution.root_execution_id,
             modified_configs: detail.modified_configs,
-            total_task_time: task_time(&execution, times),
-            description: execution.description,
-            query_id: execution.query_id,
-            error_message: execution.error_message,
-        })
+            total_task_time: task_time(execution, times),
+            description: execution.description.clone(),
+            query_id: execution.query_id.clone(),
+            error_message: execution.error_message.clone(),
+        }
     }
 }
 

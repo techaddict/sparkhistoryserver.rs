@@ -4,7 +4,7 @@ use prost::Message;
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use shs_format::container::{BlockKind, Reader};
-use shs_format::proto::{App, RddGraph, RddGraphs, Rdds, Stages};
+use shs_format::proto::{App, RddGraph, Rdds, SharedBlock, Stages};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
@@ -44,9 +44,9 @@ fn stored(reader: &Reader) -> Value {
     let mut graphs = Map::new();
     for stage in stages.stages.iter().filter(|stage| !stage.dropped) {
         let id = stage.stage_id;
-        let block: RddGraphs = read(reader, BlockKind::RddGraph, id as u64);
-        if let Some(graph) = block.graphs.get(&id).filter(|_| !stages.dropped_graphs.contains(&id))
-        {
+        let block: SharedBlock = read(reader, BlockKind::RddGraph, id as u64);
+        let graph = block.messages.get(&id.into());
+        if let Some(graph) = graph.filter(|_| !stages.dropped_graphs.contains(&id)) {
             let graph = tree(RddGraph::decode(&graph[..]).unwrap());
             graphs.insert(id.to_string(), graph);
         }

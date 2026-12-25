@@ -1,24 +1,26 @@
 //! The graph of a stage's RDDs, after `RDDOperationGraph` in Spark.
+use super::shared::Shared;
 use crate::events::{RddInfo, StageInfo, StorageLevel};
 use anyhow::Result;
 use prost::Message;
-use shs_format::container::{BlockKind, Writer, pack};
-use shs_format::proto::{GraphEdge, RddCluster, RddGraph, RddGraphs, RddNode};
+use shs_format::container::{BlockKind, Writer};
+use shs_format::proto::{GraphEdge, RddCluster, RddGraph, RddNode};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// The size of a block before compression. Reading a graph takes in all of its block.
-const BLOCK_BYTES: usize = 1 << 20;
-
 /// The graphs of all stages.
-#[derive(Default)]
 pub struct Graphs {
     /// The checksum of each stage's latest graph.
     checksums: HashMap<i32, u32>,
-    /// Those not in the file yet.
-    waiting: RddGraphs,
-    waiting_bytes: usize,
+    blocks: Shared,
     /// Stages whose graph Spark would not have.
     pub dropped: BTreeSet<i32>,
+}
+
+impl Default for Graphs {
+    fn default() -> Self {
+        let blocks = Shared::new(BlockKind::RddGraph);
+        Self { checksums: HashMap::new(), blocks, dropped: BTreeSet::new() }
+    }
 }
 
 impl Graphs {
@@ -29,24 +31,14 @@ impl Graphs {
         // Many jobs can share a stage, so keep its graph only if it is new.
         let checksum = crc32c::crc32c(&graph);
         if self.checksums.insert(stage.id, checksum) != Some(checksum) {
-            self.waiting_bytes += graph.len();
-            self.waiting.graphs.insert(stage.id, graph);
-        }
-        if self.waiting_bytes >= BLOCK_BYTES {
-            self.write(writer)?;
+            self.blocks.add(stage.id.into(), graph, writer)?;
         }
         Ok(())
     }
 
     /// Writes the graphs that wait.
     pub fn write(&mut self, writer: &mut Writer) -> Result<()> {
-        let graphs = std::mem::take(&mut self.waiting);
-        self.waiting_bytes = 0;
-        if graphs.graphs.is_empty() {
-            return Ok(());
-        }
-        let keys: Vec<_> = graphs.graphs.keys().map(|&stage| (stage as u64, 0)).collect();
-        writer.replace_all(BlockKind::RddGraph, &keys, &pack(&graphs)?)
+        self.blocks.write(writer)
     }
 }
 
