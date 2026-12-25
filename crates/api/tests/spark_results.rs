@@ -219,6 +219,12 @@ fn bad_requests_to_the_tables_get_sparks_status() {
         ("sql/sqlTable", "length=x".into(), 500),
         ("connect", String::new(), 404),
         ("connect/sessions/x", String::new(), 400),
+        // 404 is for a user that could be read. "a" is "YQ" or "YQ==".
+        ("connect/sessions/x", "userId=YQ".into(), 404),
+        ("connect/sessions/x", "userId=YQ%3D".into(), 400),
+        ("connect/sessions/x", "userId=YQ%3D%3D".into(), 404),
+        ("connect/sessions/x", "userId=YWJj%3D".into(), 400),
+        ("connect/sessions/x", "userId=YWJj%3D%3D%3D%3D".into(), 400),
         ("connect/operations/detail", "jobTag=x".into(), 404),
     ] {
         let response = shs_api::get(&library, &format!("{app}/{path}"), &query);

@@ -5,8 +5,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use shs_format::container::{BlockKind, Reader, progress_id};
 use shs_format::proto::{
-    App, Clients, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress, StreamingQueries,
-    StreamingQuery,
+    App, ClientTexts, Clients, RddGraph, Rdds, SharedBlock, Stages, StreamingProgress,
+    StreamingQueries, StreamingQuery,
 };
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
@@ -40,6 +40,24 @@ fn reports(reader: &Reader, query: &StreamingQuery, limit: u64) -> Vec<Value> {
     reader.shared(BlockKind::StreamingProgress, &ids, add).unwrap();
     assert_eq!(reports.len(), query.reports as usize);
     reports.split_off(reports.len().saturating_sub(limit as usize))
+}
+
+/// The operations with their texts.
+fn operations(reader: &Reader, clients: Clients) -> Vec<Value> {
+    let kept: Vec<_> = clients.operations.into_iter().filter(|row| !row.dropped).collect();
+    let ids: Vec<_> = kept.iter().map(|row| row.texts).collect();
+    let cleared: Vec<_> = kept.iter().map(|row| row.only_statement).collect();
+    let mut rows = rows(kept, &["id", "queries", "tags", "texts", "onlyStatement"]);
+    let add = |at: usize, mut texts: ClientTexts| {
+        if cleared[at] {
+            texts = ClientTexts { statement: texts.statement, ..Default::default() };
+        }
+        let texts = to_value(texts).unwrap();
+        rows[at].as_object_mut().unwrap().extend(texts.as_object().unwrap().clone());
+        Ok(())
+    };
+    reader.shared(BlockKind::ClientTexts, &ids, add).unwrap();
+    rows
 }
 
 /// The graph with its clusters inside each other, as Spark has them.
@@ -88,8 +106,8 @@ fn stored(reader: &Reader) -> Value {
         "streamingQueries": rows(queries.queries, &["number", "reportBlocks", "reports"]),
         "streamingReports": kept,
         "streamBlocks": rows(rdds.stream_blocks, &[]),
-        "thriftSessions": rows(thrift.sessions, &[]),
-        "thriftOperations": rows(thrift.operations, &["id", "queries", "tags"]),
+        "thriftSessions": rows(thrift.sessions.clone(), &[]),
+        "thriftOperations": operations(reader, thrift),
     })
 }
 

@@ -41,6 +41,8 @@ pub enum BlockKind {
     StreamingProgress = 14,
     /// Key: 0 for Spark Connect, 1 for the Thrift server.
     Clients = 15,
+    /// Key: `ClientOperation::texts`. Several share a block, which is a `SharedBlock`.
+    ClientTexts = 16,
 }
 
 /// The key of one `StreamingProgress` of a streaming query.

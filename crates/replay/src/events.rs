@@ -841,6 +841,7 @@ pub struct ClientEvent {
     #[serde(deserialize_with = "or_default")]
     pub session_id: String,
     #[serde(alias = "eventTime", alias = "startTime", alias = "finishTime", alias = "closeTime")]
+    #[serde(deserialize_with = "or_default")]
     pub time: i64,
     pub user_id: Option<String>,
     pub user_name: Option<String>,
@@ -878,7 +879,11 @@ fn parse_client(server: Server, name: &str, line: &str) -> Result<Option<Event>>
         "OperationClosed" => ClientStep::Closed,
         _ => return Ok(None),
     };
-    Ok(Some(Event::Client(server, step, read(line)?)))
+    let mut event: Box<ClientEvent> = read(line)?;
+    if (server, step) == (Server::Thrift, ClientStep::Started) {
+        event.user_name.get_or_insert_with(|| "UNKNOWN".into());
+    }
+    Ok(Some(Event::Client(server, step, event)))
 }
 
 /// Turns the plan into its graph here, as events are read in parallel.

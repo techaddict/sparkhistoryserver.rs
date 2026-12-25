@@ -8,9 +8,9 @@ use base64::alphabet::URL_SAFE;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Serialize;
 use shs_format::container::BlockKind;
-use shs_format::proto::{ClientOperation, ClientSession, Clients};
+use shs_format::proto::{ClientOperation, ClientSession, ClientTexts, Clients};
 
-/// As lenient as Java's.
+/// As lenient as Java's, except for the number of `=` at the end.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
     &URL_SAFE,
     GeneralPurposeConfig::new()
@@ -47,6 +47,8 @@ struct OperationView {
     job_ids: Vec<String>,
     sql_exec_ids: Vec<String>,
     detail: String,
+    #[serde(skip)]
+    only_statement: bool,
 }
 
 fn clients(app: &OpenApp) -> Result<Clients> {
@@ -58,14 +60,17 @@ fn clients(app: &OpenApp) -> Result<Clients> {
 }
 
 pub fn sessions(app: &OpenApp, query: &Query) -> Reply {
-    json(&page(clients(app)?.sessions, query, session_view)?)
+    let sessions = page(clients(app)?.sessions, query)?;
+    json(&sessions.into_iter().map(session_view).collect::<Vec<_>>())
 }
 
 /// Two users can have a session with the same ID, so the request must name the user.
 pub fn session(app: &OpenApp, id: &str, query: &Query) -> Reply {
     let user = query.first("userId").ok_or_else(|| bad_request("userId is required."))?;
-    let user = BASE64.decode(user);
-    let user = user.map_err(|_| bad_request("userId must be a base64url-encoded string."))?;
+    // There may be none at the end, but not too few or too many.
+    let padded = !user.contains('=') || user.len() % 4 == 0;
+    let user = BASE64.decode(user).ok().filter(|_| padded);
+    let user = user.ok_or_else(|| bad_request("userId must be a base64url-encoded string."))?;
     let user = String::from_utf8_lossy(&user);
     let mut sessions = clients(app)?.sessions.into_iter();
     let session = sessions.find(|session| session.id == id && session.user == user);
@@ -73,21 +78,21 @@ pub fn session(app: &OpenApp, id: &str, query: &Query) -> Reply {
 }
 
 pub fn operations(app: &OpenApp, query: &Query) -> Reply {
-    json(&page(clients(app)?.operations, query, operation_view)?)
+    json(&operation_views(app, page(clients(app)?.operations, query)?)?)
 }
 
 pub fn operation(app: &OpenApp, query: &Query) -> Reply {
     let tag = query.given("jobTag").ok_or_else(|| bad_request("jobTag is required."))?;
     let operation = clients(app)?.operations.into_iter().find(|operation| operation.key == tag);
     let operation = operation.ok_or_else(|| not_found(format!("unknown jobTag: {tag}")))?;
-    json(&operation_view(operation))
+    json(&operation_views(app, vec![operation])?.pop())
 }
 
-fn page<T, V>(all: Vec<T>, query: &Query, view: fn(T) -> V) -> Result<Vec<V>, Failure> {
+fn page<T>(all: Vec<T>, query: &Query) -> Result<Vec<T>, Failure> {
     let offset = query.number::<i32>("offset")?.unwrap_or(0).max(0) as usize;
     Ok(match query.number::<i32>("length")?.unwrap_or(-1) {
-        ..=0 => all.into_iter().map(view).collect(),
-        length => all.into_iter().skip(offset).take(length as usize).map(view).collect(),
+        ..=0 => all,
+        length => all.into_iter().skip(offset).take(length as usize).collect(),
     })
 }
 
@@ -107,6 +112,21 @@ fn session_view(session: ClientSession) -> SessionView {
     }
 }
 
+fn operation_views(app: &OpenApp, operations: Vec<ClientOperation>) -> Result<Vec<OperationView>> {
+    let ids: Vec<_> = operations.iter().map(|operation| operation.texts).collect();
+    let mut views: Vec<_> = operations.into_iter().map(operation_view).collect();
+    app.reader.shared(BlockKind::ClientTexts, &ids, |at, texts: ClientTexts| {
+        let view = &mut views[at];
+        view.statement = texts.statement;
+        if !view.only_statement {
+            view.detail = texts.error;
+        }
+        Ok(())
+    })?;
+    Ok(views)
+}
+
+/// Without its texts.
 fn operation_view(mut operation: ClientOperation) -> OperationView {
     operation.jobs.sort_unstable();
     operation.queries.sort_unstable();
@@ -115,7 +135,7 @@ fn operation_view(mut operation: ClientOperation) -> OperationView {
         operation_id: operation.id,
         session_id: operation.session_id,
         user_id: operation.user,
-        statement: operation.statement,
+        statement: String::new(),
         state: operation.state,
         start_timestamp: operation.start_time,
         finish_timestamp: operation.finish_time,
@@ -125,6 +145,7 @@ fn operation_view(mut operation: ClientOperation) -> OperationView {
         spark_session_tags: operation.tags,
         job_ids: operation.jobs.iter().map(i32::to_string).collect(),
         sql_exec_ids: operation.queries.iter().map(i64::to_string).collect(),
-        detail: operation.error,
+        detail: String::new(),
+        only_statement: operation.only_statement,
     }
 }

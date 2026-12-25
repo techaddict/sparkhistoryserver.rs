@@ -198,8 +198,12 @@ impl State {
             Event::QueryStarted(e) => self.streaming.started(e),
             Event::QueryProgress(e) => self.streaming.progress(e, &mut self.writer)?,
             Event::QueryTerminated(e) => self.streaming.terminated(e, &mut self.writer)?,
-            Event::Client(Server::Connect, step, e) => self.connect.apply(step, *e),
-            Event::Client(Server::Thrift, step, e) => self.thrift.apply(step, *e),
+            Event::Client(Server::Connect, step, e) => {
+                self.connect.apply(step, *e, &mut self.writer)?;
+            }
+            Event::Client(Server::Thrift, step, e) => {
+                self.thrift.apply(step, *e, &mut self.writer)?;
+            }
         }
         Ok(())
     }

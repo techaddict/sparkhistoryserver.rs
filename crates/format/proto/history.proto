@@ -542,18 +542,29 @@ message ClientOperation {
   string id = 2;
   string session_id = 3;
   string user = 4;
-  string statement = 5;
   string state = 6;
   int64 start_time = 7;
   int64 finish_time = 8;
   int64 close_time = 9;
-  string error = 10;
   repeated int32 jobs = 11;
   // SQL queries and session tags, only for Connect.
   repeated int64 queries = 12;
   repeated string tags = 13;
-  // The plan and the group of its jobs, only for Thrift.
-  string plan = 14;
+  // The group of its jobs, only for Thrift.
   string group = 15;
   bool dropped = 16;
+  // The ID of its `ClientTexts`.
+  int64 texts = 17;
+  // It started over after it was closed, so only the statement of its texts still counts.
+  bool only_statement = 18;
+
+  reserved 5, 10, 14;
+}
+
+// The texts of an operation, which can be long.
+message ClientTexts {
+  string statement = 1;
+  string error = 2;
+  // Only for Thrift.
+  string plan = 3;
 }
