@@ -857,6 +857,7 @@ name = "shs-replay"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crc32c",
  "lz4_flex",
  "prost",
  "rayon",

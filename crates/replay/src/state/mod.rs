@@ -2,6 +2,7 @@
 //! it saves most things only when they end, and those still open once more at the end of the log.
 mod executors;
 mod kept;
+mod rdd_graph;
 mod stages;
 mod storage;
 mod tasks;
@@ -16,12 +17,12 @@ use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
-    App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, JobData, Jobs,
+    App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, JobData, Jobs, Pool,
     ProcessSummary, Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData,
-    StageDetail, StageId, Stages, TaskResourceRequest,
+    StageDetail, StageId, Stages, StreamBlock, TaskResourceRequest,
 };
-use stages::{ACTIVE, Job, PENDING, RUNNING, SKIPPED, Stage};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use stages::{ACTIVE, COMPLETE, Job, PENDING, RUNNING, SKIPPED, Stage};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::Rdd;
 pub use tasks::TaskRow;
@@ -54,6 +55,14 @@ pub struct State {
     processes: BTreeMap<String, ProcessSummary>,
     rdds: BTreeMap<i32, Rdd>,
     tasks: Tasks,
+    /// The stages in each scheduler pool.
+    pools: BTreeMap<String, BTreeSet<i32>>,
+    /// By block and executor.
+    stream_blocks: BTreeMap<(String, String), StreamBlock>,
+    /// The checksum of each stage's graph that is in the file.
+    graphs: HashMap<i32, u32>,
+    succeeded_jobs: i32,
+    completed_stages: i32,
     limits: Limits,
     /// What Spark would still have of the jobs, stages and executors it saved.
     kept_jobs: Kept<i32>,
@@ -85,6 +94,11 @@ impl State {
             processes: BTreeMap::new(),
             rdds: BTreeMap::new(),
             tasks: Tasks::default(),
+            pools: BTreeMap::new(),
+            stream_blocks: BTreeMap::new(),
+            graphs: HashMap::new(),
+            succeeded_jobs: 0,
+            completed_stages: 0,
             limits,
             kept_jobs: Kept::default(),
             kept_stages: Kept::default(),
@@ -123,7 +137,7 @@ impl State {
             Event::StageMetrics(e) => {
                 self.executor_metrics((e.stage, e.attempt), &e.executor, &e.metrics, true);
             }
-            Event::JobStart(e) => self.job_start(e),
+            Event::JobStart(e) => self.job_start(e)?,
             Event::JobEnd(e) => self.job_end(&e)?,
             Event::StageSubmitted(e) => self.stage_submitted(e),
             Event::StageCompleted(e) => self.stage_completed(e)?,
@@ -333,6 +347,9 @@ impl State {
         let id = &info.manager.executor;
         let rdd = info.block.strip_prefix("rdd_").and_then(|rest| rest.split('_').next());
         let rdd: Option<i32> = rdd.and_then(|id| id.parse().ok());
+        if is_stream_block(&info.block) {
+            self.stream_block(info);
+        }
         if rdd.is_none() && !info.block.starts_with("broadcast_") {
             return;
         }
@@ -365,6 +382,26 @@ impl State {
         }
     }
 
+    fn stream_block(&mut self, info: &BlockInfo) {
+        let key = (info.block.clone(), info.manager.executor.clone());
+        if !info.level.is_valid() {
+            self.stream_blocks.remove(&key);
+            return;
+        }
+        let block = StreamBlock {
+            name: info.block.clone(),
+            executor_id: info.manager.executor.clone(),
+            host_port: format!("{}:{}", info.manager.host, info.manager.port),
+            storage_level: info.level.description(),
+            use_memory: info.level.memory,
+            use_disk: info.level.disk,
+            deserialized: info.level.deserialized,
+            memory_size: info.memory,
+            disk_size: info.disk,
+        };
+        self.stream_blocks.insert(key, block);
+    }
+
     fn executor_metrics(
         &mut self,
         stage: StageKey,
@@ -391,7 +428,7 @@ impl State {
 
     // ---- Jobs, stages and tasks ----
 
-    fn job_start(&mut self, mut e: JobStart) {
+    fn job_start(&mut self, mut e: JobStart) -> Result<()> {
         let stages = e.stages.take().unwrap_or_else(|| {
             let unknown = |id: &i32| StageInfo {
                 id: *id,
@@ -404,8 +441,15 @@ impl State {
         self.jobs.insert(e.id, Job::new(&e, &stages));
         self.running_jobs.insert(e.id);
         for info in stages {
+            let graph = pack(&rdd_graph::build(&info))?;
+            // Many jobs can share a stage, so write its graph only if it is new.
+            let checksum = crc32c::crc32c(&graph);
+            if self.graphs.insert(info.id, checksum) != Some(checksum) {
+                self.writer.replace(BlockKind::RddGraph, info.id as u64, 0, &graph)?;
+            }
             self.stage(info).add_job(e.id);
         }
+        Ok(())
     }
 
     /// Finds or starts the stage, and gives it the newer description.
@@ -463,6 +507,9 @@ impl State {
             if stage.status == PENDING && job.has_stage(key.0) {
                 stage.status = SKIPPED;
                 job.stage_skipped(&stage.info);
+                if let Some(pool) = self.pools.get_mut(&stage.pool) {
+                    pool.remove(&key.0);
+                }
                 skipped.push(*key);
             }
         }
@@ -472,6 +519,9 @@ impl State {
         for key in skipped {
             self.stage_saved(key, true);
             self.end_stage(key)?;
+        }
+        if e.result.result == "JobSucceeded" {
+            self.succeeded_jobs += 1;
         }
         self.job_saved(e.id, true);
         Ok(())
@@ -492,7 +542,10 @@ impl State {
             }
         }
         let properties = e.properties.unwrap_or_default();
-        self.stage(e.info).submitted(jobs, properties.description, properties.pool);
+        let stage = self.stage(e.info);
+        stage.submitted(jobs, properties.description, properties.pool);
+        let pool = stage.pool.clone();
+        self.pools.entry(pool).or_default().insert(id);
     }
 
     fn stage_completed(&mut self, e: StageCompleted) -> Result<()> {
@@ -508,6 +561,12 @@ impl State {
                 if let Some(executor) = self.executors.get_mut(id) {
                     executor.excluded_in.remove(&key.0);
                 }
+            }
+            if let Some(pool) = self.pools.get_mut(&stage.pool) {
+                pool.remove(&key.0);
+            }
+            if stage.status == COMPLETE {
+                self.completed_stages += 1;
             }
             let over = stage.has_no_active_tasks();
             self.stage_saved(key, over);
@@ -637,6 +696,8 @@ impl State {
         app.app_spark_version = self.spark_version;
         app.log_modified = self.log_modified;
         app.limits = self.limits.by_name();
+        app.succeeded_jobs = self.succeeded_jobs;
+        app.completed_stages = self.completed_stages;
         app.last_updated = match app.completed {
             true => self.log_modified,
             false => SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
@@ -670,11 +731,17 @@ impl State {
             dropped_tasks: (self.tasks.dropped_stages().iter())
                 .map(|&(stage_id, attempt_id)| StageId { stage_id, attempt_id })
                 .collect(),
+            pools: (self.pools.into_iter())
+                .map(|(name, stages)| Pool { name, stage_ids: stages.into_iter().collect() })
+                .collect(),
         };
         for stage in &mut stages.stages {
             stage.dropped = !self.kept_stages.contains(&(stage.stage_id, stage.attempt_id));
         }
-        let rdds = Rdds { rdds: self.rdds.into_iter().map(|(id, rdd)| rdd.info(id)).collect() };
+        let rdds = Rdds {
+            rdds: self.rdds.into_iter().map(|(id, rdd)| rdd.info(id)).collect(),
+            stream_blocks: self.stream_blocks.into_values().collect(),
+        };
         let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
 
         let mut writer = self.writer;
@@ -690,6 +757,13 @@ impl State {
         writer.finish()?;
         Ok(tasks)
     }
+}
+
+/// A block that a DStreams receiver stored, such as `input-0-1430917381535`.
+fn is_stream_block(name: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let ids = name.strip_prefix("input-").and_then(|ids| ids.split_once('-'));
+    ids.is_some_and(|(stream, id)| is_number(stream) && is_number(id))
 }
 
 fn block_key(stage: StageKey) -> (u64, u64) {

@@ -69,6 +69,9 @@ message App {
   int64 log_modified = 12;
   // The limits by which entries are marked as dropped, by the name of Spark's setting.
   map<string, uint64> limits = 13;
+  // With the dropped ones.
+  int32 succeeded_jobs = 14;
+  int32 completed_stages = 15;
 }
 
 message Jobs {
@@ -106,8 +109,15 @@ message JobData {
 
 message Stages {
   repeated StageData stages = 1;
+  repeated Pool pools = 3;
   // Stages of which every task is dropped, whatever its own mark says.
   repeated StageId dropped_tasks = 2;
+}
+
+// A scheduler pool, with the stages that were in it at the end.
+message Pool {
+  string name = 1;
+  repeated int32 stage_ids = 2;
 }
 
 message StageId {
@@ -287,6 +297,7 @@ message ProcessSummary {
 
 message Rdds {
   repeated RddStorageInfo rdds = 1;
+  repeated StreamBlock stream_blocks = 2;
 }
 
 message RddStorageInfo {
@@ -299,6 +310,20 @@ message RddStorageInfo {
   int64 disk_used = 7;
   repeated RddDataDistribution data_distribution = 8;
   repeated RddPartitionInfo partitions = 9;
+}
+
+// A block that a DStreams receiver stored. Logs have these only when the application was told to
+// log block updates.
+message StreamBlock {
+  string name = 1;
+  string executor_id = 2;
+  string host_port = 3;
+  string storage_level = 4;
+  bool use_memory = 5;
+  bool use_disk = 6;
+  bool deserialized = 7;
+  int64 memory_size = 8;
+  int64 disk_size = 9;
 }
 
 message RddDataDistribution {
@@ -356,4 +381,35 @@ message ExecutorResourceRequest {
 message TaskResourceRequest {
   string resource_name = 1;
   double amount = 2;
+}
+
+// ---- The graph of a stage's RDDs ----
+
+message GraphEdge {
+  int64 from_id = 1;
+  int64 to_id = 2;
+}
+
+message RddGraph {
+  repeated GraphEdge edges = 1;
+  // From RDDs of other stages.
+  repeated GraphEdge incoming_edges = 2;
+  RddCluster root = 3;
+}
+
+message RddCluster {
+  string id = 1;
+  string name = 2;
+  repeated RddNode nodes = 3;
+  repeated RddCluster clusters = 4;
+}
+
+message RddNode {
+  int32 id = 1;
+  string name = 2;
+  bool cached = 3;
+  bool barrier = 4;
+  string callsite = 5;
+  // Whether it gives the same rows each time: DETERMINATE, UNORDERED or INDETERMINATE.
+  string output_level = 6;
 }

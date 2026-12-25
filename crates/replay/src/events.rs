@@ -220,7 +220,7 @@ pub struct BlockInfo {
     pub disk: i64,
 }
 
-#[derive(Debug, Default, Clone, Copy, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize)]
 pub struct StorageLevel {
     #[serde(rename = "Use Disk")]
     pub disk: bool,
@@ -235,6 +235,9 @@ pub struct StorageLevel {
 }
 
 impl StorageLevel {
+    pub const NONE: Self =
+        Self { disk: false, memory: false, off_heap: false, deserialized: false, replication: 1 };
+
     pub fn is_valid(&self) -> bool {
         (self.memory || self.disk) && self.replication > 0
     }
@@ -405,6 +408,32 @@ pub struct RddInfo {
     pub partitions: i32,
     #[serde(rename = "Storage Level")]
     pub level: StorageLevel,
+    #[serde(rename = "Scope", default, deserialize_with = "scope")]
+    pub scope: Option<Scope>,
+    #[serde(rename = "Callsite", default, deserialize_with = "or_default")]
+    pub callsite: String,
+    #[serde(rename = "Parent IDs", default, deserialize_with = "or_default")]
+    pub parents: Vec<i32>,
+    #[serde(rename = "Barrier", default, deserialize_with = "or_default")]
+    pub barrier: bool,
+    #[serde(rename = "DeterministicLevel")]
+    pub output_level: Option<String>,
+}
+
+/// The operation that made an RDD, and the one around it.
+#[derive(Debug, Deserialize)]
+pub struct Scope {
+    #[serde(default, deserialize_with = "or_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
+    pub parent: Option<Box<Scope>>,
+}
+
+/// The log has a scope as text with JSON in it.
+fn scope<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Scope>, D::Error> {
+    let text: Option<Cow<str>> = Option::deserialize(deserializer)?;
+    text.map(|text| serde_json::from_str(&text)).transpose().map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Deserialize)]

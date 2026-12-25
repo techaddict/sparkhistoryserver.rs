@@ -185,7 +185,7 @@ pub struct Stage {
     pub saved_tasks: usize,
     job_ids: BTreeSet<i32>,
     description: Option<String>,
-    pool: String,
+    pub pool: String,
     active: i32,
     completed: i32,
     failed: i32,

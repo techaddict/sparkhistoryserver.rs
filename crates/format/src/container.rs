@@ -31,6 +31,8 @@ pub enum BlockKind {
     Environment = 7,
     ResourceProfiles = 8,
     Rdds = 9,
+    /// Key: stage ID.
+    RddGraph = 12,
 }
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`.
