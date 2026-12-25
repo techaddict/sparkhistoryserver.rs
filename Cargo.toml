@@ -21,7 +21,8 @@ protox = "0.9"
 rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = { version = "1", features = ["raw_value", "unbounded_depth"] }
+serde_stacker = "0.1"
 snap = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["net", "rt-multi-thread"] }

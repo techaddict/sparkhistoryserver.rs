@@ -40,6 +40,11 @@ pub enum Event {
     StageCompleted(StageCompleted),
     TaskStart(Box<TaskStart>),
     TaskEnd(Box<TaskEnd>),
+    SqlStart(Box<SqlStart>),
+    SqlPlanUpdate(Box<SqlPlanUpdate>),
+    SqlMetrics(SqlMetrics),
+    SqlEnd(SqlEnd),
+    DriverUpdates(DriverUpdates),
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,14 +282,28 @@ pub struct ProcessInfo {
     pub log_url_info: Text,
 }
 
-/// The task updates are not read. They are empty in logs, except those of a driver that runs tasks
-/// itself, where they could only add zeros to tasks still running at the end of the log.
 #[derive(Debug, Deserialize)]
 pub struct MetricsUpdate {
     #[serde(rename = "Executor ID")]
     pub executor: String,
+    /// Empty in logs, except for a driver that runs tasks itself. Only SQL queries use it: for the
+    /// tasks themselves it could only add zeros to those still running at the end of the log.
+    #[serde(rename = "Metrics Updated", default, deserialize_with = "or_default")]
+    pub tasks: Vec<TaskUpdate>,
     #[serde(rename = "Executor Metrics Updated")]
     pub updates: Option<Vec<StagePeaks>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TaskUpdate {
+    #[serde(rename = "Task ID")]
+    pub task: i64,
+    #[serde(rename = "Stage ID")]
+    pub stage: i32,
+    #[serde(rename = "Stage Attempt ID")]
+    pub attempt: i32,
+    #[serde(rename = "Accumulator Updates", default)]
+    pub accumulables: Accumulables,
 }
 
 #[derive(Debug, Deserialize)]
@@ -514,6 +533,112 @@ impl TaskInfo {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SqlStart {
+    #[serde(rename = "executionId", deserialize_with = "or_default")]
+    pub id: i64,
+    #[serde(rename = "rootExecutionId")]
+    pub root: Option<i64>,
+    #[serde(rename = "queryId")]
+    pub query: Option<String>,
+    pub description: Option<String>,
+    pub details: Option<String>,
+    #[serde(rename = "physicalPlanDescription")]
+    pub plan_description: Option<String>,
+    #[serde(rename = "sparkPlanInfo", deserialize_with = "or_default")]
+    pub plan: PlanInfo,
+    #[serde(deserialize_with = "or_default")]
+    pub time: i64,
+    #[serde(rename = "modifiedConfigs", deserialize_with = "or_default")]
+    pub configs: Text,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlanInfo {
+    #[serde(rename = "nodeName")]
+    pub name: Option<String>,
+    #[serde(rename = "simpleString")]
+    pub text: Option<String>,
+    #[serde(deserialize_with = "or_default")]
+    pub children: Vec<PlanInfo>,
+    #[serde(deserialize_with = "or_default")]
+    pub metrics: Vec<MetricInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct MetricInfo {
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(rename = "accumulatorId", deserialize_with = "or_default")]
+    pub id: i64,
+    #[serde(rename = "metricType", deserialize_with = "or_default")]
+    pub kind: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SqlPlanUpdate {
+    #[serde(rename = "executionId", deserialize_with = "or_default")]
+    pub id: i64,
+    #[serde(rename = "physicalPlanDescription")]
+    pub plan_description: Option<String>,
+    #[serde(rename = "sparkPlanInfo", deserialize_with = "or_default")]
+    pub plan: PlanInfo,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SqlMetrics {
+    #[serde(rename = "executionId", deserialize_with = "or_default")]
+    pub id: i64,
+    #[serde(rename = "sqlPlanMetrics", deserialize_with = "or_default")]
+    pub metrics: Vec<MetricInfo>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SqlEnd {
+    #[serde(rename = "executionId", deserialize_with = "or_default")]
+    pub id: i64,
+    #[serde(deserialize_with = "or_default")]
+    pub time: i64,
+    #[serde(rename = "errorMessage")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DriverUpdates {
+    #[serde(rename = "executionId", deserialize_with = "or_default")]
+    pub id: i64,
+    /// Accumulator ID and value.
+    #[serde(rename = "accumUpdates", deserialize_with = "or_default")]
+    pub updates: Vec<(i64, i64)>,
+}
+
+/// Reads an event that has a plan. A plan can have more levels than the parser allows by default.
+fn deep<'a, T: Deserialize<'a>>(line: &'a str) -> Result<T> {
+    let mut json = serde_json::Deserializer::from_str(line);
+    json.disable_recursion_limit();
+    let event = T::deserialize(serde_stacker::Deserializer::new(&mut json))?;
+    json.end()?;
+    Ok(event)
+}
+
+fn parse_sql(name: &str, line: &str) -> Result<Option<Event>> {
+    Ok(Some(match name {
+        "SQLExecutionStart" => Event::SqlStart(deep(line)?),
+        "SQLAdaptiveExecutionUpdate" => Event::SqlPlanUpdate(deep(line)?),
+        "SQLAdaptiveSQLMetricUpdates" => Event::SqlMetrics(serde_json::from_str(line)?),
+        "SQLExecutionEnd" => Event::SqlEnd(serde_json::from_str(line)?),
+        "DriverAccumUpdates" => Event::DriverUpdates(serde_json::from_str(line)?),
+        _ => return Ok(None),
+    }))
+}
+
 #[derive(Deserialize)]
 struct Name {
     #[serde(rename = "Event")]
@@ -537,6 +662,13 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
         Some(rest) => Cow::Borrowed(rest.split('"').next().unwrap_or_default()),
         None => Cow::Owned(serde_json::from_str::<Name>(line)?.event),
     };
+    if let Some(name) = name.strip_prefix("org.apache.spark.sql.") {
+        return if let Some(name) = name.strip_prefix("execution.ui.SparkListener") {
+            parse_sql(name, line)
+        } else {
+            Ok(None)
+        };
+    }
     // Newer events have the full class name.
     let name = name.strip_prefix("org.apache.spark.scheduler.").unwrap_or(&name);
     let Some(name) = name.strip_prefix("SparkListener") else { return Ok(None) };

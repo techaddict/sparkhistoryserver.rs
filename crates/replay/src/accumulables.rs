@@ -8,6 +8,8 @@ use std::borrow::Cow;
 #[derive(Debug, Default)]
 pub struct Accumulables {
     pub user: Vec<AccumulableInfo>,
+    /// The new value of each, for the metrics of SQL queries. `None` when it is not a number.
+    pub updates: Vec<(i64, Option<i64>)>,
     /// How many the log has, with Spark's own.
     pub total: usize,
 }
@@ -50,12 +52,18 @@ impl<'de> Deserialize<'de> for Accumulables {
                 let mut list = Accumulables::default();
                 while let Some(raw) = seq.next_element::<Raw>()? {
                     list.total += 1;
+                    let internal = |name: &Text| name.0.starts_with("internal.metrics.");
+                    if let Some(update) =
+                        raw.update.filter(|_| !raw.name.as_ref().is_some_and(internal))
+                    {
+                        list.updates.push((raw.id, text(update).parse().ok()));
+                    }
                     if raw.internal != Some(true) && raw.metadata.is_none_or(|m| m.0 != "sql") {
                         list.user.push(AccumulableInfo {
                             id: raw.id,
                             name: raw.name.map(|name| name.0.into_owned()),
-                            update: raw.update.map(text),
-                            value: raw.value.map(text),
+                            update: raw.update.map(|update| text(update).into_owned()),
+                            value: raw.value.map(|value| text(value).into_owned()),
                         });
                     }
                 }
@@ -67,10 +75,12 @@ impl<'de> Deserialize<'de> for Accumulables {
 }
 
 /// The value as Jackson's `asText` gives it. Spark writes user values as strings.
-fn text(value: &RawValue) -> String {
+fn text(value: &RawValue) -> Cow<'_, str> {
     match value.get().as_bytes().first() {
-        Some(b'"') => serde_json::from_str(value.get()).unwrap_or_default(),
-        Some(b'[' | b'{') => String::new(),
-        _ => value.get().to_owned(),
+        Some(b'"') => {
+            serde_json::from_str(value.get()).map_or(Cow::Borrowed(""), |text: Text| text.0)
+        }
+        Some(b'[' | b'{') => Cow::Borrowed(""),
+        _ => Cow::Borrowed(value.get()),
     }
 }

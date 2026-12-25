@@ -7,6 +7,7 @@ mod quantiles;
 mod query;
 mod response;
 pub mod server;
+mod sql;
 mod stages;
 mod tasks;
 
@@ -58,7 +59,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
     }
 }
 
-const PAGES: [&str; 9] = [
+const PAGES: [&str; 10] = [
     "jobs",
     "stages",
     "executors",
@@ -68,6 +69,7 @@ const PAGES: [&str; 9] = [
     "environment",
     "holdstatus",
     "threads",
+    "sql",
 ];
 
 /// Milliseconds since 1970.

@@ -4,6 +4,7 @@ pub mod container;
 pub mod json;
 pub mod peaks;
 pub mod tasks;
+pub mod text;
 
 #[allow(clippy::large_enum_variant)]
 pub mod proto {

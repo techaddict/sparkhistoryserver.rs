@@ -2,6 +2,8 @@
 //! Spark's API returns some lists in this order, so ours must too. Follows Scala 2.13. Neither map
 //! ever shrinks.
 
+use std::collections::HashSet;
+
 /// Tracks how large the table of one map has grown.
 #[derive(Debug, Clone, Copy)]
 pub struct Table {
@@ -125,5 +127,39 @@ impl ConcurrentKeys {
             let bucket = self.bucket(*key);
             (bucket, self.buckets[bucket].iter().position(|other| other == key))
         });
+    }
+}
+
+/// The order of an immutable `Set[Int]`, or of the keys of a `Map[Int, _]`, to which `values` were
+/// added in turn: up to four stay as added, and more become a tree with 32 branches per level.
+pub fn small_set_order(values: &[i32]) -> Vec<i32> {
+    let mut seen = HashSet::new();
+    let mut values: Vec<i32> = values.iter().copied().filter(|value| seen.insert(*value)).collect();
+    if values.len() > 4 {
+        // Any order will do, as long as values with the same branch are next to each other.
+        values.sort_unstable_by_key(|value| hash_int(*value).reverse_bits());
+        let mut ordered = Vec::with_capacity(values.len());
+        add_branch(&values, 0, &mut ordered);
+        return ordered;
+    }
+    values
+}
+
+/// `Hashing.improve` in Scala.
+fn hash_int(value: i32) -> u32 {
+    let hash = (value as u32).wrapping_add(!((value as u32) << 9));
+    let hash = hash ^ (hash >> 14);
+    let hash = hash.wrapping_add(hash << 4);
+    hash ^ (hash >> 10)
+}
+
+/// The values that have a branch of their own come before those that share one.
+fn add_branch(values: &[i32], level: u32, ordered: &mut Vec<i32>) {
+    let branch = |value: &i32| (hash_int(*value) >> (5 * level)) & 31;
+    let mut branches: Vec<_> = values.chunk_by(|a, b| branch(a) == branch(b)).collect();
+    branches.sort_by_key(|values| branch(&values[0]));
+    ordered.extend(branches.iter().filter(|values| values.len() == 1).map(|values| values[0]));
+    for shared in branches.iter().filter(|values| values.len() > 1) {
+        add_branch(shared, level + 1, ordered);
     }
 }

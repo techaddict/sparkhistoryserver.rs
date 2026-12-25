@@ -2,7 +2,9 @@
 //! it saves most things only when they end, and those still open once more at the end of the log.
 mod executors;
 mod kept;
+mod plan;
 mod rdd_graph;
+mod sql;
 mod stages;
 mod storage;
 mod tasks;
@@ -21,6 +23,7 @@ use shs_format::proto::{
     ProcessSummary, Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData,
     StageDetail, StageId, Stages, StreamBlock, TaskResourceRequest,
 };
+use sql::Sql;
 use stages::{ACTIVE, COMPLETE, Job, PENDING, RUNNING, SKIPPED, Stage};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,6 +58,7 @@ pub struct State {
     processes: BTreeMap<String, ProcessSummary>,
     rdds: BTreeMap<i32, Rdd>,
     tasks: Tasks,
+    sql: Sql,
     /// The stages in each scheduler pool.
     pools: BTreeMap<String, BTreeSet<i32>>,
     /// By block and executor.
@@ -94,6 +98,7 @@ impl State {
             processes: BTreeMap::new(),
             rdds: BTreeMap::new(),
             tasks: Tasks::default(),
+            sql: Sql::new(limits.sql_executions),
             pools: BTreeMap::new(),
             stream_blocks: BTreeMap::new(),
             graphs: HashMap::new(),
@@ -109,8 +114,14 @@ impl State {
 
     pub fn apply(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::TaskStart(e) => self.task_start(*e),
-            Event::TaskEnd(e) => self.task_end(*e)?,
+            Event::TaskStart(e) => {
+                self.sql.task_started(&e);
+                self.task_start(*e);
+            }
+            Event::TaskEnd(e) => {
+                self.sql.task_ended(&e);
+                self.task_end(*e)?;
+            }
             Event::LogStart(e) => self.spark_version = e.version,
             Event::AppStart(e) => self.app_start(e)?,
             Event::AppEnd(e) => self.app_end(e),
@@ -129,6 +140,7 @@ impl State {
             }
             Event::ProcessAdded(e) => self.process_added(e),
             Event::MetricsUpdate(e) => {
+                e.tasks.iter().for_each(|task| self.sql.task_updated(task));
                 for update in e.updates.unwrap_or_default() {
                     let stage = (update.stage, update.attempt);
                     self.executor_metrics(stage, &e.executor, &update.metrics, false);
@@ -137,10 +149,26 @@ impl State {
             Event::StageMetrics(e) => {
                 self.executor_metrics((e.stage, e.attempt), &e.executor, &e.metrics, true);
             }
-            Event::JobStart(e) => self.job_start(e)?,
-            Event::JobEnd(e) => self.job_end(&e)?,
-            Event::StageSubmitted(e) => self.stage_submitted(e),
+            Event::JobStart(e) => {
+                self.sql.job_started(&e, &mut self.writer)?;
+                self.job_start(e)?;
+            }
+            Event::JobEnd(e) => {
+                self.sql.job_ended(&e, &mut self.writer)?;
+                self.job_end(&e)?;
+            }
+            Event::StageSubmitted(e) => {
+                self.sql.stage_submitted(&e.info);
+                self.stage_submitted(e);
+            }
             Event::StageCompleted(e) => self.stage_completed(e)?,
+            Event::SqlStart(e) => {
+                self.sql.started(*e, &mut self.writer)?;
+            }
+            Event::SqlPlanUpdate(e) => self.sql.plan_changed(*e, &mut self.writer)?,
+            Event::SqlMetrics(e) => self.sql.metrics_added(e, &mut self.writer)?,
+            Event::SqlEnd(e) => self.sql.ended(e, &mut self.writer)?,
+            Event::DriverUpdates(e) => self.sql.driver_updates(e),
         }
         Ok(())
     }
@@ -745,6 +773,7 @@ impl State {
         let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
 
         let mut writer = self.writer;
+        self.sql.finish(&mut writer)?;
         writer.add(BlockKind::App, 0, 0, &pack(&app)?)?;
         writer.add(BlockKind::Jobs, 0, 0, &pack(&Jobs { jobs })?)?;
         writer.add(BlockKind::Stages, 0, 0, &pack(&stages)?)?;

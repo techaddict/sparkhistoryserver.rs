@@ -383,12 +383,69 @@ message TaskResourceRequest {
   double amount = 2;
 }
 
-// ---- The graph of a stage's RDDs ----
+// ---- SQL ----
+
+message SqlExecutions {
+  repeated SqlExecution executions = 1;
+}
+
+message SqlExecution {
+  int64 id = 1;
+  // Its own ID, or that of the query that started it.
+  int64 root_execution_id = 2;
+  optional string query_id = 3;
+  optional string description = 4;
+  int64 submission_time = 5;
+  optional int64 completion_time = 6;
+  // Empty for a query that went well. Logs before Spark 3.4 have none.
+  optional string error_message = 7;
+  // In Spark's order.
+  repeated SqlJob jobs = 8;
+  repeated int32 stages = 9;
+  bool dropped = 10;
+}
+
+message SqlJob {
+  int32 id = 1;
+  string status = 2;
+}
+
+// The parts of a query that only its own page needs.
+message SqlDetail {
+  optional string details = 1;
+  optional string physical_plan_description = 2;
+  map<string, string> modified_configs = 3;
+  repeated PlanNode nodes = 4;
+  repeated GraphEdge edges = 5;
+  // Text by accumulator ID.
+  map<int64, string> metric_values = 6;
+  // Whether the metrics were added up, even if there are none.
+  bool has_metrics = 7;
+  bool has_graph = 8;
+}
+
+message PlanNode {
+  int64 id = 1;
+  string name = 2;
+  optional string desc = 3;
+  repeated PlanMetric metrics = 4;
+  bool is_cluster = 5;
+  // Of a cluster.
+  repeated PlanNode children = 6;
+}
+
+message PlanMetric {
+  string name = 1;
+  int64 accumulator_id = 2;
+  string metric_type = 3;
+}
 
 message GraphEdge {
   int64 from_id = 1;
   int64 to_id = 2;
 }
+
+// ---- The graph of a stage's RDDs ----
 
 message RddGraph {
   repeated GraphEdge edges = 1;

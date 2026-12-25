@@ -31,6 +31,9 @@ pub enum BlockKind {
     Environment = 7,
     ResourceProfiles = 8,
     Rdds = 9,
+    SqlExecutions = 10,
+    /// Key: execution ID.
+    SqlDetail = 11,
     /// Key: stage ID.
     RddGraph = 12,
 }

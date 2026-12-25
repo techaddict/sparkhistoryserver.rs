@@ -1,4 +1,6 @@
-use shs_replay::scala_order::{ConcurrentKeys, Table, hash_long, hash_pair, hash_str};
+use shs_replay::scala_order::{
+    ConcurrentKeys, Table, hash_long, hash_pair, hash_str, small_set_order,
+};
 
 #[test]
 fn hashes_follow_java_and_scala() {
@@ -78,4 +80,16 @@ fn keys_are_listed_as_in_a_concurrent_map() {
         (25, 0),
     ];
     assert_eq!(keys, expected);
+}
+
+#[test]
+fn small_sets_are_listed_as_a_tree() {
+    // What Scala 2.13 prints for these sets.
+    assert_eq!(small_set_order(&[9, 7, 9, 8, 1]), [9, 7, 8, 1]);
+    let order = [110, 106, 109, 113, 108, 112, 107, 111];
+    assert_eq!(small_set_order(&[106, 107, 108, 109, 110, 112, 113, 111]), order);
+    let order = [5, 1, 2047, 33, 65, 64, 3, 1_000_000, 31, 2, 70_000, 1025, -1];
+    let mut values = order;
+    values.sort_unstable();
+    assert_eq!(small_set_order(&values), order);
 }

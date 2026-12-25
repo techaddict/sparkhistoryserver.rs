@@ -29,3 +29,14 @@ fn civil(days: i64) -> (i64, i64, i64) {
     let day = day_of_year - (153 * shifted + 2) / 5 + 1;
     (year + era * 400 + i64::from(month <= 2), month, day)
 }
+
+/// Days from 1970 to the start of a month, after Howard Hinnant's `days_from_civil`.
+pub fn days(year: i64, month: i64) -> Option<i64> {
+    let months = year.checked_mul(12)? + month - 3; // counted from March
+    let (year, shifted) = (months.div_euclid(12), months.rem_euclid(12));
+    let era = year.div_euclid(400);
+    let year_of_era = year.rem_euclid(400);
+    let day_of_year = (153 * shifted + 2) / 5;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}

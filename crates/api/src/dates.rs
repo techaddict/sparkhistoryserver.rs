@@ -1,6 +1,8 @@
 //! Reads the dates in a query, after Spark's `SimpleDateParam`. Java is lenient here: numbers can
 //! have any length, too large ones roll over, and what follows a complete date is ignored.
 
+use shs_format::json::days;
+
 const DAY: i64 = 86_400_000;
 
 /// Accepts `2015-02-03T16:42:40.000GMT` and `2015-02-03`. Milliseconds since 1970.
@@ -12,17 +14,6 @@ pub fn parse(text: &str) -> Option<i64> {
     let day = day.checked_mul(DAY)?;
     // Like Spark, take only the day when the rest is not a time with a zone.
     Some(day.wrapping_add(time(rest).unwrap_or(0)))
-}
-
-/// Days from 1970 to the start of a month, after Howard Hinnant's `days_from_civil`.
-fn days(year: i64, month: i64) -> Option<i64> {
-    let months = year.checked_mul(12)? + month - 3; // counted from March
-    let (year, shifted) = (months.div_euclid(12), months.rem_euclid(12));
-    let era = year.div_euclid(400);
-    let year_of_era = year.rem_euclid(400);
-    let day_of_year = (153 * shifted + 2) / 5;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    Some(era * 146_097 + day_of_era - 719_468)
 }
 
 /// `T16:42:40.000GMT`, in milliseconds since the start of the day in GMT.

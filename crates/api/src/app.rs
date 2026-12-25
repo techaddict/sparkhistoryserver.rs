@@ -1,8 +1,8 @@
 //! One application's pages: everything under `/applications/<id>`, or `<id>/<attempt>`.
 use crate::query::Query;
 use crate::response::{Failure, Reply, bad_request, json, not_found, unavailable};
-use crate::stages;
 use crate::tasks::Logs;
+use crate::{sql, stages};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Serialize;
@@ -23,7 +23,7 @@ const DRIVER: &str = "driver";
 /// An open history file.
 pub struct OpenApp {
     pub info: App,
-    reader: Reader,
+    pub reader: Reader,
     /// Stages whose tasks Spark dropped. It can still save such a stage once more.
     dropped_tasks: HashSet<(i32, i32)>,
 }
@@ -92,6 +92,9 @@ pub fn handle(app: &OpenApp, page: &[&str], path: &str, query: &Query) -> Reply 
         ["storage", "rdd"] => rdds(app),
         ["storage", "rdd", id] => rdd(app, number(id).map_err(|_| unknown())?),
         ["environment"] => environment(app),
+        ["sql"] => sql::list(app, query),
+        ["sql", "sqlTable"] => sql::table(app, query),
+        ["sql", id] => sql::one(app, id, query),
         ["holdstatus"] => Err(unavailable("Hold status not available through the history server.")),
         ["executors", id, "threads"] => threads(id),
         ["threads"] => threads(query.first("executorId").unwrap_or_default()),
