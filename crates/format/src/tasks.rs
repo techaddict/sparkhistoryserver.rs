@@ -1,10 +1,9 @@
 //! One stage's tasks, stored by column so a page decodes only the columns it needs.
+use crate::container::{compress, decompress};
 use crate::proto::{ColumnMeta, Dictionary, TaskHeader};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::collections::HashMap;
-
-const ZSTD_LEVEL: i32 = 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
@@ -50,13 +49,13 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
         };
         ensure!(values.len() == rows, "column {id} has {} rows, expected {rows}", values.len());
         let (base, width, raw) = pack(values);
-        let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL)?;
+        let packed = compress(&raw)?;
         let (offset, len) = (body.len() as u64, packed.len() as u64);
         body.extend_from_slice(&packed);
         let dict_offset = body.len() as u64;
         if let Some(values) = dict {
             let values = Dictionary { values: values.clone() }.encode_to_vec();
-            body.extend_from_slice(&zstd::encode_all(&values[..], ZSTD_LEVEL)?);
+            body.extend_from_slice(&compress(&values)?);
         }
         metas.push(ColumnMeta {
             id: *id,
@@ -145,7 +144,7 @@ impl TaskBlock {
         let meta = meta.with_context(|| format!("no task column {id}"))?;
         let packed = self.part(meta.offset, meta.len)?;
         ensure!(meta.width <= 8, "column {id} has the wrong width");
-        let raw = zstd::bulk::decompress(packed, self.rows() * meta.width as usize)?;
+        let raw = decompress(packed, self.rows() * meta.width as usize)?;
         let values = unpack(meta.base, meta.width, &raw, self.rows())?;
         if !meta.text {
             return Ok(Column::Int(values));

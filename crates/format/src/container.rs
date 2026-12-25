@@ -2,11 +2,13 @@
 use crate::proto::{BlockRef, Index};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
 pub const VERSION: u16 = 3;
@@ -177,9 +179,26 @@ impl Reader {
     }
 }
 
+thread_local! {
+    // Kept, as setting one up takes longer than its work on a column of a small stage.
+    static COMPRESSOR: RefCell<Compressor<'static>> =
+        RefCell::new(Compressor::new(ZSTD_LEVEL).expect("the level is valid"));
+    static DECOMPRESSOR: RefCell<Decompressor<'static>> =
+        RefCell::new(Decompressor::new().expect("no dictionary to load"));
+}
+
+pub(crate) fn compress(bytes: &[u8]) -> Result<Vec<u8>> {
+    Ok(COMPRESSOR.with_borrow_mut(|zstd| zstd.compress(bytes))?)
+}
+
+/// `capacity` is the most bytes that can come out.
+pub(crate) fn decompress(bytes: &[u8], capacity: usize) -> Result<Vec<u8>> {
+    Ok(DECOMPRESSOR.with_borrow_mut(|zstd| zstd.decompress(bytes, capacity))?)
+}
+
 /// How every block except the tasks is stored: a compressed Protobuf message.
 pub fn pack(message: &impl Message) -> Result<Vec<u8>> {
-    Ok(zstd::encode_all(&message.encode_to_vec()[..], ZSTD_LEVEL)?)
+    compress(&message.encode_to_vec())
 }
 
 pub fn unpack<M: Message + Default>(bytes: &[u8]) -> Result<M> {
