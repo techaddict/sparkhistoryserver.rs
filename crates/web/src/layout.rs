@@ -1,4 +1,5 @@
 //! The frame around every page, after Spark's `UIUtils`.
+use crate::app::AppPage;
 use crate::request::Request;
 use crate::text::text;
 use maud::{DOCTYPE, Markup, PreEscaped, html};
@@ -146,6 +147,77 @@ pub fn server_page(request: &Request, title: &str, needs: Needs, content: Markup
         (DOCTYPE)
         html lang="en" data-bs-theme="light" {
             (head(request, text(title), None, needs))
+            (body(main))
+        }
+    }
+}
+
+/// A page of one application.
+pub fn app_page(page: &AppPage, title: &str, needs: Needs, content: Markup) -> Markup {
+    app_page_with_help(page, title, "", needs, content)
+}
+
+pub fn app_page_with_help(
+    page: &AppPage,
+    title: &str,
+    help: &str,
+    needs: Needs,
+    content: Markup,
+) -> Markup {
+    let info = &page.app.info;
+    let root = page.request.root;
+    // Java counts UTF-16 code units.
+    let units: Vec<u16> = page.name.encode_utf16().collect();
+    let short = match units.len() {
+        ..36 => page.name.to_owned(),
+        _ => format!("{}...", String::from_utf16_lossy(&units[..32])),
+    };
+    let started = (info.start_time, page.request.date(info.start_time));
+    let main = html! {
+        nav."navbar navbar-expand-md navbar-light bg-light mb-4" {
+            .navbar-header { .navbar-brand { a href={ (root) "/" } { (logo(root)) } } }
+            button.navbar-toggler type="button" data-bs-toggle="collapse"
+                data-bs-target="#navbarCollapse" aria-controls="navbarCollapse"
+                aria-expanded="false" aria-label="Toggle navigation" {
+                span.navbar-toggler-icon {}
+            }
+            #navbarCollapse."collapse navbar-collapse" {
+                ul."navbar-nav me-auto" {
+                    @for tab in page.tabs() {
+                        li.nav-item.active[tab == page.tab] {
+                            a.nav-link href=(page.link(&format!("/{}/", tab.path()))) {
+                                (tab.name())
+                            }
+                        }
+                    }
+                }
+                span."navbar-text navbar-right d-none d-md-block" {
+                    strong.text-nowrap title=(text(page.name)) { (text(&short)) }
+                    " "
+                    span.text-nowrap { "application UI" }
+                }
+                button #theme-toggle type="button" title="Toggle dark mode"
+                    ."btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" {}
+            }
+        }
+        ."container-fluid flex-fill" {
+            .row { .col-12 {
+                h3."align-bottom text-nowrap overflow-hidden text-truncate" {
+                    (text(title)) " "
+                    @if !help.is_empty() {
+                        sup { "(" a data-bs-toggle="tooltip" title=(help) { "?" } ")" }
+                    }
+                }
+            } }
+            .row { .col-12 { (content) } }
+        }
+        (footer(&info.app_spark_version, &info.spark_user, Some(started)))
+    };
+    let full_title = html! { (text(page.name)) " - " (text(title)) };
+    html! {
+        (DOCTYPE)
+        html lang="en" data-bs-theme="light" {
+            (head(page.request, full_title, Some(&page.path), needs))
             (body(main))
         }
     }

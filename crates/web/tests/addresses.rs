@@ -6,6 +6,8 @@ use common::{get, get_below, site};
 #[test]
 fn every_address_answers_like_sparks() {
     let (site, _store) = site("api/tests/spark/logs", "");
+    let app = "/history/local-1422981780767";
+    let attempts = "/history/local-1426533911241";
     let cases = [
         ("/static", "301 /static/"),
         ("/static/webui.css", "text/css"),
@@ -17,22 +19,46 @@ fn every_address_answers_like_sparks() {
         ("/history/", "302 /"),
         ("/history/nope", "404 page"),
         ("/history/nope/jobs/", "404 page"),
+        // An application without attempts.
+        ("{app}", "301 {app}/"),
+        ("{app}/", "302 {app}/jobs/"),
+        ("{app}/jobs", "301 {app}/jobs/"),
+        ("{app}/jobs?x=1", "301 {app}/jobs/?x=1"),
+        ("{app}/nope/", "302 {app}/jobs/"),
+        ("{app}/jobs/json", "301 {app}/jobs/json/"),
+        ("{app}/jobs/json/", "json"),
+        ("{app}/jobs/job", "301 {app}/jobs/job/"),
+        ("{app}/stages/stage/kill/", "405 Method Not Allowed"),
+        ("{app}/stages/pool/", "400 Missing poolname parameter"),
+        ("{app}/stages/pool/?poolname=default", "400 Unknown pool: default"),
+        ("{app}/jobs/hold/", "405 Method Not Allowed"),
+        // One with two attempts.
+        ("{attempts}", "302 {attempts}/2/"),
+        ("{attempts}/", "302 {attempts}/2/"),
+        ("{attempts}?a=1", "302 {attempts}/2/?a=1"),
+        ("{attempts}/1", "301 {attempts}/1/"),
+        ("{attempts}/1/", "302 {attempts}/1/jobs/"),
+        ("{attempts}/7/", "404 page"),
     ];
     for (address, expected) in cases {
-        assert_eq!(get(&site, address), expected, "{address}");
+        let fill = |text: &str| text.replace("{app}", app).replace("{attempts}", attempts);
+        assert_eq!(get(&site, &fill(address)), fill(expected), "{address}");
     }
 }
 
 #[test]
-fn links_start_with_the_path_of_a_proxy() {
+fn links_and_redirects_start_with_the_path_of_a_proxy() {
     let (site, _store) = site("api/tests/spark/logs", "");
-    let page = get_below(&site, "/gateway/shs", "/");
-    assert!(page.contains("src=\"/gateway/shs/static/webui.js\""));
-    assert!(!page.contains("\"/static/"));
-    assert_eq!(get_below(&site, "/gateway/shs", "/history/"), "302 /gateway/shs/");
+    let app = "/history/local-1422981780767";
+    let to_jobs = get_below(&site, "/gateway/shs", &format!("{app}/"));
+    assert_eq!(to_jobs, format!("302 /gateway/shs{app}/jobs/"));
+    let jobs = get_below(&site, "/gateway/shs", &format!("{app}/jobs/"));
+    assert!(jobs.contains("src=\"/gateway/shs/static/webui.js\""));
+    assert!(jobs.contains(&format!("href=\"/gateway/shs{app}/stages/\"")));
+    assert!(!jobs.contains("\"/static/") && !jobs.contains("\"/history/"));
     // It is the client that sends the path, so it can't be trusted.
     for path in ["/a\"><script>", "//example.com", "javascript:"] {
-        let page = get_below(&site, path, "/");
-        assert!(page.contains("src=\"/static/webui.js\""), "{path}");
+        let jobs = get_below(&site, path, &format!("{app}/jobs/"));
+        assert!(jobs.contains("src=\"/static/webui.js\""), "{path}");
     }
 }

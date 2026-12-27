@@ -84,6 +84,10 @@ impl<'a> Request<'a> {
         };
         self.param(name).map(flag).transpose()
     }
+
+    pub fn date(&self, ms: i64) -> String {
+        self.site.clock.date(ms)
+    }
 }
 
 /// Spark's `XssSafeRequest`: no line breaks and single quotes, and no HTML.

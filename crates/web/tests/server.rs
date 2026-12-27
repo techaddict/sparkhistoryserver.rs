@@ -43,12 +43,12 @@ fn get(address: SocketAddr, path: &str, headers: &str) -> (String, String, Vec<u
 #[test]
 fn only_the_scripts_of_a_page_may_run_on_it() {
     let (address, _store) = start();
-    let (status, headers, body) = get(address, "/", "");
+    let (status, headers, body) = get(address, "/history/app-rules/jobs/", "");
     assert_eq!(status, "http/1.1 200 ok");
     let nonce = headers.split("'nonce-").nth(1).unwrap().split('\'').next().unwrap();
     let body = String::from_utf8(body).unwrap();
     assert!(body.contains(&format!("<script nonce=\"{nonce}\">")));
-    let (_, others, _) = get(address, "/", "");
+    let (_, others, _) = get(address, "/history/app-rules/jobs/", "");
     assert!(!others.contains(nonce));
     for header in [
         "cache-control: no-cache, no-store, must-revalidate",
@@ -80,10 +80,10 @@ fn browsers_can_keep_static_files() {
 #[test]
 fn an_error_is_a_page_without_markup_from_the_address() {
     let (address, _store) = start();
-    let (status, _, body) = get(address, "/history/%3Cb%3E/", "");
-    assert_eq!(status, "http/1.1 404 not found");
+    let (status, _, body) = get(address, "/history/app-rules/stages/pool/?poolname=%3Cb%3E", "");
+    assert_eq!(status, "http/1.1 400 bad request");
     let body = String::from_utf8(body).unwrap();
-    assert!(body.contains("Application &lt;b&gt; not found.") && !body.contains("<b>"));
+    assert!(body.contains("Unknown pool") && !body.contains("<b>"));
 }
 
 #[test]

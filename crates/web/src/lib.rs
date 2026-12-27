@@ -1,5 +1,6 @@
 //! The pages of Spark's history server. `Site::get` answers a request without any network, so
 //! tests can call it directly.
+mod app;
 mod layout;
 mod pages;
 mod request;
@@ -7,9 +8,10 @@ pub mod server;
 pub mod settings;
 pub mod text;
 
+use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
-use maud::Markup;
-use pages::home;
+use maud::{Markup, html};
+use pages::{environment, executors, home};
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
 pub use request::{Site, Visit};
@@ -58,8 +60,90 @@ impl Site {
             ["history", ""] => {
                 Answer::Redirect { to: format!("{}/", request.root), permanent: false }
             }
-            ["history", id, ..] => page(404, Ok(home::not_found(&request, id))),
+            ["history", id, ref rest @ ..] => self.application(&request, id, rest, path, query),
             _ => page(200, home::show(&request)),
+        }
+    }
+
+    fn application(
+        &self,
+        request: &Request,
+        id: &str,
+        rest: &[&str],
+        path: &str,
+        query: &str,
+    ) -> Answer {
+        let not_found = || page(404, Ok(home::not_found(request, id)));
+        let Some((newest, name)) = self.library.newest(id) else { return not_found() };
+        // An application without attempts comes first, and then the first part is an attempt.
+        let (app, rest) = match (self.library.attempt(id, None), rest) {
+            (Some(app), rest) => (app, rest),
+            (None, [] | [""]) => {
+                let newest = app_path("", newest).split_off("/history/".len());
+                let to = format!("{}{newest}", path.trim_end_matches('/'));
+                return Answer::Redirect { to: with_query(&to, query), permanent: false };
+            }
+            (None, [attempt, rest @ ..]) => match self.library.attempt(id, Some(attempt)) {
+                Some(app) => (app, rest),
+                None => return not_found(),
+            },
+        };
+        let with_slash = || Answer::Redirect { to: with_query(path, query), permanent: true };
+        let (tab, page_name) = match rest {
+            [] => return with_slash(),
+            [tab, page_name @ ..] => (*tab, page_name),
+        };
+        let sections = match app.sections() {
+            Ok(sections) => sections,
+            Err(error) => return failed(error.into()),
+        };
+        let base = app_path(id, app.attempt());
+        let Some(tab) = Tab::all(sections).find(|known| known.path() == tab) else {
+            let to = format!("{}{base}/jobs/", request.root);
+            return Answer::Redirect { to, permanent: false };
+        };
+        let context = AppPage { request, app, name, tab, sections, path: base };
+        match page_name {
+            [] | ["json"] => with_slash(),
+            ["json", ..] => Answer::Json,
+            [name] if tab.pages().contains(name) => with_slash(),
+            [name, "json"] if tab.pages().contains(name) => with_slash(),
+            [name, "json", ..] if tab.pages().contains(name) => Answer::Json,
+            _ if is_action(tab, page_name) => {
+                Answer::Error { status: 405, message: "Method Not Allowed".into() }
+            }
+            [name, ..] => {
+                let name = Some(*name).filter(|name| tab.pages().contains(name));
+                page(200, show(&context, tab, name.unwrap_or_default()))
+            }
+        }
+    }
+}
+
+/// The parts of Spark's UI that change a running application.
+fn is_action(tab: Tab, page: &[&str]) -> bool {
+    matches!(
+        (tab, page),
+        (Tab::Jobs, ["job", "kill", ..] | ["hold" | "resume", ..])
+            | (Tab::Stages, ["stage", "kill", ..])
+    )
+}
+
+fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
+    match (tab, name) {
+        // Pools are only known while an application runs.
+        (Tab::Stages, "pool") => {
+            let name = page.request.param("poolname").filter(|name| !name.is_empty());
+            Err(request::bad(match name {
+                Some(name) => format!("Unknown pool: {name}"),
+                None => "Missing poolname parameter".into(),
+            }))
+        }
+        (Tab::Environment, "") => Ok(environment::show(page)),
+        (Tab::Executors, "") => Ok(executors::show(page)),
+        _ => {
+            let content = html! { p { "This server does not have this page yet." } };
+            Ok(layout::app_page(page, tab.name(), layout::Needs::default(), content))
         }
     }
 }
