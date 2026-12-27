@@ -22,3 +22,4 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
 - [Plan 1: file format and speed test](docs/superpowers/plans/2026-12-24-history-file-format-and-speed-test.md)
 - [Plan 2: replay rules and REST API](docs/superpowers/plans/2026-12-24-replay-rules-and-rest-api.md)
 - [Plan 3: SQL, streaming and limits](docs/superpowers/plans/2026-12-24-sql-streaming-and-limits.md)
+- [Plan 4: web pages for jobs, stages, storage, environment and executors](docs/superpowers/plans/2026-12-27-web-pages.md)
