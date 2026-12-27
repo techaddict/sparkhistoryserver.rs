@@ -9,6 +9,8 @@ pub struct Limits {
     pub stages: usize,
     pub tasks_per_stage: usize,
     pub dead_executors: usize,
+    /// How many RDDs without a parent the graph of a stage shows. The others are not stored.
+    pub root_rdds: usize,
     pub sql_executions: usize,
     pub streaming_queries: usize,
     pub streaming_progress: usize,
@@ -25,6 +27,7 @@ impl Default for Limits {
             stages: 1000,
             tasks_per_stage: 100_000,
             dead_executors: 100,
+            root_rdds: i32::MAX as usize,
             sql_executions: 1000,
             streaming_queries: 100,
             streaming_progress: 100,
@@ -38,12 +41,13 @@ impl Default for Limits {
 
 impl Limits {
     /// Each limit by the name of Spark's setting for it.
-    fn settings(&mut self) -> [(&'static str, &mut usize); 11] {
+    fn settings(&mut self) -> [(&'static str, &mut usize); 12] {
         [
             ("spark.ui.retainedJobs", &mut self.jobs),
             ("spark.ui.retainedStages", &mut self.stages),
             ("spark.ui.retainedTasks", &mut self.tasks_per_stage),
             ("spark.ui.retainedDeadExecutors", &mut self.dead_executors),
+            ("spark.ui.dagGraph.retainedRootRDDs", &mut self.root_rdds),
             ("spark.sql.ui.retainedExecutions", &mut self.sql_executions),
             ("spark.sql.streaming.ui.retainedQueries", &mut self.streaming_queries),
             ("spark.sql.streaming.ui.retainedProgressUpdates", &mut self.streaming_progress),
@@ -64,18 +68,24 @@ impl Limits {
     /// settings are ignored.
     pub fn from_properties(text: &str) -> Result<Self> {
         let mut limits = Self::default();
-        let between = |c: char| c.is_whitespace() || c == '=' || c == ':';
-        for line in text.lines().map(str::trim) {
-            let (key, value) = line.split_at(line.find(between).unwrap_or(line.len()));
+        for (key, value) in properties(text) {
             for (name, limit) in limits.settings() {
                 if name == key {
-                    let value = value.trim_start_matches(between);
                     *limit = value.parse().with_context(|| format!("{key} is {value:?}"))?;
                 }
             }
         }
         Ok(limits)
     }
+}
+
+/// The settings in the text of a properties file.
+pub fn properties(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    let between = |c: char| c.is_whitespace() || c == '=' || c == ':';
+    text.lines().map(str::trim).map(move |line| {
+        let (key, value) = line.split_at(line.find(between).unwrap_or(line.len()));
+        (key, value.trim_start_matches(between))
+    })
 }
 
 /// How many of `count` entries go. At least a tenth of the limit, so that this is not needed for

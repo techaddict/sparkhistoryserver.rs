@@ -531,3 +531,22 @@ fn texts_sort_by_utf_16_like_in_java() {
     let answers = ask_stage(&tasks, &[sorted_by("Host", "asc")]);
     assert_eq!(task_ids(&answers[0].1), [2, 1, 0]);
 }
+
+/// The pages show the links to an executor's logs in the order of the answer.
+#[test]
+fn the_logs_of_an_executor_are_in_sparks_order() {
+    let (_store, library) = open("spark/logs");
+    let answer =
+        shs_api::get(&library, "/api/v1/applications/app-20161115172038-0000/executors", "");
+    let text = String::from_utf8(answer.body).unwrap();
+    let first = |part: &str| {
+        part.trim_start_matches([' ', '\n', '"']).split('"').next().unwrap().to_owned()
+    };
+    // Of the driver, which has none, and of executors 3, 2, 1 and 0.
+    let logs: Vec<_> = text
+        .split("\"executorLogs\"")
+        .skip(1)
+        .map(|part| first(&part[part.find('{').unwrap() + 1..]))
+        .collect();
+    assert_eq!(logs[1..], ["stderr", "stderr", "stderr", "stdout"]);
+}

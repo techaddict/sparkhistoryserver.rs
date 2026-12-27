@@ -1,4 +1,6 @@
-//! Dates the way Spark's REST API writes them, such as `2015-02-03T16:43:07.191GMT`.
+//! Dates the way Spark's REST API writes them, such as `2015-02-03T16:43:07.191GMT`, and maps that
+//! keep their order.
+use crate::proto::{ResourceEntry, TextEntry};
 use serde::Serializer;
 
 pub fn format_date(ms: i64) -> String {
@@ -15,6 +17,17 @@ pub fn date<S: Serializer>(ms: &i64, serializer: S) -> Result<S::Ok, S::Error> {
 /// The field is left out when there is no date, so `None` never gets here.
 pub fn optional_date<S: Serializer>(ms: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&format_date(ms.unwrap_or_default()))
+}
+
+pub fn text_map<S: Serializer>(entries: &[TextEntry], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(entries.iter().map(|entry| (&entry.key, &entry.value)))
+}
+
+pub fn resource_map<S: Serializer>(
+    entries: &[ResourceEntry],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(entries.iter().map(|entry| (&entry.key, &entry.value)))
 }
 
 /// Days since 1970 to a date, after Howard Hinnant's `civil_from_days`.

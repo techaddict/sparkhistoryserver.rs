@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 const HEADER_LEN: u64 = 6;
 const TRAILER_LEN: u64 = 12;
 pub const FILE_NAME: &str = "app.shs";

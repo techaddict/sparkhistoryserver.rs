@@ -8,7 +8,8 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shs_format::columns::{self as c, METRIC_COUNT, metric as m};
-use shs_format::json;
+use shs_format::json::{self, text_map};
+use shs_format::proto::TextEntry;
 use shs_format::tasks::{Column, TaskBlock};
 use std::collections::BTreeMap;
 
@@ -49,7 +50,7 @@ impl Order {
     }
 }
 
-pub type Logs = BTreeMap<String, BTreeMap<String, String>>;
+pub type Logs = BTreeMap<String, Vec<TextEntry>>;
 
 /// The numbers behind the pages of one stage.
 pub struct Tasks<'a> {
@@ -80,7 +81,8 @@ pub struct TaskData<'a> {
     error_message: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     task_metrics: Option<TaskMetrics>,
-    executor_logs: &'a BTreeMap<String, String>,
+    #[serde(serialize_with = "text_map")]
+    executor_logs: &'a [TextEntry],
     scheduler_delay: i64,
     getting_result_time: i64,
 }
@@ -428,7 +430,6 @@ impl<'a> Tasks<'a> {
             times: Times::read(block, self.log_modified)?,
             metrics,
             logs,
-            no_logs: BTreeMap::new(),
         };
         Ok(TaskRows { rows, table: Some(table) })
     }
@@ -499,7 +500,6 @@ struct Table<'a> {
     times: Times,
     metrics: Vec<Vec<i64>>,
     logs: &'a Logs,
-    no_logs: BTreeMap<String, String>,
 }
 
 impl Table<'_> {
@@ -532,7 +532,7 @@ impl Table<'_> {
             accumulator_updates: &self.accumulators[self.accumulator_codes[row] as usize],
             error_message: (self.has_error[row] == 1).then(|| self.error.get(row)),
             task_metrics: has_metrics.then(|| TaskMetrics::new(&metric)),
-            executor_logs: self.logs.get(executor).unwrap_or(&self.no_logs),
+            executor_logs: self.logs.get(executor).map_or(&[], Vec::as_slice),
             scheduler_delay: match finished && has_metrics && duration.is_some() {
                 true => times.scheduler_delay(row, &metric),
                 false => 0,

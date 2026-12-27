@@ -2,14 +2,18 @@
 use crate::accumulables::Accumulables;
 use crate::metrics::{ExecutorMetrics, Metrics};
 use crate::reason::Reason;
+use crate::scala_order::{Table, hash_pair, hash_str, string_map_order};
 use crate::state::plan::Graph;
 use anyhow::Result;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::de::StrRead;
 use serde_json::value::RawValue;
+use shs_format::proto::TextEntry;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
 
 /// Spark reads a `null` like a missing field.
 fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
@@ -19,6 +23,59 @@ fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
 }
 
 pub type Text = BTreeMap<String, String>;
+
+/// A map in the order of the log.
+#[derive(Debug)]
+pub struct Entries<T>(pub Vec<(String, T)>);
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl Entries<String> {
+    /// In the order of the map that Spark's `JsonProtocol.mapFromJson` makes.
+    pub fn in_protocol_order(mut self) -> Vec<TextEntry> {
+        // On its way, the map is a `mutable.HashSet` of pairs.
+        let table = Table::with_len(self.0.len());
+        self.0.sort_by_key(|(key, value)| table.key(hash_pair((hash_str(key), hash_str(value)))));
+        self.into_text()
+    }
+
+    /// In the order of the map that a Scala program makes from the log.
+    pub fn into_text(mut self) -> Vec<TextEntry> {
+        string_map_order(&mut self.0, |(key, _)| key);
+        self.0.into_iter().map(|(key, value)| TextEntry { key, value }).collect()
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Ordered<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Ordered<T> {
+            type Value = Entries<T>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<T>, A::Error> {
+                let mut entries: Vec<(String, T)> = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, T>()? {
+                    match entries.iter_mut().find(|(known, _)| *known == key) {
+                        Some(entry) => entry.1 = value,
+                        None => entries.push((key, value)),
+                    }
+                }
+                Ok(Entries(entries))
+            }
+        }
+
+        deserializer.deserialize_map(Ordered(PhantomData))
+    }
+}
 
 #[derive(Debug)]
 pub enum Event {
@@ -74,9 +131,9 @@ pub struct AppStart {
     #[serde(rename = "App Attempt ID")]
     pub attempt: Option<String>,
     #[serde(rename = "Driver Logs")]
-    pub driver_logs: Option<Text>,
+    pub driver_logs: Option<Entries<String>>,
     #[serde(rename = "Driver Attributes")]
-    pub driver_attributes: Option<Text>,
+    pub driver_attributes: Option<Entries<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,11 +207,11 @@ pub struct ExecutorInfo {
     #[serde(rename = "Total Cores")]
     pub cores: i32,
     #[serde(rename = "Log Urls", default, deserialize_with = "or_default")]
-    pub logs: Text,
+    pub logs: Entries<String>,
     #[serde(rename = "Attributes")]
-    pub attributes: Option<Text>,
+    pub attributes: Option<Entries<String>>,
     #[serde(rename = "Resources")]
-    pub resources: Option<BTreeMap<String, Resource>>,
+    pub resources: Option<Entries<Resource>>,
     #[serde(rename = "Resource Profile Id")]
     pub profile: Option<i32>,
 }
@@ -287,7 +344,7 @@ pub struct ProcessInfo {
     pub host_port: String,
     pub cores: i32,
     #[serde(default, deserialize_with = "or_default")]
-    pub log_url_info: Text,
+    pub log_url_info: Entries<String>,
 }
 
 #[derive(Debug, Deserialize)]

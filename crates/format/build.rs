@@ -27,6 +27,9 @@ const NOT_IN_API: [&str; 7] = [
     "ExecutorSummary.dropped",
 ];
 
+const TEXT_ENTRIES: [&str; 3] =
+    ["ExecutorSummary.executor_logs", "ExecutorSummary.attributes", "ProcessSummary.process_logs"];
+
 /// Generates the messages, with the serde attributes that turn them into Spark's REST API JSON.
 fn main() {
     println!("cargo:rerun-if-changed=proto/history.proto");
@@ -50,6 +53,13 @@ fn main() {
     for path in OPTIONAL_DATES {
         config.field_attribute(path, "#[serde(serialize_with = \"crate::json::optional_date\")]");
     }
+    for path in TEXT_ENTRIES {
+        config.field_attribute(path, "#[serde(serialize_with = \"crate::json::text_map\")]");
+    }
+    config.field_attribute(
+        "ExecutorSummary.resources",
+        "#[serde(serialize_with = \"crate::json::resource_map\")]",
+    );
     for path in NOT_IN_API {
         config.field_attribute(path, "#[serde(skip)]");
     }

@@ -27,6 +27,10 @@ def get(url):
         return error.code, error.read().decode(errors="replace")
 
 
+# The pages show what is in these maps in the order of the API.
+ORDERED = ("executorLogs", "attributes", "resources", "processLogs")
+
+
 def differences(at, a, b):
     if type(a) is dict and type(b) is dict:
         # Something that has not ended lasts until now, which is not the same for both servers.
@@ -46,6 +50,8 @@ def differences(at, a, b):
                 yield f"{at}.{key}", "(missing)", b[key]
             else:
                 yield from differences(f"{at}.{key}", a[key], b[key])
+        if at.rsplit(".")[-1] in ORDERED and list(a) != list(b):
+            yield f"{at} (order)", list(a), list(b)
     elif type(a) is list and type(b) is list and len(a) == len(b):
         for index, pair in enumerate(zip(a, b)):
             yield from differences(f"{at}[{index}]", *pair)

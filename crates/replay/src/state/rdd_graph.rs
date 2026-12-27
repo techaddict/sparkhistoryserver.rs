@@ -25,9 +25,9 @@ impl Default for Graphs {
 
 impl Graphs {
     /// Call when a job starts, for each of its stages.
-    pub fn add(&mut self, stage: &StageInfo, writer: &mut Writer) -> Result<()> {
+    pub fn add(&mut self, stage: &StageInfo, most_roots: usize, writer: &mut Writer) -> Result<()> {
         self.dropped.remove(&stage.id);
-        let graph = build(stage).encode_to_vec();
+        let graph = build(stage, most_roots).encode_to_vec();
         // Many jobs can share a stage, so keep its graph only if it is new.
         let checksum = crc32c::crc32c(&graph);
         if self.checksums.insert(stage.id, checksum) != Some(checksum) {
@@ -42,7 +42,7 @@ impl Graphs {
     }
 }
 
-fn build(stage: &StageInfo) -> RddGraph {
+fn build(stage: &StageInfo, most_roots: usize) -> RddGraph {
     let mut rdds: Vec<&RddInfo> = stage.rdds.iter().collect();
     rdds.sort_by_key(|rdd| rdd.id);
     let ids: HashSet<i32> = rdds.iter().map(|rdd| rdd.id).collect();
@@ -57,8 +57,19 @@ fn build(stage: &StageInfo) -> RddGraph {
         ..Default::default()
     });
     let mut by_scope = HashMap::new();
+    let mut roots = 0;
+    let mut dropped = HashSet::new();
     for rdd in rdds {
-        for parent in &rdd.parents {
+        let shown = if rdd.parents.is_empty() {
+            roots += 1;
+            roots <= most_roots
+        } else {
+            rdd.parents.iter().any(|parent| !dropped.contains(parent))
+        };
+        if !shown {
+            dropped.insert(rdd.id);
+        }
+        for parent in rdd.parents.iter().filter(|parent| shown && !dropped.contains(*parent)) {
             let edge = GraphEdge { from_id: (*parent).into(), to_id: rdd.id.into() };
             match ids.contains(parent) {
                 true => graph.edges.push(edge),
@@ -78,6 +89,9 @@ fn build(stage: &StageInfo) -> RddGraph {
                 });
                 graph.clusters.len() - 1
             });
+        }
+        if !shown {
+            continue;
         }
         graph.clusters[cluster].nodes.push(RddNode {
             id: rdd.id,
@@ -114,7 +128,7 @@ mod tests {
             "Stage ID": 7, "Stage Attempt ID": 2, "Stage Name": "count", "Number of Tasks": 1,
             "RDD Info": [rdd(5, inner.clone(), true), rdd(6, repeated, false)],
         });
-        let graph = build(&serde_json::from_value(stage).unwrap());
+        let graph = build(&serde_json::from_value(stage).unwrap(), 9);
         let clusters: Vec<_> = (graph.clusters.iter())
             .map(|c| {
                 let nodes: Vec<_> = c.nodes.iter().map(|node| (node.id, node.barrier)).collect();
@@ -127,5 +141,24 @@ mod tests {
             ("2", "map", 1, vec![(5, true)]),
         ];
         assert_eq!(clusters, expected);
+    }
+
+    #[test]
+    fn shows_a_limited_number_of_rdds_without_a_parent() {
+        let mut rdds: Vec<Value> =
+            (0..6).map(|id| rdd(id, json!({"id": "1", "name": "s"}), false)).collect();
+        // 3 comes from 0 and 1, 4 from 1, and 5 from 4.
+        for (id, parents) in [(3, json!([0, 1])), (4, json!([1])), (5, json!([4]))] {
+            rdds[id]["Parent IDs"] = parents;
+        }
+        let stage = json!({
+            "Stage ID": 7, "Stage Attempt ID": 0, "Stage Name": "count", "Number of Tasks": 1,
+            "RDD Info": rdds,
+        });
+        let graph = build(&serde_json::from_value(stage).unwrap(), 1);
+        let nodes: Vec<i32> = graph.clusters[1].nodes.iter().map(|node| node.id).collect();
+        assert_eq!(nodes, [0, 3]);
+        let edges: Vec<_> = graph.edges.iter().map(|edge| (edge.from_id, edge.to_id)).collect();
+        assert_eq!(edges, [(0, 3)]);
     }
 }

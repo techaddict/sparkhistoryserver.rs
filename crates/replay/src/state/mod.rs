@@ -220,8 +220,8 @@ impl State {
             ..Default::default()
         });
         if let (Some(logs), Some(driver)) = (e.driver_logs, self.executors.get_mut(DRIVER)) {
-            driver.info.executor_logs = logs;
-            driver.info.attributes = e.driver_attributes.unwrap_or_default();
+            driver.info.executor_logs = logs.in_protocol_order();
+            driver.info.attributes = e.driver_attributes.unwrap_or_default().in_protocol_order();
             self.executor_saved(DRIVER, true);
         }
         Ok(())
@@ -295,7 +295,7 @@ impl State {
         process.host_port = e.info.host_port;
         process.is_active = true;
         process.total_cores = e.info.cores;
-        process.process_logs = e.info.log_url_info;
+        process.process_logs = e.info.log_url_info.into_text();
     }
 
     // ---- Executors and storage ----
@@ -495,7 +495,7 @@ impl State {
         self.jobs.insert(e.id, Job::new(e, &stages));
         self.running_jobs.insert(e.id);
         for info in stages {
-            self.graphs.add(&info, &mut self.writer)?;
+            self.graphs.add(&info, self.limits.root_rdds, &mut self.writer)?;
             self.stage(info).add_job(e.id);
         }
         Ok(())

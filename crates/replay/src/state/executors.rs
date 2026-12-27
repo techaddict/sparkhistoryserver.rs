@@ -2,7 +2,7 @@
 use crate::events::{BlockManagerAdded, ExecutorAdded, StorageLevel, TaskEnd};
 use crate::metrics::Peaks;
 use shs_format::columns::metric as m;
-use shs_format::proto::{ExecutorSummary, MemoryMetrics, ResourceInformation};
+use shs_format::proto::{ExecutorSummary, MemoryMetrics, ResourceEntry, ResourceInformation};
 use std::collections::BTreeSet;
 
 pub const DRIVER: &str = "driver";
@@ -61,10 +61,13 @@ impl Executor {
         self.info.is_active = true;
         self.info.total_cores = info.cores;
         self.info.max_tasks = max_tasks;
-        self.info.executor_logs = info.logs;
-        self.info.attributes = info.attributes.unwrap_or_default();
-        self.info.resources = (info.resources.unwrap_or_default().into_iter())
-            .map(|(key, r)| (key, ResourceInformation { name: r.name, addresses: r.addresses }))
+        self.info.executor_logs = info.logs.in_protocol_order();
+        self.info.attributes = info.attributes.unwrap_or_default().in_protocol_order();
+        self.info.resources = (info.resources.unwrap_or_default().0.into_iter())
+            .map(|(key, r)| {
+                let value = ResourceInformation { name: r.name, addresses: r.addresses };
+                ResourceEntry { key, value: Some(value) }
+            })
             .collect();
         self.info.resource_profile_id = info.profile.unwrap_or(0);
     }

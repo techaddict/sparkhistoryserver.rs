@@ -136,13 +136,30 @@ pub fn small_set_order(values: &[i32]) -> Vec<i32> {
     let mut seen = HashSet::new();
     let mut values: Vec<i32> = values.iter().copied().filter(|value| seen.insert(*value)).collect();
     if values.len() > 4 {
-        // Any order will do, as long as values with the same branch are next to each other.
-        values.sort_unstable_by_key(|value| hash_int(*value).reverse_bits());
-        let mut ordered = Vec::with_capacity(values.len());
-        add_branch(&values, 0, &mut ordered);
-        return ordered;
+        sort_as_tree(&mut values, |value| *value);
     }
     values
+}
+
+/// Sorts the entries of a `mutable.HashMap[String, _]`, which are in the order of adding.
+pub fn mutable_map_order<T>(entries: &mut [T], key: impl Fn(&T) -> &str) {
+    let table = Table::with_len(entries.len());
+    entries.sort_by_key(|entry| table.key(hash_str(key(entry))));
+}
+
+/// Sorts the entries of an immutable `Map[String, _]`, which are in the order of adding.
+pub fn string_map_order<T>(entries: &mut Vec<T>, key: impl Fn(&T) -> &str) {
+    if entries.len() > 4 {
+        sort_as_tree(entries, |entry| hash_str(key(entry)));
+    }
+}
+
+fn sort_as_tree<T>(entries: &mut Vec<T>, hash: impl Fn(&T) -> i32) {
+    let mut hashed: Vec<_> =
+        entries.drain(..).map(|entry| (hash_int(hash(&entry)), Some(entry))).collect();
+    // Any order will do, as long as values with the same branch are next to each other.
+    hashed.sort_by_key(|(hash, _)| hash.reverse_bits());
+    add_branch(&mut hashed, 0, entries);
 }
 
 /// `Hashing.improve` in Scala.
@@ -154,12 +171,34 @@ fn hash_int(value: i32) -> u32 {
 }
 
 /// The values that have a branch of their own come before those that share one.
-fn add_branch(values: &[i32], level: u32, ordered: &mut Vec<i32>) {
-    let branch = |value: &i32| (hash_int(*value) >> (5 * level)) & 31;
-    let mut branches: Vec<_> = values.chunk_by(|a, b| branch(a) == branch(b)).collect();
-    branches.sort_by_key(|values| branch(&values[0]));
-    ordered.extend(branches.iter().filter(|values| values.len() == 1).map(|values| values[0]));
-    for shared in branches.iter().filter(|values| values.len() > 1) {
+fn add_branch<T>(entries: &mut [(u32, Option<T>)], level: u32, ordered: &mut Vec<T>) {
+    // Below the last level, only entries with equal hashes are left.
+    let branch = |hash: u32| hash.checked_shr(5 * level).unwrap_or_default() & 31;
+    let mut branches: Vec<_> = entries.chunk_by_mut(|a, b| branch(a.0) == branch(b.0)).collect();
+    branches.sort_by_key(|entries| branch(entries[0].0));
+    let alone = |entries: &[(u32, Option<T>)]| entries.len() == 1 || 5 * level >= u32::BITS;
+    for entries in branches.iter_mut().filter(|entries| alone(entries)) {
+        ordered.extend(entries.iter_mut().filter_map(|(_, entry)| entry.take()));
+    }
+    for shared in branches.into_iter().filter(|entries| !alone(entries)) {
         add_branch(shared, level + 1, ordered);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_map_with_more_than_four_texts_is_in_the_order_of_hashes() {
+        // From Scala 2.13. "Aa" and "BB" have the same hash.
+        let order = |text: &str| {
+            let mut keys: Vec<_> = text.split(' ').collect();
+            string_map_order(&mut keys, |key| key);
+            keys.join(" ")
+        };
+        assert_eq!(order("d c b a"), "d c b a");
+        assert_eq!(order("a b c d e f"), "e f a b c d");
+        assert_eq!(order("Aa x BB y z w"), "x y w z Aa BB");
     }
 }
