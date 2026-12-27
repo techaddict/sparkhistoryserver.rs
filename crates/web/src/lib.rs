@@ -1,17 +1,20 @@
 //! The pages of Spark's history server. `Site::get` answers a request without any network, so
 //! tests can call it directly.
 mod app;
+mod description;
 mod layout;
 mod pages;
 mod request;
 pub mod server;
 pub mod settings;
+mod table;
 pub mod text;
+mod timeline;
 
 use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
 use maud::{Markup, html};
-use pages::{environment, executors, home};
+use pages::{environment, executors, home, jobs, stages};
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
 pub use request::{Site, Visit};
@@ -131,6 +134,7 @@ fn is_action(tab: Tab, page: &[&str]) -> bool {
 
 fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
     match (tab, name) {
+        (Tab::Jobs, "") => jobs::show(page),
         // Pools are only known while an application runs.
         (Tab::Stages, "pool") => {
             let name = page.request.param("poolname").filter(|name| !name.is_empty());
@@ -139,6 +143,7 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
                 None => "Missing poolname parameter".into(),
             }))
         }
+        (Tab::Stages, "") => stages::show(page),
         (Tab::Environment, "") => Ok(environment::show(page)),
         (Tab::Executors, "") => Ok(executors::show(page)),
         _ => {
@@ -164,7 +169,9 @@ fn page(status: u16, content: Result<Markup>) -> Answer {
 
 fn failed(problem: Problem) -> Answer {
     match problem {
-        Problem::BadRequest(message) => Answer::Error { status: 400, message },
+        Problem::BadRequest(message) | Problem::BadNumber(message) => {
+            Answer::Error { status: 400, message }
+        }
         Problem::Failed(error) => Answer::Error { status: 500, message: format!("{error:#}") },
     }
 }

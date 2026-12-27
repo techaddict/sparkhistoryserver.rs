@@ -102,3 +102,13 @@ pub fn app_path(id: &str, attempt: Option<&str>) -> String {
     let attempt = attempt.map(|attempt| format!("/{attempt}")).unwrap_or_default();
     format!("/history/{id}{attempt}")
 }
+
+/// When the application ended, as its replay found it. -1 if it did not.
+pub fn end_time(app: &OpenApp) -> i64 {
+    let info = &app.info;
+    match info.unlisted_end_time {
+        Some(end) => end,
+        None if info.end_not_replayed => -1,
+        None => info.end_time,
+    }
+}

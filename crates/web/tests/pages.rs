@@ -29,9 +29,24 @@ fn check(site: &Site, name: &str, address: &str) {
 #[test]
 fn pages_of_an_application_with_failures() {
     let (site, _store) = site("api/tests/rules/logs", "");
-    for (name, page) in [("executors", "executors/"), ("environment", "environment/")] {
+    for (name, page) in [
+        ("jobs", "jobs/"),
+        (
+            "jobs-sorted",
+            "jobs/?completedJob.sort=Duration&completedJob.pageSize=2&completedJob.page=2&failedJob.desc=x",
+        ),
+        ("stages", "stages/"),
+        ("executors", "executors/"),
+        ("environment", "environment/"),
+    ] {
         check(&site, name, &format!("/history/app-rules/{page}"));
     }
+}
+
+#[test]
+fn descriptions_with_markup() {
+    let (site, _store) = site("web/tests/pages/logs", "spark.ui.dagGraph.retainedRootRDDs 2");
+    check(&site, "descriptions", "/history/local-dag2/jobs/");
 }
 
 #[test]

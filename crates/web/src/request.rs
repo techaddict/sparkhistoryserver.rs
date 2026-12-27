@@ -1,6 +1,7 @@
 //! What a page knows about the request: its parameters, and where the server is.
 use crate::settings::Settings;
 use crate::text::{Clock, escape};
+use percent_encoding::percent_decode;
 use shs_api::library::Library;
 use shs_replay::scala_order::{mutable_map_order, string_map_order};
 
@@ -9,6 +10,8 @@ use shs_replay::scala_order::{mutable_map_order, string_map_order};
 pub enum Problem {
     /// Java's `IllegalArgumentException`, which a page or a table can cause.
     BadRequest(String),
+    /// The same for a number.
+    BadNumber(String),
     Failed(anyhow::Error),
 }
 
@@ -76,6 +79,10 @@ impl<'a> Request<'a> {
         self.params.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
+    pub fn number(&self, name: &str, default: i32) -> Result<i32> {
+        self.param(name).map_or(Ok(default), number)
+    }
+
     pub fn flag(&self, name: &str) -> Result<Option<bool>> {
         let flag = |value: &str| match value.to_ascii_lowercase().as_str() {
             "true" => Ok(true),
@@ -85,9 +92,21 @@ impl<'a> Request<'a> {
         self.param(name).map(flag).transpose()
     }
 
+    /// The parameters that belong to other tables of the page, for this table's links.
+    pub fn other_tables(&self, tag: &str) -> String {
+        let others = self.params.iter().filter(|(name, _)| !name.starts_with(tag));
+        let mut others: Vec<_> = others.collect();
+        mutable_map_order(&mut others, |(name, _)| name);
+        others.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join("&")
+    }
+
     pub fn date(&self, ms: i64) -> String {
         self.site.clock.date(ms)
     }
+}
+
+pub fn number(text: &str) -> Result<i32> {
+    text.parse().map_err(|_| Problem::BadNumber(format!("For input string: \"{text}\"")))
 }
 
 /// Spark's `XssSafeRequest`: no line breaks and single quotes, and no HTML.
@@ -97,4 +116,33 @@ fn safe(text: &str) -> String {
         text = text.replace(code, "");
     }
     escape(&text)
+}
+
+/// Decodes until nothing changes, for proxies that encode the parameters once more.
+pub fn decode(text: &str) -> Result<String> {
+    let mut text = text.to_owned();
+    loop {
+        let next = decode_once(&text)?;
+        if next == text {
+            return Ok(text);
+        }
+        text = next;
+    }
+}
+
+/// Java's `URLDecoder.decode`.
+pub fn decode_once(text: &str) -> Result<String> {
+    for (at, _) in text.match_indices('%') {
+        let wrong = |message: &str| bad(format!("URLDecoder: {message}"));
+        let mut code = text[at + 1..].chars();
+        let (Some(a), Some(b)) = (code.next(), code.next()) else {
+            return Err(wrong("Incomplete trailing escape (%) pattern"));
+        };
+        if let Some(index) = [a, b].iter().position(|digit| !digit.is_ascii_hexdigit()) {
+            return Err(wrong(&format!(
+                "Illegal hex characters in escape (%) pattern - Error at index {index} in: \"{a}{b}\""
+            )));
+        }
+    }
+    Ok(percent_decode(text.replace('+', " ").as_bytes()).decode_utf8_lossy().into())
 }

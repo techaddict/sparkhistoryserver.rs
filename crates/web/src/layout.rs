@@ -1,8 +1,9 @@
 //! The frame around every page, after Spark's `UIUtils`.
 use crate::app::AppPage;
 use crate::request::Request;
-use crate::text::text;
+use crate::text::{double, text};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
+use std::collections::BTreeMap;
 
 /// The Spark version that these pages come from.
 pub const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
@@ -220,5 +221,99 @@ pub fn app_page_with_help(
             (head(page.request, full_title, Some(&page.path), needs))
             (body(main))
         }
+    }
+}
+
+pub fn tooltip_span(content: Markup, tooltip: &str) -> Markup {
+    html! { span data-bs-toggle="tooltip" title=(tooltip) { (content) } }
+}
+
+pub fn tooltip_link(content: &str, tooltip: &str) -> Markup {
+    html! { a data-bs-toggle="tooltip" title=(tooltip) { (content) } }
+}
+
+/// One line of the list at the top of a page.
+pub fn fact(name: &str, value: Markup) -> Markup {
+    html! { li { strong { (name) } " " (value) } }
+}
+
+/// A heading that folds the table below it.
+pub fn folding(id: Option<&str>, target: &str, name: &str, title: Markup, table: Markup) -> Markup {
+    html! {
+        span.collapse-table id=[id] data-bs-toggle="collapse" data-bs-target={ "#" (target) }
+            aria-expanded="true" aria-controls=(target) data-collapse-name=(name) {
+            h4 { span."collapse-table-arrow arrow-open" {} " " a { (title) } }
+        }
+        ."collapsible-table collapse show" id=(target) { (table) }
+    }
+}
+
+pub struct Progress<'a> {
+    pub started: i32,
+    pub completed: i32,
+    pub failed: i32,
+    pub skipped: i32,
+    pub killed: &'a BTreeMap<String, i32>,
+    pub total: i32,
+}
+
+pub fn progress_bar(progress: &Progress) -> Markup {
+    let Progress { started, completed, failed, skipped, killed, total } = *progress;
+    let part = |count: i32, of_nothing| match total {
+        0 => of_nothing,
+        _ => f64::from(count) / f64::from(total) * 100.0,
+    };
+    let done = part(completed, 100.0);
+    // With speculative tasks, more can have started than there are.
+    let running = part(started.min(total.wrapping_sub(completed)), 0.0);
+    let count = |count: i32, name: &str| match count {
+        1.. => format!(" ({count} {name})"),
+        _ => String::new(),
+    };
+    let mut reasons: Vec<_> = killed.iter().collect();
+    reasons.sort_by_key(|(_, count)| std::cmp::Reverse(**count));
+    let reasons = reasons.into_iter().map(|(reason, count)| {
+        let units: Vec<u16> = reason.encode_utf16().collect();
+        match units.len() {
+            ..=120 => format!(" ({count} killed: {reason})"),
+            _ => format!(" ({count} killed: {}...)", String::from_utf16_lossy(&units[..120])),
+        }
+    });
+    let common = [count(failed, "failed"), count(skipped, "skipped")].concat();
+    let title = format!(
+        "{completed}/{total}{}{common}{}",
+        count(started, "running"),
+        reasons.collect::<String>()
+    );
+    let label = format!(
+        "{completed}/{total}{}{common}{}",
+        if failed == 0 && skipped == 0 { count(started, "running") } else { String::new() },
+        count(killed.values().fold(0, |sum: i32, count| sum.wrapping_add(*count)), "killed"),
+    );
+    let bar = |name: &str, class: &str, percent: f64| {
+        html! {
+            .progress role="progressbar" aria-label=(name) aria-valuenow=(percent as i32)
+                aria-valuemin="0" aria-valuemax="100"
+                style={ "width: " (double(percent)) "%" } {
+                .progress-bar.(class) {}
+            }
+        }
+    };
+    html! {
+        .progress-stacked title=(text(&title)) {
+            span."position-absolute w-100 h-100 d-flex align-items-center justify-content-center" {
+                (label)
+            }
+            (bar("Completed", "progress-completed", done))
+            (bar("Running", "progress-started", running))
+        }
+    }
+}
+
+/// Text that is folded away behind "+details".
+pub fn details(class: &str, content: Markup) -> Markup {
+    html! {
+        span."expand-details float-end" data-toggle-details={ "." (class) } { "+details" }
+        ." collapsed".(class) { (content) }
     }
 }
