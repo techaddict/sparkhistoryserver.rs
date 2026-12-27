@@ -7,6 +7,9 @@ use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
+use shs_web::Site;
+use shs_web::settings::Settings;
+use shs_web::text::Clock;
 use std::path::Path;
 use std::time::Instant;
 
@@ -14,23 +17,24 @@ const USAGE: &str = "usage:
   shs convert <event log> <output folder>
   shs bench <output folder>
   shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]
-Put --properties-file <file> first to use the limits in Spark's settings, such as
-spark.ui.retainedJobs.";
+Put --properties-file <file> first to use the settings of Spark's history server for its limits and
+pages, such as spark.ui.retainedJobs.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-    let mut limits = Limits::default();
+    let (mut limits, mut settings) = (Limits::default(), Settings::default());
     if let ["--properties-file", file, ..] = args[..] {
         let text = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
         limits = Limits::from_properties(&text)?;
+        settings = Settings::from_properties(&text)?;
         args.drain(..2);
     }
     match args[..] {
         ["convert", log, out] => run_convert(Path::new(log), Path::new(out), &limits),
         ["bench", dir] => run_bench(Path::new(dir)),
-        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080", &limits),
-        ["serve", logs, store, address] => run_serve(logs, store, address, &limits),
+        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080", &limits, settings),
+        ["serve", logs, store, address] => run_serve(logs, store, address, &limits, settings),
         _ => bail!("{USAGE}"),
     }
 }
@@ -78,7 +82,13 @@ fn run_bench(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_serve(logs: &str, store: &str, address: &str, limits: &Limits) -> Result<()> {
+fn run_serve(
+    logs: &str,
+    store: &str,
+    address: &str,
+    limits: &Limits,
+    settings: Settings,
+) -> Result<()> {
     let start = Instant::now();
     let library =
         Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?;
@@ -86,7 +96,7 @@ fn run_serve(logs: &str, store: &str, address: &str, limits: &Limits) -> Result<
     println!("{} applications ready in {seconds:.1} s", library.len());
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await?;
-        println!("listening on http://{}/api/v1", listener.local_addr()?);
-        shs_api::server::serve(listener, library).await
+        println!("listening on http://{}", listener.local_addr()?);
+        shs_web::server::serve(listener, Site { library, settings, clock: Clock::system() }).await
     })
 }

@@ -9,4 +9,5 @@ anyhow.workspace = true
 shs-api = { path = "../api" }
 shs-format = { path = "../format" }
 shs-replay = { path = "../replay" }
+shs-web = { path = "../web" }
 tokio.workspace = true

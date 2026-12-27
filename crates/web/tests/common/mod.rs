@@ -1,0 +1,40 @@
+//! Not every test file uses all of this.
+#![allow(dead_code)]
+
+use shs_api::library::Library;
+use shs_replay::limits::Limits;
+use shs_web::settings::Settings;
+use shs_web::text::Clock;
+use shs_web::{Answer, Site, Visit};
+use std::path::Path;
+use tempfile::TempDir;
+
+/// The server for a folder of logs in this repository. The folder must live as long as the server.
+pub fn site(logs: &str, properties: &str) -> (Site, TempDir) {
+    let store = tempfile::tempdir().unwrap();
+    let logs = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(logs);
+    let limits = Limits::from_properties(properties).unwrap();
+    let library = Library::open(&logs, store.path(), &limits, |text| panic!("{text}")).unwrap();
+    let settings = Settings::from_properties(properties).unwrap();
+    (Site { library, settings, clock: Clock::utc() }, store)
+}
+
+/// The answer in one line, or the whole page.
+pub fn get(site: &Site, address: &str) -> String {
+    get_below(site, "", address)
+}
+
+pub fn get_below(site: &Site, root: &str, address: &str) -> String {
+    let (path, query) = address.split_once('?').unwrap_or((address, ""));
+    let visit = Visit::new(root);
+    match site.get(&visit, path, query) {
+        Answer::Page { status: 200, html } => html.replace(&visit.nonce, "NONCE"),
+        Answer::Page { status, .. } => format!("{status} page"),
+        Answer::Json => "json".into(),
+        Answer::File { content_type, .. } => content_type.into(),
+        Answer::Redirect { to, permanent } => {
+            format!("{} {to}", if permanent { 301 } else { 302 })
+        }
+        Answer::Error { status, message } => format!("{status} {message}"),
+    }
+}

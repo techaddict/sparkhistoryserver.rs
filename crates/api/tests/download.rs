@@ -5,8 +5,7 @@ use shs_api::{Response, get};
 use shs_replay::limits::Limits;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Cursor, Read, Write};
-use std::net::TcpStream;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 fn write_log(path: &Path, id: &str, attempt: Option<&str>) {
@@ -154,25 +153,4 @@ fn a_zip_file_has_no_end_when_a_log_is_gone() {
     let parts: Vec<_> = download.parts().collect();
     let [Err(error)] = &parts[..] else { panic!("{parts:?}") };
     assert!(format!("{error:#}").contains("x_2"), "{error:#}");
-}
-
-/// Like Spark's server, which sends Latin-1.
-#[test]
-fn an_id_can_have_any_letters() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("logs")).unwrap();
-    write_log(&dir.path().join("logs/x"), "\u{ef}\u{65e5}\u{1f600}\\n", None);
-    let library = library(dir.path());
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    runtime.spawn(shs_api::server::serve(listener, library));
-    let path = "/api/v1/applications/%C3%AF%E6%97%A5%F0%9F%98%80%0A/logs";
-    write!(client, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
-    let mut answer = Vec::new();
-    client.read_to_end(&mut answer).unwrap();
-    assert!(answer.starts_with(b"HTTP/1.1 200 "), "{}", answer.escape_ascii());
-    let name = b"filename=eventLogs-\xef    .zip\r\n";
-    let found = answer.windows(name.len()).any(|bytes| bytes == name);
-    assert!(found, "{}", answer.escape_ascii());
 }

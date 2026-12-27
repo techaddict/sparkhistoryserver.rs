@@ -8,7 +8,6 @@ pub mod library;
 mod quantiles;
 mod query;
 pub mod response;
-pub mod server;
 mod sql;
 mod stages;
 pub mod tasks;
