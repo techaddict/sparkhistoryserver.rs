@@ -74,7 +74,7 @@ pub fn answer(tasks: &Tasks, logs: &Logs, query: &Query) -> Reply {
 }
 
 /// By the name in the table's header.
-fn column_sort(name: &str) -> Option<Sort> {
+pub fn column_sort(name: &str) -> Option<Sort> {
     Some(match name {
         "ID" => Sort::Id,
         "Index" => Sort::Number(c::PARTITION),

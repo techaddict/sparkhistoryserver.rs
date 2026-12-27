@@ -9,13 +9,14 @@ use serde::Serialize;
 use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
 use shs_format::proto::{
-    App, Environment, ExecutorSummary, Executors, Jobs, Rdds, ResourceProfileInfo,
-    ResourceProfiles, RuntimeInfo, StageData, StageDetail, Stages,
+    App, Clients, Environment, ExecutorSummary, Executors, JobData, Jobs, RddGraph, Rdds,
+    ResourceProfileInfo, ResourceProfiles, RuntimeInfo, SqlExecutions, StageData, StageDetail,
+    Stages, StreamingQueries,
 };
 use shs_format::tasks::TaskBlock;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 const JOB_STATUSES: [&str; 4] = ["RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"];
 const DRIVER: &str = "driver";
@@ -26,6 +27,17 @@ pub struct OpenApp {
     pub reader: Reader,
     /// Stages whose tasks Spark dropped. It can still save such a stage once more.
     dropped_tasks: HashSet<(i32, i32)>,
+    dropped_graphs: HashSet<i32>,
+    sections: OnceLock<Sections>,
+}
+
+/// What an application has besides jobs, which decides the tabs of its pages.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sections {
+    pub sql: bool,
+    pub thrift: bool,
+    pub streaming: bool,
+    pub connect: bool,
 }
 
 impl OpenApp {
@@ -34,7 +46,36 @@ impl OpenApp {
         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
         let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
         let dropped = stages.dropped_tasks.iter().map(|stage| (stage.stage_id, stage.attempt_id));
-        Ok(Self { info, reader, dropped_tasks: dropped.collect() })
+        let dropped_tasks = dropped.collect();
+        let dropped_graphs = stages.dropped_graphs.into_iter().collect();
+        Ok(Self { info, reader, dropped_tasks, dropped_graphs, sections: OnceLock::new() })
+    }
+
+    pub fn sections(&self) -> Result<Sections> {
+        if let Some(sections) = self.sections.get() {
+            return Ok(*sections);
+        }
+        let queries: SqlExecutions =
+            self.reader.message(BlockKind::SqlExecutions, 0, 0)?.unwrap_or_default();
+        let streaming: StreamingQueries =
+            self.reader.message(BlockKind::StreamingQueries, 0, 0)?.unwrap_or_default();
+        let has_sessions = |kind| -> Result<bool> {
+            let clients: Clients =
+                self.reader.message(BlockKind::Clients, kind, 0)?.unwrap_or_default();
+            Ok(clients.sessions.iter().any(|session| !session.dropped))
+        };
+        let sections = Sections {
+            sql: queries.executions.iter().any(|query| !query.dropped),
+            thrift: has_sessions(1)?,
+            streaming: streaming.queries.iter().any(|query| !query.dropped),
+            connect: has_sessions(0)?,
+        };
+        Ok(*self.sections.get_or_init(|| sections))
+    }
+
+    pub fn jobs(&self) -> Result<Vec<JobData>> {
+        let all: Jobs = self.reader.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
+        Ok(all.jobs.into_iter().filter(|job| !job.dropped).collect())
     }
 
     pub fn stages(&self) -> Result<Vec<StageData>> {
@@ -57,11 +98,30 @@ impl OpenApp {
         bytes.map(TaskBlock::parse).transpose()
     }
 
-    fn executors(&self) -> Result<Executors> {
+    pub fn executors(&self) -> Result<Executors> {
         let mut all: Executors =
             self.reader.message(BlockKind::Executors, 0, 0)?.unwrap_or_default();
         all.executors.retain(|executor| !executor.dropped);
         Ok(all)
+    }
+
+    pub fn rdds(&self) -> Result<Rdds> {
+        Ok(self.reader.message(BlockKind::Rdds, 0, 0)?.unwrap_or_default())
+    }
+
+    pub fn environment(&self) -> Result<Option<Environment>> {
+        self.reader.message(BlockKind::Environment, 0, 0)
+    }
+
+    /// The graphs of these stages. `None` for one that Spark doesn't have.
+    pub fn graphs(&self, stages: &[i32]) -> Result<Vec<Option<RddGraph>>> {
+        let ids: Vec<_> = stages.iter().map(|id| i64::from(*id)).collect();
+        let mut graphs = vec![None; stages.len()];
+        self.reader.shared(BlockKind::RddGraph, &ids, |at, graph: RddGraph| {
+            graphs[at] = (!self.dropped_graphs.contains(&stages[at])).then_some(graph);
+            Ok(())
+        })?;
+        Ok(graphs)
     }
 
     pub fn executor_logs(&self) -> Result<Logs> {
@@ -123,23 +183,17 @@ fn threads(executor: &str) -> Reply {
     Err(unavailable("Thread dumps not available through the history server."))
 }
 
-fn read_jobs(app: &OpenApp) -> Result<Jobs> {
-    let mut all: Jobs = app.reader.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
-    all.jobs.retain(|job| !job.dropped);
-    Ok(all)
-}
-
 /// Newest first.
 fn jobs(app: &OpenApp, query: &Query) -> Reply {
     let statuses = query.choices("status", &JOB_STATUSES)?;
-    let mut jobs = read_jobs(app)?.jobs;
+    let mut jobs = app.jobs()?;
     jobs.reverse();
     jobs.retain(|job| statuses.is_empty() || statuses.contains(&job.status.as_str()));
     json(&jobs)
 }
 
 fn job(app: &OpenApp, id: i32) -> Reply {
-    let job = read_jobs(app)?.jobs.into_iter().find(|job| job.job_id == id);
+    let job = app.jobs()?.into_iter().find(|job| job.job_id == id);
     json(&job.ok_or_else(|| not_found(format!("unknown job: {id}")))?)
 }
 
@@ -187,18 +241,14 @@ fn show_app_as_driver(app: &App, driver: &mut ExecutorSummary) {
     }
 }
 
-fn read_rdds(app: &OpenApp) -> Result<Rdds> {
-    Ok(app.reader.message(BlockKind::Rdds, 0, 0)?.unwrap_or_default())
-}
-
 fn rdds(app: &OpenApp) -> Reply {
-    let mut rdds = read_rdds(app)?.rdds;
+    let mut rdds = app.rdds()?.rdds;
     rdds.retain(|rdd| rdd.num_cached_partitions > 0);
     json(&rdds)
 }
 
 fn rdd(app: &OpenApp, id: i32) -> Reply {
-    let rdd = read_rdds(app)?.rdds.into_iter().find(|rdd| rdd.id == id);
+    let rdd = app.rdds()?.rdds.into_iter().find(|rdd| rdd.id == id);
     json(&rdd.ok_or_else(|| not_found(format!("no rdd found w/ id {id}")))?)
 }
 
@@ -215,7 +265,7 @@ struct EnvironmentView {
 }
 
 fn environment(app: &OpenApp) -> Reply {
-    let environment: Option<Environment> = app.reader.message(BlockKind::Environment, 0, 0)?;
+    let environment = app.environment()?;
     // Spark gives the same answer as for an application it does not know.
     let environment = environment.ok_or_else(|| no_such_app(&app.info.id, app.attempt()))?;
     let profiles: Option<ResourceProfiles> =

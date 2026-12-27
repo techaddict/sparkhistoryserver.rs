@@ -1,17 +1,17 @@
 //! Spark's REST API over history files. `get` answers a request without any network, so tests can
 //! call it directly.
-mod app;
+pub mod app;
 mod connect;
 mod dates;
 pub mod download;
 pub mod library;
 mod quantiles;
 mod query;
-mod response;
+pub mod response;
 pub mod server;
 mod sql;
 mod stages;
-mod tasks;
+pub mod tasks;
 
 use library::Library;
 use percent_encoding::percent_decode_str;
@@ -80,6 +80,6 @@ const PAGES: [&str; 12] = [
 ];
 
 /// Milliseconds since 1970.
-fn now() -> i64 {
+pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }

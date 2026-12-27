@@ -31,7 +31,10 @@ struct Attempt {
 pub struct Library {
     /// By application ID.
     apps: BTreeMap<String, Application>,
-    log_dir: String,
+    /// The folder of the event logs.
+    pub log_dir: String,
+    /// When the folder was last looked through.
+    pub scanned: i64,
 }
 
 impl Library {
@@ -43,6 +46,7 @@ impl Library {
         limits: &Limits,
         mut report: impl FnMut(&str),
     ) -> Result<Self> {
+        let scanned = crate::now();
         let mut apps: BTreeMap<String, Application> = BTreeMap::new();
         let entries =
             std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
@@ -85,13 +89,24 @@ impl Library {
             }
         }
         let log_dir = std::fs::canonicalize(logs)?.display().to_string();
-        Ok(Self { apps, log_dir })
+        Ok(Self { apps, log_dir, scanned })
     }
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
     pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
         let mut attempts = self.apps.get(id)?.attempts.iter().map(|attempt| &attempt.app);
         attempts.find(|app| app.attempt() == attempt)
+    }
+
+    /// The ID of the newest attempt, and the name of the application.
+    pub fn newest(&self, id: &str) -> Option<(Option<&str>, &str)> {
+        let app = self.apps.get(id)?;
+        Some((app.attempts[0].app.attempt(), &app.name))
+    }
+
+    /// Whether there is an application that has ended, or one that has not.
+    pub fn has_any(&self, completed: bool) -> bool {
+        self.apps.values().any(|app| app.attempts[0].app.info.completed == completed)
     }
 
     pub fn len(&self) -> usize {

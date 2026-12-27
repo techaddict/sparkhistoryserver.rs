@@ -324,6 +324,11 @@ impl<'a> Tasks<'a> {
         Self { block, log_modified }
     }
 
+    /// How many tasks there are, without the dropped ones.
+    pub fn count(&self) -> Result<usize> {
+        self.block.map_or(Ok(0), |block| Ok(kept_rows(block)?.len()))
+    }
+
     /// The rows of one page, in order.
     pub fn page(
         &self,
@@ -538,6 +543,59 @@ impl Table<'_> {
                 false => 0,
             },
             getting_result_time: times.getting_result(row),
+        }
+    }
+}
+
+/// What the timeline of a stage page shows of a task. Times are in milliseconds.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskTimes<'a> {
+    pub index: i64,
+    pub attempt: i64,
+    pub executor: &'a str,
+    pub host: &'a str,
+    pub status: &'a str,
+    pub launch: i64,
+    pub duration: Option<i64>,
+    /// `None` for a task without metrics.
+    pub run_time: Option<i64>,
+    pub fetch_wait: i64,
+    pub shuffle_write: i64,
+    pub serialization: i64,
+    pub deserialization: i64,
+    pub getting_result: i64,
+    pub scheduler_delay: i64,
+}
+
+impl TaskRows<'_> {
+    pub fn times(&self) -> impl Iterator<Item = TaskTimes<'_>> {
+        self.table.iter().flat_map(|table| self.rows.iter().map(|row| table.times(*row)))
+    }
+}
+
+impl Table<'_> {
+    fn times(&self, row: usize) -> TaskTimes<'_> {
+        let task = self.task(row);
+        let metric = |metric| match self.has_metrics[row] {
+            1 => self.metric(row, metric),
+            _ => 0,
+        };
+        TaskTimes {
+            index: task.index,
+            attempt: task.attempt,
+            executor: task.executor_id,
+            host: task.host,
+            status: task.status,
+            launch: self.times.launch[row],
+            duration: task.duration,
+            run_time: (self.has_metrics[row] == 1).then(|| self.metric(row, m::RUN_TIME)),
+            fetch_wait: metric(m::FETCH_WAIT),
+            // Spark goes by way of a floating-point number.
+            shuffle_write: (metric(m::WRITE_TIME) as f64 / 1e6) as i64,
+            serialization: metric(m::SERIALIZATION_TIME),
+            deserialization: metric(m::DESERIALIZE_TIME),
+            getting_result: task.getting_result_time,
+            scheduler_delay: task.scheduler_delay,
         }
     }
 }
