@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-rules')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>rules - RDD Storage Info for in memory</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/stages/">Stages</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-rules/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/executors/">Executors</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="rules">rules</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">RDD Storage Info for in memory </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<div class="row">
+<div class="col-12">
+<ul class="list-unstyled">
+<li>
+<strong>Storage Level:</strong> Memory Serialized 1x Replicated</li>
+<li>
+<strong>Cached Partitions:</strong> 6</li>
+<li>
+<strong>Total Partitions:</strong> 6</li>
+<li>
+<strong>Memory Size:</strong> 587.3 KiB</li>
+<li>
+<strong>Disk Size:</strong> 0.0 B</li>
+</ul>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<h4>Data Distribution on 2 Executors</h4>
+<div class="table-responsive">
+<table class="table table-bordered table-hover table-sm table-striped sortable" id="rdd-storage-by-worker-table">
+<thead>
+<th width="" class="">Host</th>
+<th width="" class="">On Heap Memory Usage</th>
+<th width="" class="">Off Heap Memory Usage</th>
+<th width="" class="">Disk Usage</th>
+</thead>
+<tbody>
+<tr>
+<td>127.0.0.1:46425</td>
+<td>391.0 KiB (434.0 MiB Remaining)</td>
+<td>0.0 B (0.0 B Remaining)</td>
+<td>0.0 B</td>
+</tr>
+<tr>
+<td>127.0.0.1:41901</td>
+<td>196.3 KiB (434.2 MiB Remaining)</td>
+<td>0.0 B (0.0 B Remaining)</td>
+<td>0.0 B</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<div>
+<h4 id="blocks-section">6 Partitions</h4>
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-rdd-storage-by-block-table-top-page" method="get" action="/history/app-rules/storage/rdd/?id=1&block.sort=Block+Name&block.desc=true">
+<input type="hidden" name="block.sort" value="Block Name">
+<input type="hidden" name="block.desc" value="true">
+<input type="hidden" name="id" value="1">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="block.page" id="form-rdd-storage-by-block-table-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-rdd-storage-by-block-table-top-page-size" name="block.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="rdd-storage-by-block-table" class="table table-bordered table-sm table-striped table-head-clickable">
+<thead>
+<tr>
+<th>
+<a href="/history/app-rules/storage/rdd/?id=1&block.sort=Block+Name&block.desc=false&block.pageSize=100#block">
+<span data-bs-toggle="tooltip" title="">Block Name&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/storage/rdd/?id=1&block.sort=Storage+Level&block.pageSize=100#block">
+<span data-bs-toggle="tooltip" title="">Storage Level</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/storage/rdd/?id=1&block.sort=Size+in+Memory&block.pageSize=100#block">
+<span data-bs-toggle="tooltip" title="">Size in Memory</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/storage/rdd/?id=1&block.sort=Size+on+Disk&block.pageSize=100#block">
+<span data-bs-toggle="tooltip" title="">Size on Disk</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/storage/rdd/?id=1&block.sort=Executors&block.pageSize=100#block">
+<span data-bs-toggle="tooltip" title="">Executors</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>rdd_1_5</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>98.2 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:41901</td>
+</tr>
+<tr>
+<td>rdd_1_4</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>98.2 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:41901</td>
+</tr>
+<tr>
+<td>rdd_1_3</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>97.9 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:46425</td>
+</tr>
+<tr>
+<td>rdd_1_2</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>97.9 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:46425</td>
+</tr>
+<tr>
+<td>rdd_1_1</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>97.9 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:46425</td>
+</tr>
+<tr>
+<td>rdd_1_0</td>
+<td>Memory Serialized 1x Replicated</td>
+<td>97.4 KiB</td>
+<td>0.0 B</td>
+<td>127.0.0.1:46425</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-rdd-storage-by-block-table-bottom-page" method="get" action="/history/app-rules/storage/rdd/?id=1&block.sort=Block+Name&block.desc=true">
+<input type="hidden" name="block.sort" value="Block Name">
+<input type="hidden" name="block.desc" value="true">
+<input type="hidden" name="id" value="1">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="block.page" id="form-rdd-storage-by-block-table-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-rdd-storage-by-block-table-bottom-page-size" name="block.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+<script nonce="NONCE">$(function() {
+  if (/.*&block.sort=.*$/.test(location.search)) {
+    var topOffset = $("#blocks-section").offset().top;
+    $("html,body").animate({scrollTop: topOffset}, 200);
+  }
+});</script>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2026/12/24 14:26:31</span> <span id="footer-uptime" data-start-time="1798122391787">
+</span> <span>spark</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

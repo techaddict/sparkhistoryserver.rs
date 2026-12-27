@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-rules')</script>
+<link rel="stylesheet" href="/static/vis-timeline-graph2d.min.css" type="text/css">
+<link rel="stylesheet" href="/static/timeline-view.css" type="text/css">
+<script src="/static/vis-timeline-graph2d.min.js">
+</script>
+<script src="/static/timeline-view.js">
+</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>rules - Spark Jobs</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-rules/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/executors/">Executors</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="rules">rules</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Spark Jobs <sup>(<a data-bs-toggle="tooltip" title="A job is triggered by an action, like count() or saveAsTextFile(). Click on a job to see information about the stages of tasks inside it.">?</a>)</sup>
+</h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<div>
+<ul class="list-unstyled">
+<li>
+<strong>User:</strong> spark</li>
+<li>
+<strong>Started At:</strong> 2026/12/24 14:26:31</li>
+<li>
+<strong>Total Uptime:</strong> 38 s</li>
+<li>
+<strong>Scheduling Mode: </strong> FIFO</li>
+<li id="completed-summary">
+<a href="#completed">
+<strong>Completed Jobs:</strong>
+</a> 9</li>
+<li>
+<a href="#failed">
+<strong>Failed Jobs:</strong>
+</a> 2</li>
+</ul>
+</div>
+<span class="expand-application-timeline">
+<span class="arrow-closed expand-application-timeline-arrow">
+</span> <a data-bs-toggle="tooltip" title="Shows when jobs started and ended and when executors joined or left. Drag to scroll.
+       Click Enable Zooming and use mouse wheel to zoom in/out.">Event Timeline</a>
+</span>
+<div class="collapsed" id="application-timeline">
+<div class="control-panel">
+<div id="application-timeline-zoom-lock">
+<input type="checkbox"> <span>Enable zooming</span>
+</div>
+</div>
+</div>
+<script type="text/javascript" nonce="NONCE">drawApplicationTimeline([{ 'id': 'executors', 'content': '<div>Executors</div>
+<div class="legend-area">
+<svg width="150px" height="55px">
+<rect class="executor-added-legend" x="5px" y="5px" width="20px" height="15px" rx="2px" ry="2px">
+</rect>
+<text x="35px" y="17px">Added</text>
+<rect class="executor-removed-legend" x="5px" y="30px" width="20px" height="15px" rx="2px" ry="2px">
+</rect>
+<text x="35px" y="42px">Removed</text>
+</svg>
+</div>' }, { 'id': 'jobs', 'content': '<div>Jobs</div>
+<div class="legend-area">
+<svg width="150px" height="85px">
+<rect class="succeeded-job-legend" x="5px" y="5px" width="20px" height="15px" rx="2px" ry="2px">
+</rect>
+<text x="35px" y="17px">Succeeded</text>
+<rect class="failed-job-legend" x="5px" y="30px" width="20px" height="15px" rx="2px" ry="2px">
+</rect>
+<text x="35px" y="42px">Failed</text>
+<rect class="running-job-legend" x="5px" y="55px" width="20px" height="15px" rx="2px" ry="2px">
+</rect>
+<text x="35px" y="67px">Running</text>
+</svg>
+</div>' }], [{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122394637),
+  'end': new Date(1798122399576),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cache three RDDs (Job 0)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:34<br>Completed: 2026/12/24 14:26:39">' +
+    'cache three RDDs (Job 0)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122399611),
+  'end': new Date(1798122400010),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cache three RDDs (Job 1)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:39<br>Completed: 2026/12/24 14:26:40">' +
+    'cache three RDDs (Job 1)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122400035),
+  'end': new Date(1798122400294),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cache three RDDs (Job 2)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:40<br>Completed: 2026/12/24 14:26:40">' +
+    'cache three RDDs (Job 2)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122400356),
+  'end': new Date(1798122401033),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cache three RDDs (Job 3)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:40<br>Completed: 2026/12/24 14:26:41">' +
+    'cache three RDDs (Job 3)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122401057),
+  'end': new Date(1798122401227),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cache three RDDs (Job 4)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:41<br>Completed: 2026/12/24 14:26:41">' +
+    'cache three RDDs (Job 4)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122401255),
+  'end': new Date(1798122401528),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="twenty of them (Job 5)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:41<br>Completed: 2026/12/24 14:26:41">' +
+    'twenty of them (Job 5)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122401609),
+  'end': new Date(1798122402448),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="tasks that fail (Job 6)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:41<br>Completed: 2026/12/24 14:26:42">' +
+    'tasks that fail (Job 6)</div>'
+},{
+  'className': 'job application-timeline-object failed',
+  'group': 'jobs',
+  'start': new Date(1798122402473),
+  'end': new Date(1798122404178),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="tasks that fail (Job 7)<br>Status: FAILED<br>' +
+    'Submitted: 2026/12/24 14:26:42<br>Completed: 2026/12/24 14:26:44">' +
+    'tasks that fail (Job 7)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122404215),
+  'end': new Date(1798122410800),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="one slow task (Job 8)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:26:44<br>Completed: 2026/12/24 14:26:50">' +
+    'one slow task (Job 8)</div>'
+},{
+  'className': 'job application-timeline-object failed',
+  'group': 'jobs',
+  'start': new Date(1798122410823),
+  'end': new Date(1798122412913),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="cancelled (Job 9)<br>Status: FAILED<br>' +
+    'Submitted: 2026/12/24 14:26:50<br>Completed: 2026/12/24 14:26:52">' +
+    'cancelled (Job 9)</div>'
+},{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1798122422976),
+  'end': new Date(1798122429813),
+  'content': '<div class="application-timeline-content" data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="on new executors (Job 10)<br>Status: SUCCEEDED<br>' +
+    'Submitted: 2026/12/24 14:27:02<br>Completed: 2026/12/24 14:27:09">' +
+    'on new executors (Job 10)</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122393465),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor driver<br>Added at 2026/12/24 14:26:33"' +
+    'data-bs-html="true">Executor driver added</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122397273),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 0<br>Added at 2026/12/24 14:26:37"' +
+    'data-bs-html="true">Executor 0 added</div>'
+},{
+  'className': 'executor removed',
+  'group': 'executors',
+  'start': new Date(1798122408226),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 0<br>Removed at 2026/12/24 14:26:48<br>Reason: Executor killed by driver."' +
+    'data-bs-html="true">Executor 0 removed</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122406354),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 2<br>Added at 2026/12/24 14:26:46"' +
+    'data-bs-html="true">Executor 2 added</div>'
+},{
+  'className': 'executor removed',
+  'group': 'executors',
+  'start': new Date(1798122423959),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 2<br>Removed at 2026/12/24 14:27:03<br>Reason: Executor killed by driver."' +
+    'data-bs-html="true">Executor 2 removed</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122397218),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 1<br>Added at 2026/12/24 14:26:37"' +
+    'data-bs-html="true">Executor 1 added</div>'
+},{
+  'className': 'executor removed',
+  'group': 'executors',
+  'start': new Date(1798122424975),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 1<br>Removed at 2026/12/24 14:27:04<br>Reason: Executor killed by driver."' +
+    'data-bs-html="true">Executor 1 removed</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122427068),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 3<br>Added at 2026/12/24 14:27:07"' +
+    'data-bs-html="true">Executor 3 added</div>'
+},{
+  'className': 'executor added',
+  'group': 'executors',
+  'start': new Date(1798122427099),
+  'content': '<div class="executor-event-content" data-bs-toggle="tooltip"' +
+    'data-bs-title="Executor 4<br>Added at 2026/12/24 14:27:07"' +
+    'data-bs-html="true">Executor 4 added</div>'
+}], 1798122391787, 0);</script>
+<span class="collapse-table" id="completed" data-bs-toggle="collapse" data-bs-target="#aggregated-completedJobs" aria-expanded="true" aria-controls="aggregated-completedJobs" data-collapse-name="collapse-aggregated-completedJobs">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Completed Jobs (9)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-completedJobs">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=1&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed" aria-label="Previous">
+<span aria-hidden="true">&lt;</span>
+</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=1&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">1</a>
+</li>
+<li class="page-item disabled">
+<a class="page-link" href="#">2</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=3&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">3</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=4&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">4</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=5&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">5</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=3&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed" aria-label="Next">
+<span aria-hidden="true">&gt;</span>
+</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completedJob-table-top-page" method="get" action="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Duration&completedJob.desc=false#completed">
+<input type="hidden" name="completedJob.sort" value="Duration">
+<input type="hidden" name="failedJob.desc" value="x">
+<input type="hidden" name="completedJob.desc" value="false">
+<label class="text-nowrap">5 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completedJob.page" id="form-completedJob-table-top-page-no" value="2" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completedJob-table-top-page-size" name="completedJob.pageSize" value="2" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="completedJob-table" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Job+Id+%28Job+Group%29&completedJob.pageSize=2#completed">
+<span data-bs-toggle="tooltip" title="">Job Id (Job Group)</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Description&completedJob.pageSize=2#completed">
+<span data-bs-toggle="tooltip" title="">Description</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Submitted&completedJob.pageSize=2#completed">
+<span data-bs-toggle="tooltip" title="">Submitted</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Duration&completedJob.desc=true&completedJob.pageSize=2#completed">
+<span data-bs-toggle="tooltip" title="Elapsed time since the job was submitted until execution completion of all its stages.">Duration&nbsp;▴</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Stages: Succeeded/Total</span>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Tasks (for all stages): Succeeded/Total</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr id="job-5">
+<td>5 (accumulators)</td>
+<td>
+<span class="description-input">twenty of them</span> <a class="name-link" href="/history/app-rules/jobs/job/?id=5">foreach at /work/rules_log.py:85</a>
+</td>
+<td>2026/12/24 14:26:41</td>
+<td>0.3 s</td>
+<td class="stage-progress-cell">1/1</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="8/8">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">8/8</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+</tr>
+<tr id="job-1">
+<td>1 (cache)</td>
+<td>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/jobs/job/?id=1">count at /work/rules_log.py:77</a>
+</td>
+<td>2026/12/24 14:26:39</td>
+<td>0.4 s</td>
+<td class="stage-progress-cell">1/1</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=1&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed" aria-label="Previous">
+<span aria-hidden="true">&lt;</span>
+</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=1&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">1</a>
+</li>
+<li class="page-item disabled">
+<a class="page-link" href="#">2</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=3&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">3</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=4&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">4</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=5&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed">5</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-rules/jobs/?failedJob.desc=x&completedJob.page=3&completedJob.sort=Duration&completedJob.desc=false&completedJob.pageSize=2#completed" aria-label="Next">
+<span aria-hidden="true">&gt;</span>
+</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completedJob-table-bottom-page" method="get" action="/history/app-rules/jobs/?failedJob.desc=x&completedJob.sort=Duration&completedJob.desc=false#completed">
+<input type="hidden" name="completedJob.sort" value="Duration">
+<input type="hidden" name="failedJob.desc" value="x">
+<input type="hidden" name="completedJob.desc" value="false">
+<label class="text-nowrap">5 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completedJob.page" id="form-completedJob-table-bottom-page-no" value="2" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completedJob-table-bottom-page-size" name="completedJob.pageSize" value="2" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="failed" data-bs-toggle="collapse" data-bs-target="#aggregated-failedJobs" aria-expanded="true" aria-controls="aggregated-failedJobs" data-collapse-name="collapse-aggregated-failedJobs">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Failed Jobs (2)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-failedJobs">
+<div class="alert alert-danger">
+<p>Error while rendering job table:</p>
+<pre>java.lang.IllegalArgumentException: For input string: &quot;x&quot;</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2026/12/24 14:26:31</span> <span id="footer-uptime" data-start-time="1798122391787">
+</span> <span>spark</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

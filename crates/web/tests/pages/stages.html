@@ -1,0 +1,1145 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-rules')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>rules - Stages for All Jobs</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/jobs/">Jobs</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-rules/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-rules/executors/">Executors</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="rules">rules</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Stages for All Jobs </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<div>
+<ul class="list-unstyled">
+<li id="completed-summary">
+<a href="#completed">
+<strong>Completed Stages:</strong>
+</a> 11</li>
+<li>
+<a href="#skipped">
+<strong>Skipped Stages:</strong>
+</a> 1</li>
+<li>
+<a href="#failed">
+<strong>Failed Stages:</strong>
+</a> 2</li>
+</ul>
+</div>
+<span class="collapse-table" id="completed" data-bs-toggle="collapse" data-bs-target="#aggregated-allCompletedStages" aria-expanded="true" aria-controls="aggregated-allCompletedStages" data-collapse-name="collapse-aggregated-allCompletedStages">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Completed Stages (11)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-allCompletedStages">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completedStage-table-top-page" method="get" action="/history/app-rules/stages/?&completedStage.sort=Stage+Id&completedStage.desc=true#completed">
+<input type="hidden" name="completedStage.desc" value="true">
+<input type="hidden" name="completedStage.sort" value="Stage Id">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completedStage.page" id="form-completedStage-table-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completedStage-table-top-page-size" name="completedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="completedStage-table" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Stage+Id&completedStage.desc=false&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="">Stage Id&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Description&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="">Description</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Submitted&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="">Submitted</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Duration&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="Elapsed time since the first task of the stage was launched until execution completion of
+       all its tasks (Excluding the time of the stage waits to be launched after submitted).
+    ">Duration</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Tasks: Succeeded/Total</span>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Input&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="Bytes read from Hadoop or from Spark storage.">Input</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Output&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="Bytes written to Hadoop.">Output</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Shuffle+Read&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="Total shuffle bytes and records read (includes both data read locally and data read from
+       remote executors). ">Shuffle Read</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&completedStage.sort=Shuffle+Write&completedStage.pageSize=100#completed">
+<span data-bs-toggle="tooltip" title="Bytes and records written to disk in order to be read by a shuffle in a future stage.">Shuffle Write</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr id="stage-13-0">
+<td>13</td>
+<td>
+<div>
+<span class="description-input">on new executors</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=13&amp;attempt=0">count at /work/rules_log.py:98</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:27:09</td>
+<td>0.3 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="3/3">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">3/3</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>1735.0 B</td>
+<td>
+</td>
+</tr>
+<tr id="stage-12-0">
+<td>12</td>
+<td>
+<div>
+<span class="description-input">on new executors</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=12&amp;attempt=0">reduceByKey at /work/rules_log.py:98</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<a href="/history/app-rules/storage/rdd/?id=3">PythonRDD</a>
+<pre>org.apache.spark.rdd.RDD.&lt;init&gt;(RDD.scala:104)
+org.apache.spark.api.python.PairwiseRDD.&lt;init&gt;(PythonRDD.scala:163)
+java.base/jdk.internal.reflect.DirectConstructorHandleAccessor.newInstance(DirectConstructorHandleAccessor.java:62)
+java.base/java.lang.reflect.Constructor.newInstanceWithCaller(Constructor.java:502)
+java.base/java.lang.reflect.Constructor.newInstance(Constructor.java:486)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:247)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:238)
+py4j.commands.ConstructorCommand.invokeConstructor(ConstructorCommand.java:80)
+py4j.commands.ConstructorCommand.execute(ConstructorCommand.java:69)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:27:02</td>
+<td>2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>1735.0 B</td>
+</tr>
+<tr id="stage-10-0">
+<td>10</td>
+<td>
+<div>
+<span class="description-input">one slow task</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=10&amp;attempt=0">count at /work/rules_log.py:91</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:44</td>
+<td>7 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr id="stage-8-0">
+<td>8</td>
+<td>
+<div>
+<span class="description-input">tasks that fail</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=8&amp;attempt=0">count at /work/rules_log.py:88</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:41</td>
+<td>0.8 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="8/8 (2 failed)">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">8/8 (2 failed)</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr id="stage-7-0">
+<td>7</td>
+<td>
+<div>
+<span class="description-input">twenty of them</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=7&amp;attempt=0">foreach at /work/rules_log.py:85</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:41</td>
+<td>0.3 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="8/8">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">8/8</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr id="stage-6-0">
+<td>6</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=6&amp;attempt=0">count at /work/rules_log.py:80</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:41</td>
+<td>0.2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="4/4">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">4/4</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>2.0 KiB</td>
+<td>
+</td>
+</tr>
+<tr id="stage-4-0">
+<td>4</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=4&amp;attempt=0">count at /work/rules_log.py:79</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:40</td>
+<td>0.3 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="4/4">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">4/4</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>2.0 KiB</td>
+<td>
+</td>
+</tr>
+<tr id="stage-3-0">
+<td>3</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=3&amp;attempt=0">reduceByKey at /work/rules_log.py:78</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<pre>org.apache.spark.rdd.RDD.&lt;init&gt;(RDD.scala:104)
+org.apache.spark.api.python.PairwiseRDD.&lt;init&gt;(PythonRDD.scala:163)
+java.base/jdk.internal.reflect.DirectConstructorHandleAccessor.newInstance(DirectConstructorHandleAccessor.java:62)
+java.base/java.lang.reflect.Constructor.newInstanceWithCaller(Constructor.java:502)
+java.base/java.lang.reflect.Constructor.newInstance(Constructor.java:486)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:247)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:238)
+py4j.commands.ConstructorCommand.invokeConstructor(ConstructorCommand.java:80)
+py4j.commands.ConstructorCommand.execute(ConstructorCommand.java:69)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:40</td>
+<td>0.3 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>587.3 KiB</td>
+<td>
+</td>
+<td>
+</td>
+<td>2.0 KiB</td>
+</tr>
+<tr id="stage-2-0">
+<td>2</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=2&amp;attempt=0">count at /work/rules_log.py:77</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<a href="/history/app-rules/storage/rdd/?id=3">PythonRDD</a>
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:40</td>
+<td>0.2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>587.3 KiB</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr id="stage-1-0">
+<td>1</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=1&amp;attempt=0">count at /work/rules_log.py:77</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:39</td>
+<td>0.4 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>587.3 KiB</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr id="stage-0-0">
+<td>0</td>
+<td>
+<div>
+<span class="description-input">cache three RDDs</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=0&amp;attempt=0">count at /work/rules_log.py:77</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:34</td>
+<td>2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="6/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">6/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100" style="width: 100.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completedStage-table-bottom-page" method="get" action="/history/app-rules/stages/?&completedStage.sort=Stage+Id&completedStage.desc=true#completed">
+<input type="hidden" name="completedStage.desc" value="true">
+<input type="hidden" name="completedStage.sort" value="Stage Id">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completedStage.page" id="form-completedStage-table-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completedStage-table-bottom-page-size" name="completedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="skipped" data-bs-toggle="collapse" data-bs-target="#aggregated-allSkippedStages" aria-expanded="true" aria-controls="aggregated-allSkippedStages" data-collapse-name="collapse-aggregated-allSkippedStages">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Skipped Stages (1)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-allSkippedStages">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-skippedStage-table-top-page" method="get" action="/history/app-rules/stages/?&skippedStage.sort=Stage+Id&skippedStage.desc=true#skipped">
+<input type="hidden" name="skippedStage.desc" value="true">
+<input type="hidden" name="skippedStage.sort" value="Stage Id">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="skippedStage.page" id="form-skippedStage-table-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-skippedStage-table-top-page-size" name="skippedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="skippedStage-table" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Stage+Id&skippedStage.desc=false&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="">Stage Id&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Description&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="">Description</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Submitted&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="">Submitted</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Duration&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="Elapsed time since the first task of the stage was launched until execution completion of
+       all its tasks (Excluding the time of the stage waits to be launched after submitted).
+    ">Duration</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Tasks: Succeeded/Total</span>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Input&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="Bytes read from Hadoop or from Spark storage.">Input</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Output&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="Bytes written to Hadoop.">Output</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Shuffle+Read&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="Total shuffle bytes and records read (includes both data read locally and data read from
+       remote executors). ">Shuffle Read</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&skippedStage.sort=Shuffle+Write&skippedStage.pageSize=100#skipped">
+<span data-bs-toggle="tooltip" title="Bytes and records written to disk in order to be read by a shuffle in a future stage.">Shuffle Write</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr id="stage-5-0">
+<td>5</td>
+<td>
+<div> <a class="name-link" href="/history/app-rules/stages/stage/?id=5&amp;attempt=0">reduceByKey at /work/rules_log.py:78</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">RDD: <a href="/history/app-rules/storage/rdd/?id=1">in memory</a>
+<pre>org.apache.spark.rdd.RDD.&lt;init&gt;(RDD.scala:104)
+org.apache.spark.api.python.PairwiseRDD.&lt;init&gt;(PythonRDD.scala:163)
+java.base/jdk.internal.reflect.DirectConstructorHandleAccessor.newInstance(DirectConstructorHandleAccessor.java:62)
+java.base/java.lang.reflect.Constructor.newInstanceWithCaller(Constructor.java:502)
+java.base/java.lang.reflect.Constructor.newInstance(Constructor.java:486)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:247)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:238)
+py4j.commands.ConstructorCommand.invokeConstructor(ConstructorCommand.java:80)
+py4j.commands.ConstructorCommand.execute(ConstructorCommand.java:69)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">Unknown</td>
+<td>Unknown</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="0/6">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">0/6</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-skippedStage-table-bottom-page" method="get" action="/history/app-rules/stages/?&skippedStage.sort=Stage+Id&skippedStage.desc=true#skipped">
+<input type="hidden" name="skippedStage.desc" value="true">
+<input type="hidden" name="skippedStage.sort" value="Stage Id">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="skippedStage.page" id="form-skippedStage-table-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-skippedStage-table-bottom-page-size" name="skippedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="failed" data-bs-toggle="collapse" data-bs-target="#aggregated-allFailedStages" aria-expanded="true" aria-controls="aggregated-allFailedStages" data-collapse-name="collapse-aggregated-allFailedStages">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Failed Stages (2)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-allFailedStages">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-failedStage-table-top-page" method="get" action="/history/app-rules/stages/?&failedStage.sort=Stage+Id&failedStage.desc=true#failed">
+<input type="hidden" name="failedStage.sort" value="Stage Id">
+<input type="hidden" name="failedStage.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="failedStage.page" id="form-failedStage-table-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-failedStage-table-top-page-size" name="failedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="failedStage-table" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Stage+Id&failedStage.desc=false&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="">Stage Id&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Description&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="">Description</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Submitted&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="">Submitted</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Duration&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="Elapsed time since the first task of the stage was launched until execution completion of
+       all its tasks (Excluding the time of the stage waits to be launched after submitted).
+    ">Duration</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Tasks: Succeeded/Total</span>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Input&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="Bytes read from Hadoop or from Spark storage.">Input</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Output&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="Bytes written to Hadoop.">Output</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Shuffle+Read&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="Total shuffle bytes and records read (includes both data read locally and data read from
+       remote executors). ">Shuffle Read</span>
+</a>
+</th>
+<th>
+<a href="/history/app-rules/stages/?&failedStage.sort=Shuffle+Write&failedStage.pageSize=100#failed">
+<span data-bs-toggle="tooltip" title="Bytes and records written to disk in order to be read by a shuffle in a future stage.">Shuffle Write</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Failure Reason</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr id="stage-11-0">
+<td>11</td>
+<td>
+<div>
+<span class="description-input">cancelled</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=11&amp;attempt=0">foreach at /work/rules_log.py:94</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:50</td>
+<td>2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="0/8 (4 killed: Stage cancelled: [SPARK_JOB_CANCELLED] Job 9 cancelled part of cancelled job group cancelled SQLSTATE: XXKDA)">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">0/8 (4 killed)</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>SPARK_JOB_CANCELLED<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>[SPARK_JOB_CANCELLED] Job 9 cancelled part of cancelled job group cancelled SQLSTATE: XXKDA</pre>
+</div>
+</td>
+</tr>
+<tr id="stage-9-0">
+<td>9</td>
+<td>
+<div>
+<span class="description-input">tasks that fail</span> <a class="name-link" href="/history/app-rules/stages/stage/?id=9&amp;attempt=0">count at /work/rules_log.py:89</a> <span class="expand-details float-end" data-toggle-details=".stage-details">+details</span>
+<div class=" collapsed stage-details">
+<pre>org.apache.spark.rdd.RDD.collect(RDD.scala:1122)
+org.apache.spark.api.python.PythonRDD$.collectAndServe(PythonRDD.scala:232)
+org.apache.spark.api.python.PythonRDD.collectAndServe(PythonRDD.scala)
+java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(DirectMethodHandleAccessor.java:103)
+java.base/java.lang.reflect.Method.invoke(Method.java:580)
+py4j.reflection.MethodInvoker.invoke(MethodInvoker.java:244)
+py4j.reflection.ReflectionEngine.invoke(ReflectionEngine.java:374)
+py4j.Gateway.invoke(Gateway.java:282)
+py4j.commands.AbstractCommand.invokeMethod(AbstractCommand.java:132)
+py4j.commands.CallCommand.execute(CallCommand.java:79)
+py4j.ClientServerConnection.waitForCommands(ClientServerConnection.java:184)
+py4j.ClientServerConnection.run(ClientServerConnection.java:108)
+java.base/java.lang.Thread.run(Thread.java:1583)</pre>
+</div>
+</div>
+</td>
+<td valign="middle">2026/12/24 14:26:42</td>
+<td>2 s</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="7/8 (2 failed)">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">7/8 (2 failed)</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="87" aria-valuemin="0" aria-valuemax="100" style="width: 87.5%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>PYTHON_EXCEPTION<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>Job aborted due to stage failure: 
+Aborting TaskSet 9.0 because task 7 (partition 7)
+cannot run anywhere due to node and executor excludeOnFailure.
+Most recent failure:
+Lost task 7.1 in stage 9.0 (TID 58) (127.0.0.1 executor 1): org.apache.spark.api.python.PythonException: [PYTHON_EXCEPTION] An exception was thrown from the Python worker: Traceback (most recent call last):
+  File &quot;/opt/python/pyspark/python/lib/pyspark.zip/pyspark/worker.py&quot;, line 4327, in invoke_udf
+    run_process()
+    ~~~~~~~~~~~^^
+  File &quot;/opt/python/pyspark/python/lib/pyspark.zip/pyspark/worker.py&quot;, line 4220, in process
+    out_iter = func(init_info.split_index, iterator)
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 5292, in pipeline_func
+    return func(split, prev_func(split, iterator))
+                       ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 5292, in pipeline_func
+    return func(split, prev_func(split, iterator))
+                       ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 5292, in pipeline_func
+    return func(split, prev_func(split, iterator))
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 703, in func
+    return f(iterator)
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 2179, in &lt;lambda&gt;
+    return self.mapPartitions(lambda i: [sum(1 for _ in i)]).sum()
+                                         ~~~^^^^^^^^^^^^^^
+  File &quot;/opt/python/pyspark/core/rdd.py&quot;, line 2179, in &lt;genexpr&gt;
+    return self.mapPartitions(lambda i: [sum(1 for _ in i)]).sum()
+                                                        ^
+  File &quot;/opt/python/pyspark/python/lib/pyspark.zip/pyspark/util.py&quot;, line 158, in wrapper
+    return f(*args, **kwargs)
+  File &quot;/work/rules_log.py&quot;, line 60, in fail_always
+    raise ValueError(&quot;always&quot;)
+ValueError: always
+ SQLSTATE: 38000
+	at org.apache.spark.api.python.BasePythonRunner$ReaderIterator.handlePythonException(PythonRunner.scala:1097)
+	at org.apache.spark.api.python.PythonRunner$$anon$5.read(PythonRunner.scala:1642)
+	at org.apache.spark.api.python.PythonRunner$$anon$5.read(PythonRunner.scala:1624)
+	at org.apache.spark.api.python.BasePythonRunner$ReaderIterator.hasNext(PythonRunner.scala:1034)
+	at org.apache.spark.InterruptibleIterator.hasNext(InterruptibleIterator.scala:37)
+	at scala.collection.mutable.Growable.addAll(Growable.scala:61)
+	at scala.collection.mutable.Growable.addAll$(Growable.scala:57)
+	at scala.collection.mutable.ArrayBuilder.addAll(ArrayBuilder.scala:75)
+	at scala.collection.IterableOnceOps.toArray(IterableOnce.scala:1528)
+	at scala.collection.IterableOnceOps.toArray$(IterableOnce.scala:1521)
+	at org.apache.spark.InterruptibleIterator.toArray(InterruptibleIterator.scala:28)
+	at org.apache.spark.rdd.RDD.$anonfun$collect$2(RDD.scala:1123)
+	at org.apache.spark.SparkContext.$anonfun$runJob$5(SparkContext.scala:2539)
+	at org.apache.spark.scheduler.ResultTask.runTask(ResultTask.scala:93)
+	at org.apache.spark.TaskContext.runTaskWithListeners(TaskContext.scala:240)
+	at org.apache.spark.scheduler.Task.run(Task.scala:147)
+	at org.apache.spark.executor.Executor$TaskRunner.$anonfun$run$4(Executor.scala:903)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally(SparkErrorUtils.scala:86)
+	at org.apache.spark.util.SparkErrorUtils.tryWithSafeFinally$(SparkErrorUtils.scala:83)
+	at org.apache.spark.util.Utils$.tryWithSafeFinally(Utils.scala:97)
+	at org.apache.spark.executor.Executor$TaskRunner.run(Executor.scala:906)
+	at java.base/java.util.concurrent.ThreadPoolExecutor.runWorker(ThreadPoolExecutor.java:1144)
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:642)
+	at java.base/java.lang.Thread.run(Thread.java:1583)
+
+
+ExcludeOnFailure behavior can be configured via spark.excludeOnFailure.*.
+</pre>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-failedStage-table-bottom-page" method="get" action="/history/app-rules/stages/?&failedStage.sort=Stage+Id&failedStage.desc=true#failed">
+<input type="hidden" name="failedStage.sort" value="Stage Id">
+<input type="hidden" name="failedStage.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="failedStage.page" id="form-failedStage-table-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-failedStage-table-bottom-page-size" name="failedStage.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2026/12/24 14:26:31</span> <span id="footer-uptime" data-start-time="1798122391787">
+</span> <span>spark</span>
+</div>
+</div>
+</footer>
+</body>
+</html>
