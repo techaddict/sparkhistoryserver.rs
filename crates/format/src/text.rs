@@ -1,5 +1,15 @@
-//! Numbers as text, the way Java and Spark's UI write them.
+//! Text and numbers, the way Java and Spark's UI write and order them.
 use crate::json::{civil, format_date};
+use std::cmp::Ordering;
+
+/// Java's order of strings, by UTF-16 code units.
+pub fn java_order(a: &str, b: &str) -> Ordering {
+    let mut same = a.as_bytes().iter().zip(b.as_bytes()).take_while(|(a, b)| a == b).count();
+    while !a.is_char_boundary(same) || !b.is_char_boundary(same) {
+        same -= 1;
+    }
+    a[same..].encode_utf16().cmp(b[same..].encode_utf16())
+}
 
 /// Java's `%.<decimals>f`. It rounds the shortest decimal form of the number, half up.
 pub fn fixed(value: f64, decimals: usize) -> String {
@@ -114,6 +124,16 @@ mod tests {
             assert_eq!(fixed(value, decimals), text);
         }
         assert_eq!([0, 999, 1000, -1234567].map(grouped), ["0", "999", "1,000", "-1,234,567"]);
+    }
+
+    #[test]
+    fn strings_have_the_order_of_java() {
+        // By UTF-8 the first two would be the other way round.
+        let sorted = ["😀", "\u{ff21}", "\u{ff21}b", "\u{ff22}"];
+        assert!(sorted.is_sorted_by(|a, b| java_order(a, b).is_lt()));
+        // Both start with the same byte, so the common part ends within a character.
+        assert!(java_order("aé", "aè").is_gt());
+        assert!(java_order("aé", "aé").is_eq());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maud::{Markup, PreEscaped};
-use std::cmp::Ordering;
+pub use shs_format::text::java_order;
 use std::fmt::Write;
 
 /// Scala's `Utility.escape`. It also leaves out control characters.
@@ -78,11 +78,6 @@ pub fn encode_url(text: &str) -> String {
         }
     }
     out
-}
-
-/// Java's order of strings, by UTF-16 code units.
-pub fn java_order(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
 }
 
 /// Java's `Double.toString`.

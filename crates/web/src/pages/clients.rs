@@ -259,7 +259,7 @@ impl Operation {
         operation.tags.sort_unstable_by(|a, b| java_order(a, b));
         let time = |end| time_between(operation.start_time, end);
         Self {
-            jobs: sorted(operation.jobs.iter().map(i32::to_string)),
+            jobs: Vec::new(),
             queries: sorted(operation.queries.iter().map(i64::to_string)),
             times: [time(operation.finish_time), time(operation.close_time)],
             texts: None,
@@ -320,6 +320,10 @@ fn operations(
     let columns = operation_columns(server(page), of_session);
     let table = table(page, tag, if of_session { "session/" } else { "" }, columns);
     let table = table.show_some(page.request, number, rows, |shown| {
+        for row in shown.iter_mut() {
+            row.jobs = row.operation.jobs.iter().map(i32::to_string).collect();
+            row.jobs.sort_unstable();
+        }
         add_texts(page, shown)?;
         Ok(html! { @for row in shown { (operation_row(page, row, of_session)) } })
     });
@@ -329,7 +333,10 @@ fn operations(
 fn operation_columns(server: Server, of_session: bool) -> Vec<Column<'static, Operation>> {
     let plain = |name, order: Order| Column::new(name, "", Some(order));
     let mut columns = vec![plain("User", |a, b| java_order(&a.operation.user, &b.operation.user))];
-    let by_job: Order = |a, b| a.jobs.first().cmp(&b.jobs.first());
+    let by_job: Order = |a, b| {
+        let first = |row: &Operation| row.operation.jobs.iter().map(i32::to_string).min();
+        first(a).cmp(&first(b))
+    };
     match server {
         Server::Connect => {
             columns.push(plain("Job ID", by_job));

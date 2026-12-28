@@ -10,6 +10,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Serialize;
 use shs_format::container::BlockKind;
 use shs_format::proto::{ClientOperation, ClientSession, ClientTexts, Clients};
+use shs_format::text::java_order;
 
 /// As lenient as Java's, except for the number of `=` at the end.
 const BASE64: GeneralPurpose = GeneralPurpose::new(
@@ -59,11 +60,17 @@ pub enum Server {
     Thrift = 1,
 }
 
+/// In the order of Spark's store, which counts when a table is sorted by something equal.
 pub fn clients(app: &OpenApp, server: Server) -> Result<Clients> {
     let clients: Option<Clients> = app.reader.message(BlockKind::Clients, server as u64, 0)?;
     let mut clients = clients.unwrap_or_default();
     clients.sessions.retain(|session| !session.dropped);
     clients.operations.retain(|operation| !operation.dropped);
+    clients.sessions.sort_by_cached_key(|session| match server {
+        Server::Connect => format!("{}/{}", session.user, session.id).encode_utf16().collect(),
+        Server::Thrift => session.id.encode_utf16().collect::<Vec<_>>(),
+    });
+    clients.operations.sort_by(|a, b| java_order(&a.key, &b.key));
     Ok(clients)
 }
 
