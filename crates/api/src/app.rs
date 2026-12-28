@@ -1,10 +1,10 @@
 //! One application's pages: everything under `/applications/<id>`, or `<id>/<attempt>`.
 use crate::query::Query;
 use crate::response::{Failure, Reply, bad_request, json, not_found, unavailable};
+use crate::settings::Settings;
 use crate::tasks::Logs;
 use crate::{connect, sql, stages};
 use anyhow::{Context, Result};
-use regex::Regex;
 use serde::Serialize;
 use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
@@ -14,9 +14,9 @@ use shs_format::proto::{
     Stages, StreamingQueries,
 };
 use shs_format::tasks::TaskBlock;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 const JOB_STATUSES: [&str; 4] = ["RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"];
 const DRIVER: &str = "driver";
@@ -29,6 +29,7 @@ pub struct OpenApp {
     dropped_tasks: HashSet<(i32, i32)>,
     dropped_graphs: HashSet<i32>,
     sections: OnceLock<Sections>,
+    pub(crate) settings: Arc<Settings>,
 }
 
 /// What an application has besides jobs, which decides the tabs of its pages.
@@ -48,7 +49,14 @@ impl OpenApp {
         let dropped = stages.dropped_tasks.iter().map(|stage| (stage.stage_id, stage.attempt_id));
         let dropped_tasks = dropped.collect();
         let dropped_graphs = stages.dropped_graphs.into_iter().collect();
-        Ok(Self { info, reader, dropped_tasks, dropped_graphs, sections: OnceLock::new() })
+        Ok(Self {
+            info,
+            reader,
+            dropped_tasks,
+            dropped_graphs,
+            sections: OnceLock::new(),
+            settings: Arc::default(),
+        })
     }
 
     pub fn sections(&self) -> Result<Sections> {
@@ -104,6 +112,14 @@ impl OpenApp {
         let mut all: Executors =
             self.reader.message(BlockKind::Executors, 0, 0)?.unwrap_or_default();
         all.executors.retain(|executor| !executor.dropped);
+        // Spark asks the replayed events here, not its list of applications.
+        let completed = self.info.unlisted_end_time.is_some()
+            || (self.info.completed && !self.info.end_not_replayed);
+        for executor in &mut all.executors {
+            if let Some(links) = self.settings.log_links(completed, &executor.attributes) {
+                executor.executor_logs = links;
+            }
+        }
         Ok(all)
     }
 
@@ -272,12 +288,13 @@ fn environment(app: &OpenApp) -> Reply {
     let environment = environment.ok_or_else(|| no_such_app(&app.info.id, app.attempt()))?;
     let profiles: Option<ResourceProfiles> =
         app.reader.message(BlockKind::ResourceProfiles, 0, 0)?;
+    let settings = &app.settings;
     json(&EnvironmentView {
         runtime: environment.runtime.unwrap_or_default(),
-        spark_properties: redact(environment.spark_properties),
-        hadoop_properties: redact(environment.hadoop_properties),
-        system_properties: redact(environment.system_properties),
-        metrics_properties: redact(environment.metrics_properties),
+        spark_properties: settings.redact(environment.spark_properties),
+        hadoop_properties: settings.redact(environment.hadoop_properties),
+        system_properties: settings.redact(environment.system_properties),
+        metrics_properties: settings.redact(environment.metrics_properties),
         classpath_entries: environment.classpath_entries.into_iter().collect(),
         resource_profiles: profiles.unwrap_or_default().profiles,
     })
@@ -292,16 +309,4 @@ impl OpenApp {
 pub fn no_such_app(id: &str, attempt: Option<&str>) -> Failure {
     let attempt = attempt.map(|attempt| format!("/{attempt}"));
     not_found(format!("no such app: {id}{}", attempt.unwrap_or_default()))
-}
-
-/// Hides values that look secret, by Spark's default for `spark.redaction.regex`.
-fn redact(properties: BTreeMap<String, String>) -> Vec<(String, String)> {
-    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new("(?i)secret|password|token|access[.]?key|credential").expect("a valid pattern")
-    });
-    let hide = |(key, value): (String, String)| {
-        let secret = SECRET.is_match(&key) || SECRET.is_match(&value);
-        (key, if secret { "*********(redacted)".into() } else { value })
-    };
-    properties.into_iter().map(hide).collect()
 }

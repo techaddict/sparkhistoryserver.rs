@@ -4,6 +4,7 @@ use crate::dates;
 use crate::download::Download;
 use crate::query::Query;
 use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
+use crate::settings::Settings;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use shs_format::container::FILE_NAME;
@@ -15,6 +16,7 @@ use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct Application {
@@ -90,6 +92,15 @@ impl Library {
         }
         let log_dir = std::fs::canonicalize(logs)?.display().to_string();
         Ok(Self { apps, log_dir, scanned })
+    }
+
+    /// Without this, the settings are Spark's defaults.
+    pub fn with_settings(mut self, settings: Settings) -> Self {
+        let settings = Arc::new(settings);
+        for attempt in self.apps.values_mut().flat_map(|app| &mut app.attempts) {
+            attempt.app.settings = settings.clone();
+        }
+        self
     }
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.

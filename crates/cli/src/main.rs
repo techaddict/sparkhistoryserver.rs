@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use shs_api::library::Library;
+use shs_api::settings::Settings as ApiSettings;
 use shs_format::columns::{METRICS, TASK_ID, metric};
 use shs_format::container::{BlockKind, FILE_NAME, Reader};
 use shs_format::proto::{App, Stages};
@@ -8,7 +9,7 @@ use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use shs_web::Site;
-use shs_web::settings::Settings;
+use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
 use std::path::Path;
 use std::time::Instant;
@@ -23,11 +24,13 @@ pages, such as spark.ui.retainedJobs.";
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (mut limits, mut settings) = (Limits::default(), Settings::default());
+    let (mut limits, mut settings) =
+        (Limits::default(), (ApiSettings::default(), WebSettings::default()));
     if let ["--properties-file", file, ..] = args[..] {
-        let text = std::fs::read_to_string(file).with_context(|| format!("read {file}"))?;
+        let text = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        let text = String::from_utf8_lossy(&text);
         limits = Limits::from_properties(&text)?;
-        settings = Settings::from_properties(&text)?;
+        settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
         args.drain(..2);
     }
     match args[..] {
@@ -87,16 +90,20 @@ fn run_serve(
     store: &str,
     address: &str,
     limits: &Limits,
-    settings: Settings,
+    (api, mut web): (ApiSettings, WebSettings),
 ) -> Result<()> {
+    // Spark also takes this from the environment, where YARN puts it.
+    web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
     let start = Instant::now();
     let library =
-        Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?;
+        Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?
+            .with_settings(api);
     let seconds = start.elapsed().as_secs_f64();
     println!("{} applications ready in {seconds:.1} s", library.len());
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await?;
         println!("listening on http://{}", listener.local_addr()?);
-        shs_web::server::serve(listener, Site { library, settings, clock: Clock::system() }).await
+        shs_web::server::serve(listener, Site { library, settings: web, clock: Clock::system() })
+            .await
     })
 }

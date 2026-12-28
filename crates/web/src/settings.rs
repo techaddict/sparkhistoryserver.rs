@@ -11,6 +11,8 @@ pub struct Settings {
     pub timeline_stages: usize,
     pub timeline_tasks: usize,
     pub timeline_executors: usize,
+    /// The path under which a proxy shows this server, whatever a request says.
+    pub proxy_base: Option<String>,
 }
 
 impl Default for Settings {
@@ -23,6 +25,7 @@ impl Default for Settings {
             timeline_stages: 500,
             timeline_tasks: 1000,
             timeline_executors: 250,
+            proxy_base: None,
         }
     }
 }
@@ -47,6 +50,7 @@ impl Settings {
             timeline_stages: most("stages", default.timeline_stages)?,
             timeline_tasks: most("tasks", default.timeline_tasks)?,
             timeline_executors: most("executors", default.timeline_executors)?,
+            proxy_base: properties.text("spark.ui.proxyBase").map(str::to_owned),
         })
     }
 }

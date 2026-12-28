@@ -5,10 +5,15 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use shs_api::response::Response;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::compression::CompressionLayer;
+
+/// These could end a text in a script or a tag.
+const NOT_IN_PAGES: &AsciiSet =
+    &CONTROLS.add(b' ').add(b'"').add(b'\'').add(b'<').add(b'>').add(b'\\');
 
 /// Serves until the process ends.
 pub async fn serve(listener: TcpListener, site: Site) -> Result<()> {
@@ -22,7 +27,10 @@ pub async fn serve(listener: TcpListener, site: Site) -> Result<()> {
 async fn answer(State(site): State<Arc<Site>>, uri: Uri, headers: HeaderMap) -> HttpResponse {
     // Knox, a proxy for Hadoop clusters, sends its own path along.
     let root = headers.get("X-Forwarded-Context").and_then(|root| root.to_str().ok());
-    let visit = Visit::new(root.unwrap_or_default());
+    let mut visit = Visit::new(root.unwrap_or_default());
+    if let Some(base) = &site.settings.proxy_base {
+        visit.root = utf8_percent_encode(base, NOT_IN_PAGES).to_string();
+    }
     let policy = policy(&visit.nonce);
     let work = move || {
         let (path, query) = (uri.path(), uri.query().unwrap_or_default());
