@@ -11,7 +11,7 @@ use serde_json::de::StrRead;
 use serde_json::value::RawValue;
 use shs_format::proto::TextEntry;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -63,8 +63,10 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<T>, A::Error> {
                 let mut entries: Vec<(String, T)> = Vec::new();
+                let mut positions = HashMap::new();
                 while let Some((key, value)) = map.next_entry::<String, T>()? {
-                    match entries.iter_mut().find(|(known, _)| *known == key) {
+                    let position = *positions.entry(key.clone()).or_insert(entries.len());
+                    match entries.get_mut(position) {
                         Some(entry) => entry.1 = value,
                         None => entries.push((key, value)),
                     }
@@ -118,16 +120,17 @@ pub struct LogStart {
     pub version: String,
 }
 
+/// Without its name, time or user, Spark does not list the application. The texts may be `null`.
 #[derive(Debug, Deserialize)]
 pub struct AppStart {
-    #[serde(rename = "App Name")]
+    #[serde(rename = "App Name", deserialize_with = "or_default")]
     pub name: String,
     #[serde(rename = "App ID")]
     pub id: Option<String>,
     #[serde(rename = "Timestamp")]
     pub time: i64,
-    #[serde(rename = "User")]
-    pub user: Option<String>,
+    #[serde(rename = "User", deserialize_with = "or_default")]
+    pub user: String,
     #[serde(rename = "App Attempt ID")]
     pub attempt: Option<String>,
     #[serde(rename = "Driver Logs")]

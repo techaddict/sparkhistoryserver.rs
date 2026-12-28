@@ -68,3 +68,25 @@ fn the_history_file_of_a_log_that_is_still_there_stays() {
     completed(dir.path());
     assert!(dir.path().join("store/app.inprogress/app.shs").exists());
 }
+
+/// Spark stops reading at such an event, and then knows no application.
+#[test]
+fn an_application_without_its_name_time_or_user_is_not_listed() {
+    let listed = |start: String| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("app"), start + ENVIRONMENT + END).unwrap();
+        let mut problems = Vec::new();
+        let report = |text: &str| problems.push(text.to_owned());
+        let store = dir.path().join(".store");
+        let library = Library::open(dir.path(), &store, &Limits::default(), report).unwrap();
+        (library.len(), problems)
+    };
+    for field in [r#""App Name":"a","#, r#""Timestamp":1,"#, r#","User":"u""#] {
+        let (count, problems) = listed(START.replace(field, ""));
+        assert_eq!(count, 0, "{field}");
+        assert!(problems[0].contains("line 1: missing field"), "{problems:?}");
+    }
+    for text in [r#""a""#, r#""u""#] {
+        assert_eq!(listed(START.replace(text, "null")), (1, vec![]), "{text}");
+    }
+}

@@ -216,7 +216,7 @@ impl State {
             attempt_id: e.attempt,
             start_time: e.time,
             end_time: -1,
-            spark_user: e.user.unwrap_or_default(),
+            spark_user: e.user,
             ..Default::default()
         });
         if let (Some(logs), Some(driver)) = (e.driver_logs, self.executors.get_mut(DRIVER)) {

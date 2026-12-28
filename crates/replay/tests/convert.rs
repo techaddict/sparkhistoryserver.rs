@@ -4,7 +4,8 @@ use prost::Message;
 use shs_format::columns::{ERROR, METRICS, STATUS, TASK_ID, metric};
 use shs_format::container::{BlockKind, Reader, progress_id};
 use shs_format::proto::{
-    App, Jobs, RddGraph, SharedBlock, Stages, StreamingProgress, StreamingQueries, StreamingQuery,
+    App, Executors, Jobs, RddGraph, SharedBlock, Stages, StreamingProgress, StreamingQueries,
+    StreamingQuery,
 };
 use shs_replay::convert::{Stats, convert};
 use shs_replay::limits::Limits;
@@ -464,4 +465,19 @@ fn ignores_text_after_an_event() {
         assert_eq!(jobs.jobs.len(), 2);
         assert_eq!(jobs.jobs[0].status, "SUCCEEDED");
     }
+}
+
+/// The time grew with the square of their number.
+#[test]
+fn reads_many_attributes_quickly() {
+    let attributes: Vec<String> = (0..200_000).map(|id| format!(r#""{id}":"a""#)).collect();
+    let attributes = format!(r#"{{{},"7":"b"}}"#, attributes.join(","));
+    let executor =
+        executor_added("1").replace(r#""Log Urls":{}"#, &format!(r#""Attributes":{attributes}"#));
+    let start = std::time::Instant::now();
+    let executors: Executors = history(&[app_start(), executor]).message(BlockKind::Executors);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let attributes = &executors.executors[0].attributes;
+    assert_eq!(attributes.len(), 200_000);
+    assert_eq!(attributes.iter().find(|entry| entry.key == "7").unwrap().value, "b");
 }

@@ -119,7 +119,10 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
     {
         state.listed_end(end);
     }
-    stats.tasks = state.finish()?;
+    stats.tasks = state.finish().map_err(|error| match &stats.stopped {
+        Some(stopped) => error.context(stopped.clone()),
+        None => error,
+    })?;
     Ok(stats)
 }
 
