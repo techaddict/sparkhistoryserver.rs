@@ -4,9 +4,10 @@ use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs::{File, Permissions};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zstd::bulk::{Compressor, Decompressor};
 
@@ -70,13 +71,15 @@ pub struct Writer {
     blocks: HashMap<(u32, u64, u64), BlockRef>,
     /// What blocks before those in `out` are read from.
     part: Option<File>,
-    /// Leaves the file there when the writer goes away without `finish`.
-    keep: bool,
+    finished: bool,
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        if !self.keep {
+        // What was saved needs `app.shs.tmp`. `create` removed the index of any other writer.
+        let saved =
+            self.name == PART_NAME && !matches!(self.dir.join(INDEX_NAME).try_exists(), Ok(false));
+        if !self.finished && !saved {
             // There may be an error to report already, and the next writer starts the file over.
             let _ = std::fs::remove_file(self.dir.join(self.name));
         }
@@ -87,7 +90,7 @@ impl Writer {
     pub fn create(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         // What a killed writer saved. The index first, as it doesn't fit to the new part. The part is
-        // removed and not only emptied, so that those who have it open can still read it.
+        // removed and not only emptied, so that those who are reading it now get the old one.
         for name in [INDEX_NAME, PART_NAME] {
             let path = dir.join(name);
             match std::fs::remove_file(&path) {
@@ -97,15 +100,18 @@ impl Writer {
                 _ => {}
             }
         }
+        // What a save left that was killed. Nobody reads it, so this may fail.
+        let _ = std::fs::remove_file(dir.join(INDEX_TEMP_NAME));
         Self::start(dir, PART_NAME)
     }
 
     fn start(dir: &Path, name: &'static str) -> Result<Self> {
         let path = dir.join(name);
         let mut options = File::options();
-        options.read(true).write(true).create(true).truncate(true);
+        // As Spark does for event logs. From the start, so that nobody else can open it before.
+        options.read(true).write(true).create(true).truncate(true).mode(0o660);
         let file = options.open(&path).with_context(|| format!("create {}", path.display()))?;
-        // As Spark does for event logs, whatever the umask is. Not every disk can do it.
+        // Again, whatever the umask is. Not every disk can do it.
         let _ = file.set_permissions(Permissions::from_mode(0o660));
         let mut out = BufWriter::new(file);
         out.write_all(MAGIC)?;
@@ -118,7 +124,7 @@ impl Writer {
             offset: HEADER_LEN,
             blocks: HashMap::new(),
             part: None,
-            keep: false,
+            finished: false,
         })
     }
 
@@ -128,7 +134,6 @@ impl Writer {
     pub fn save(&mut self) -> Result<Self> {
         self.out.flush()?;
         self.out.get_ref().sync_data()?;
-        self.keep = true;
         let mut save = Self::start(&self.dir, INDEX_TEMP_NAME)?;
         save.file = 1;
         save.blocks = self.blocks.clone();
@@ -208,7 +213,7 @@ impl Writer {
         self.out.get_ref().sync_all()?;
         let target = self.dir.join(if saved { INDEX_NAME } else { FILE_NAME });
         std::fs::rename(self.dir.join(self.name), target)?;
-        self.keep = true;
+        self.finished = true;
         if !saved {
             // From when the application was running, if it was saved then.
             let _ = std::fs::remove_file(self.dir.join(INDEX_NAME));
@@ -219,58 +224,101 @@ impl Writer {
 
 /// Reads single blocks by key. Opening reads only the index.
 pub struct Reader {
-    path: PathBuf,
-    /// The files of an application that was saved while it ran. They stay open, because the writer
-    /// replaces them. `app.shs` is opened again for each read, because a server can have more
-    /// readers than it may have open files.
-    saved: Option<[File; 2]>,
+    files: Files,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
+}
+
+/// None of the files stay open, because a server can have more readers than it may have open files.
+enum Files {
+    /// `app.shs`.
+    Done(PathBuf),
+    /// The folder of an application that was saved while it ran. The blocks of `index.shs` are in
+    /// memory, because the writer replaces that file.
+    Saved(PathBuf, Vec<u8>),
 }
 
 impl Reader {
     /// Opens `app.shs`, or what was saved while the application ran.
     pub fn open(dir: &Path) -> Result<Self> {
-        let path = dir.join(FILE_NAME);
-        match File::open(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound && dir.join(INDEX_NAME).exists() => {
-                // The part first: if the application ends now, its new name makes this fail.
-                let part_path = dir.join(PART_NAME);
-                let part = File::open(&part_path)
-                    .with_context(|| format!("open {}", part_path.display()))?;
-                let path = dir.join(INDEX_NAME);
-                let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
-                let sizes = [part.metadata()?.len(), file.metadata()?.len()];
-                let blocks = read_index(&file, &path, &sizes)?;
-                Ok(Self { path, saved: Some([part, file]), blocks })
-            }
-            file => {
-                let file = file.with_context(|| format!("open {}", path.display()))?;
-                let blocks = read_index(&file, &path, &[file.metadata()?.len()])?;
-                Ok(Self { path, saved: None, blocks })
-            }
+        let first = match Self::open_once(dir) {
+            Err(error) if is_not_found(&error) => error,
+            found => return found,
+        };
+        // If the application ended just now, there is an `app.shs` this time, and it stays.
+        match Self::open_once(dir) {
+            Err(error) if is_not_found(&error) => Err(first),
+            found => found,
         }
+    }
+
+    fn open_once(dir: &Path) -> Result<Self> {
+        match Self::open_done(dir.join(FILE_NAME)) {
+            Err(error) if is_not_found(&error) => match Self::open_saved(dir) {
+                Err(other) if is_not_found(&other) => Err(error),
+                found => found,
+            },
+            found => found,
+        }
+    }
+
+    fn open_done(path: PathBuf) -> Result<Self> {
+        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let sizes = [file.metadata()?.len()];
+        let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
+        Ok(Self { files: Files::Done(path), blocks })
+    }
+
+    fn open_saved(dir: &Path) -> Result<Self> {
+        let path = dir.join(INDEX_NAME);
+        let mut index = std::fs::read(&path).with_context(|| format!("open {}", path.display()))?;
+        // After the index, as the blocks that an index needs are there before it.
+        let part = dir.join(PART_NAME);
+        let part = part.metadata().with_context(|| format!("open {}", part.display()))?;
+        let sizes = [part.len(), index.len() as u64];
+        let blocks =
+            read_index(
+                &path.display(),
+                &sizes,
+                |at, len| Ok(index[at as usize..][..len].to_vec()),
+            )?;
+        // The rest is in `blocks` now.
+        let ends = blocks.values().filter(|block| block.file == 1);
+        index.truncate(ends.map(|block| block.offset + block.len).max().unwrap_or(0) as usize);
+        index.shrink_to_fit();
+        Ok(Self { files: Files::Saved(dir.to_owned(), index), blocks })
     }
 
     /// Returns `None` when the job has no such block.
     pub fn read(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
-        let opened;
-        let file = match &self.saved {
-            Some(files) => &files[block.file as usize],
-            None => {
-                opened = File::open(&self.path)
-                    .with_context(|| format!("open {}", self.path.display()))?;
-                &opened
+        let len = block.len as usize;
+        let bytes = match &self.files {
+            Files::Done(path) => {
+                let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+                read(&file, block.offset, len)?
+            }
+            Files::Saved(_, index) if block.file == 1 => {
+                index[block.offset as usize..][..len].to_vec()
+            }
+            Files::Saved(dir, _) => {
+                return read_part(dir, block).map(Some).with_context(|| {
+                    format!("read {kind:?} block {key_a}/{key_b} of {}", dir.display())
+                });
             }
         };
-        let mut bytes = vec![0; block.len as usize];
-        file.read_exact_at(&mut bytes, block.offset)?;
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
             "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",
-            self.path.display()
+            self.path().display()
         );
         Ok(Some(bytes))
+    }
+
+    fn path(&self) -> PathBuf {
+        match &self.files {
+            Files::Done(path) => path.clone(),
+            Files::Saved(dir, _) => dir.join(INDEX_NAME),
+        }
     }
 
     pub fn message<M: Message + Default>(
@@ -306,39 +354,68 @@ impl Reader {
     }
 }
 
-/// Reads the index at the end of `file`, the last of the files that it is for.
+/// Reads a block of what was `app.shs.tmp` when the reader was opened. At its end, the writer only adds
+/// to that file and gives it its real name. Another writer in this folder starts its own, so only the
+/// checksum tells whose file it is.
+fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
+    for name in [PART_NAME, FILE_NAME] {
+        let path = dir.join(name);
+        let bytes = File::open(&path).and_then(|file| {
+            let mut bytes = vec![0; block.len as usize];
+            file.read_exact_at(&mut bytes, block.offset).map(|()| bytes)
+        });
+        match bytes {
+            Ok(bytes) if crc32c::crc32c(&bytes) == block.crc32c => return Ok(bytes),
+            Ok(_) => {}
+            // The file of another writer can be shorter.
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::UnexpectedEof) => {}
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    bail!("the file is gone or damaged, or was written again")
+}
+
+fn read(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(bytes)
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<std::io::Error>();
+    error.is_some_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+/// Reads the index at the end of the last of the files that it is for.
 fn read_index(
-    file: &File,
-    path: &Path,
+    path: &dyn Display,
     sizes: &[u64],
+    read: impl Fn(u64, usize) -> Result<Vec<u8>>,
 ) -> Result<HashMap<(u32, u64, u64), BlockRef>> {
     let size = sizes[sizes.len() - 1];
-    ensure!(size >= HEADER_LEN + TRAILER_LEN, "{} is too short", path.display());
+    ensure!(size >= HEADER_LEN + TRAILER_LEN, "{path} is too short");
 
-    let mut header = [0; HEADER_LEN as usize];
-    file.read_exact_at(&mut header, 0)?;
-    ensure!(&header[..4] == MAGIC, "{} is not a history file", path.display());
+    let header = read(0, HEADER_LEN as usize)?;
+    ensure!(&header[..4] == MAGIC, "{path} is not a history file");
     let version = u16::from_le_bytes([header[4], header[5]]);
     if version != VERSION {
-        bail!("{} has format version {version}, this server reads {VERSION}", path.display());
+        bail!("{path} has format version {version}, this server reads {VERSION}");
     }
 
-    let mut trailer = [0; TRAILER_LEN as usize];
-    file.read_exact_at(&mut trailer, size - TRAILER_LEN)?;
-    ensure!(&trailer[8..] == MAGIC, "{} is incomplete", path.display());
+    let trailer = read(size - TRAILER_LEN, TRAILER_LEN as usize)?;
+    ensure!(&trailer[8..] == MAGIC, "{path} is incomplete");
     let len = u32::from_le_bytes(trailer[..4].try_into()?) as u64;
     let crc = u32::from_le_bytes(trailer[4..8].try_into()?);
-    ensure!(len <= size - HEADER_LEN - TRAILER_LEN, "{} has a damaged index", path.display());
-    let mut index = vec![0; len as usize];
-    file.read_exact_at(&mut index, size - TRAILER_LEN - len)?;
-    ensure!(crc32c::crc32c(&index) == crc, "{} has a damaged index", path.display());
+    ensure!(len <= size - HEADER_LEN - TRAILER_LEN, "{path} has a damaged index");
+    let index = read(size - TRAILER_LEN - len, len as usize)?;
+    ensure!(crc32c::crc32c(&index) == crc, "{path} has a damaged index");
 
     let index = Index::decode(index.as_slice())?;
     let fits = |block: &BlockRef| {
         let end = block.offset.checked_add(block.len);
         sizes.get(block.file as usize).zip(end).is_some_and(|(size, end)| end <= *size)
     };
-    ensure!(index.blocks.iter().all(fits), "{} has a damaged index", path.display());
+    ensure!(index.blocks.iter().all(fits), "{path} has a damaged index");
     Ok(index.blocks.into_iter().map(|b| ((b.kind, b.key_a, b.key_b), b)).collect())
 }
 

@@ -86,15 +86,24 @@ fn a_block_can_be_read_back_and_replaced() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_reader_keeps_no_file_open() {
-    let dir = tempfile::tempdir().unwrap();
-    write_sample(dir.path());
-    let reader = Reader::open(dir.path()).unwrap();
-    reader.read(BlockKind::App, 0, 0).unwrap();
-    let open = fs::read_dir("/proc/self/fd").unwrap().filter_map(|file| {
-        let path = fs::read_link(file.unwrap().path()).ok()?;
-        path.starts_with(dir.path()).then_some(path)
-    });
-    assert_eq!(open.collect::<Vec<_>>(), Vec::<std::path::PathBuf>::new());
+    let (done, running) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_sample(done.path());
+    let mut writer = Writer::create(running.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+    let mut save = writer.save().unwrap();
+    save.add(BlockKind::App, 0, 0, b"running").unwrap();
+    save.finish().unwrap();
+    drop(writer);
+    for dir in [done.path(), running.path()] {
+        let reader = Reader::open(dir).unwrap();
+        reader.read(BlockKind::App, 0, 0).unwrap().unwrap();
+        reader.read(BlockKind::Tasks, 1, 0).unwrap();
+        let open = fs::read_dir("/proc/self/fd").unwrap().filter_map(|file| {
+            let path = fs::read_link(file.unwrap().path()).ok()?;
+            path.starts_with(dir).then_some(path)
+        });
+        assert_eq!(open.collect::<Vec<_>>(), Vec::<std::path::PathBuf>::new());
+    }
 }
 
 #[test]
@@ -109,15 +118,66 @@ fn a_new_writer_does_not_mix_with_what_an_old_one_saved() {
     old.save().unwrap().finish().unwrap();
     drop(old);
     let reader = Reader::open(dir.path()).unwrap();
+    let read = |reader: &Reader| reader.read(BlockKind::Tasks, 1, 0);
+    let replaced = || {
+        let error = format!("{:#}", read(&reader).unwrap_err());
+        assert!(error.contains("damaged, or was written again"), "{error}");
+    };
 
     let mut new = start(b"new");
+    replaced(); // the new file is still too short
     let mut save = new.save().unwrap();
+    replaced();
     assert!(Reader::open(dir.path()).is_err());
     save.add(BlockKind::App, 0, 0, b"running").unwrap();
     save.finish().unwrap();
-    let read = |reader: &Reader| reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap();
-    assert_eq!(read(&reader), b"old");
-    assert_eq!(read(&Reader::open(dir.path()).unwrap()), b"new");
+    replaced();
+    assert_eq!(read(&Reader::open(dir.path()).unwrap()).unwrap().unwrap(), b"new");
+    new.finish().unwrap();
+    replaced();
+}
+
+#[test]
+fn what_was_saved_can_be_read_until_another_writer_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = Writer::create(dir.path()).unwrap();
+    first.add(BlockKind::Tasks, 1, 0, b"first").unwrap();
+    first.save().unwrap().finish().unwrap();
+    let reader = Reader::open(dir.path()).unwrap();
+    first.finish().unwrap();
+    let mut second = Writer::create(dir.path()).unwrap();
+    second.add(BlockKind::Tasks, 1, 0, b"other").unwrap();
+    second.save().unwrap().finish().unwrap();
+    assert_eq!(reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"first");
+    second.finish().unwrap();
+    assert!(reader.read(BlockKind::Tasks, 1, 0).is_err());
+}
+
+#[test]
+fn an_application_can_be_opened_and_read_while_it_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for _ in 0..300 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::create(dir.path()).unwrap();
+        writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+        writer.save().unwrap().finish().unwrap();
+        let ended = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !ended.load(Ordering::Relaxed) {
+                        let reader = Reader::open(dir.path()).unwrap();
+                        let stage = reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap();
+                        assert_eq!(stage, b"stage 1");
+                    }
+                });
+            }
+            writer.add(BlockKind::Tasks, 2, 0, b"stage 2").unwrap();
+            writer.save().unwrap().finish().unwrap();
+            writer.finish().unwrap();
+            ended.store(true, Ordering::Relaxed);
+        });
+    }
 }
 
 #[test]
@@ -130,6 +190,31 @@ fn only_the_owner_and_group_can_read_the_files() {
     assert_eq!((mode("app.shs.tmp"), mode("index.shs")), (0o660, 0o660));
     writer.finish().unwrap();
     assert_eq!(mode("app.shs"), 0o660);
+}
+
+/// Also not for the moment between creating a file and setting its mode.
+#[test]
+fn others_can_never_read_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let ended = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let look = scope.spawn(|| {
+            let mut modes = 0;
+            while !ended.load(Ordering::Relaxed) {
+                if let Ok(meta) = fs::metadata(dir.path().join("app.shs.tmp")) {
+                    modes |= meta.permissions().mode();
+                }
+            }
+            modes
+        });
+        for _ in 0..3000 {
+            drop(Writer::create(dir.path()).unwrap());
+        }
+        ended.store(true, Ordering::Relaxed);
+        assert_eq!(look.join().unwrap() & 0o007, 0);
+    });
 }
 
 #[test]
@@ -179,4 +264,29 @@ fn what_was_saved_stays_when_the_writer_is_gone() {
     part.set_len(8).unwrap();
     let error = Reader::open(dir.path()).err().unwrap().to_string();
     assert!(error.contains("damaged index"), "{error}");
+}
+
+#[test]
+fn a_new_writer_removes_the_rest_of_a_killed_save() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("index.shs.tmp"), "half").unwrap();
+    Writer::create(dir.path()).unwrap().finish().unwrap();
+    let names = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name());
+    assert_eq!(names.collect::<Vec<_>>(), ["app.shs"]);
+}
+
+#[test]
+fn nothing_is_left_when_the_first_save_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    drop(writer.save().unwrap());
+    drop(writer);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // It also can't be created.
+    let mut writer = Writer::create(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("index.shs.tmp")).unwrap();
+    assert!(writer.save().is_err());
+    drop(writer);
+    assert!(!dir.path().join("app.shs.tmp").exists());
 }
