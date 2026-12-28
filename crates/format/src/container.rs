@@ -16,7 +16,9 @@ use std::sync::{PoisonError, RwLock};
 use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
-pub const VERSION: u16 = 4;
+const VERSION: u16 = 4;
+/// Of a file with `TaskPart` blocks, which older servers don't know.
+const VERSION_WITH_PARTS: u16 = 5;
 const HEADER_LEN: u64 = 6;
 const TRAILER_LEN: u64 = 12;
 pub const FILE_NAME: &str = "app.shs";
@@ -97,6 +99,7 @@ pub struct Writer {
     /// For a save: the index of the blocks before those in `out`, and what they are read from.
     before: Vec<u8>,
     part: Option<File>,
+    has_task_parts: bool,
     finished: bool,
 }
 
@@ -167,6 +170,7 @@ impl Writer {
             blocks: BTreeMap::new(),
             before: Vec::new(),
             part: None,
+            has_task_parts: false,
             finished: false,
         })
     }
@@ -190,6 +194,7 @@ impl Writer {
         self.out.flush()?;
         let mut save = Self::start(&self.dir, INDEX_TEMP_NAME)?;
         save.file = 1;
+        save.has_task_parts = self.has_task_parts;
         save.before.reserve(32 * self.blocks.len());
         self.blocks.iter().for_each(|(key, place)| add_to_index(&mut save.before, *key, place));
         let readable = readable.into_iter().map(|(kind, a, b)| (kind as u32, a, b));
@@ -234,6 +239,7 @@ impl Writer {
             place.crc32c = crc32c::crc32c_append(place.crc32c, bytes);
             place.len += bytes.len() as u64;
         }
+        self.has_task_parts |= kind == BlockKind::TaskPart;
         self.blocks.extend(keys.iter().map(|&(a, b)| ((kind as u32, a, b), place)));
         self.offset += place.len;
         Ok(())
@@ -284,6 +290,10 @@ impl Writer {
         self.out.write_all(&crc32c::crc32c(&index).to_le_bytes())?;
         self.out.write_all(MAGIC)?;
         self.out.flush()?;
+        if self.has_task_parts {
+            let version = VERSION_WITH_PARTS.to_le_bytes();
+            self.out.get_ref().write_all_at(&version, MAGIC.len() as u64)?;
+        }
         self.out.get_ref().sync_all()?;
         let target = self.dir.join(if saved { INDEX_NAME } else { FILE_NAME });
         std::fs::rename(self.dir.join(self.name), target)?;
@@ -606,9 +616,10 @@ fn read_index(
     let header = read(0, HEADER_LEN as usize)?;
     ensure!(&header[..4] == MAGIC, "{path} is not a history file");
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != VERSION {
-        bail!("{path} has format version {version}, this server reads {VERSION}");
-    }
+    ensure!(
+        (VERSION..=VERSION_WITH_PARTS).contains(&version),
+        "{path} has format version {version}, this server reads {VERSION} and {VERSION_WITH_PARTS}"
+    );
 
     ensure!(&trailer[8..] == MAGIC, "{path} is incomplete");
     let len = u32::from_le_bytes(trailer[..4].try_into()?) as u64;

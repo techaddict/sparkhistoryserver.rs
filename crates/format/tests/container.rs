@@ -73,6 +73,28 @@ fn damage_is_reported() {
     assert!(error.contains("format version 9"), "{error}");
 }
 
+/// A server that doesn't know them would show too few tasks, and must refuse the file instead.
+#[test]
+fn only_a_file_with_task_parts_has_the_newer_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let version = |name| fs::read(dir.path().join(name)).unwrap()[4];
+    write_sample(dir.path());
+    assert_eq!(version("app.shs"), 4);
+
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::App, 0, 0, b"app").unwrap();
+    writer.save().unwrap().finish().unwrap();
+    assert_eq!(version("index.shs"), 4);
+    writer.add(BlockKind::TaskPart, 7, 0, b"tasks").unwrap();
+    writer.save_with([]).unwrap().finish().unwrap();
+    assert_eq!(version("index.shs"), 5);
+    fs::remove_file(dir.path().join("app.shs")).unwrap();
+    let read = || Reader::open(dir.path()).unwrap().read(BlockKind::TaskPart, 7, 0).unwrap();
+    assert_eq!(read().unwrap(), b"tasks");
+    writer.finish().unwrap();
+    assert_eq!((version("app.shs"), read().unwrap()), (5, b"tasks".to_vec()));
+}
+
 #[test]
 fn a_block_can_be_read_back_and_replaced() {
     let dir = tempfile::tempdir().unwrap();
