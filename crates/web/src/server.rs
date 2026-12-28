@@ -314,7 +314,8 @@ mod tests {
         let mut slow = ask();
         let start = Instant::now();
         let mut size = 0;
-        let mut part = vec![0; 4_000_000];
+        // So small that the slow one needs at least 30 reads, and three times its patience.
+        let mut part = vec![0; 2_000_000];
         loop {
             match slow.read(&mut part).unwrap() {
                 0 => break,
