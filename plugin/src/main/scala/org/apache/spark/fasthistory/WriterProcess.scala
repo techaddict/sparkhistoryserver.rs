@@ -14,8 +14,8 @@ import org.apache.hadoop.fs.{Path => HPath}
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 
-/** Our program, which turns events into a history file. */
-private class WriterProcess(process: Process, val folder: Path) extends Logging {
+/** Our program, which turns events into a history file. `target` is where that is in the end. */
+private class WriterProcess(process: Process, val target: String) extends Logging {
   val input: OutputStream = process.getOutputStream
   @volatile private var closed = false
 
@@ -57,12 +57,16 @@ private class WriterProcess(process: Process, val folder: Path) extends Logging 
   }
 }
 
-private object WriterProcess {
-  def start(conf: SparkConf, dir: String, name: String): WriterProcess = {
+private object Folders {
+  /** The folder `dir`, if it is on a disk. */
+  def local(dir: String): Option[Path] = {
     val uri = new HPath(dir).toUri
-    require(uri.getScheme == null || uri.getScheme == "file",
-      s"${FastHistory.Dir} is $dir, but only folders on a local or shared disk work so far")
-    val base = Paths.get(uri.getPath)
+    if (uri.getScheme == null || uri.getScheme == "file") Some(Paths.get(uri.getPath)) else None
+  }
+
+  /** Makes the folder of one application. */
+  def create(base: Path, dir: String, name: String): Path = {
+    // Else this would write to the container's own disk when the shared one is missing.
     require(Files.isDirectory(base), s"${FastHistory.Dir} is $dir, which is not a folder")
     val folder = base.resolve(name)
     for (file <- Seq("app.shs", "index.shs")) {
@@ -71,6 +75,12 @@ private object WriterProcess {
     Files.createDirectories(folder)
     // As Spark does for event logs, whatever the umask is.
     Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwxrwx---"))
+    folder
+  }
+}
+
+private object WriterProcess {
+  def start(conf: SparkConf, folder: Path, target: String): WriterProcess = {
     val settings = conf.getAll.collect {
       case (key, value) if FastHistory.isForProgram(key) => s"$key=$value"
     }
@@ -80,7 +90,7 @@ private object WriterProcess {
       val command = Seq(program.toString, folder.toString) ++ settings
       val builder = new ProcessBuilder(command.asJava)
       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
-      new WriterProcess(startWithRetries(builder), folder)
+      new WriterProcess(startWithRetries(builder), target)
     } catch {
       case error: IOException if own.isEmpty =>
         throw new IOException(s"could not start $program. If programs can't run in this folder, set " +

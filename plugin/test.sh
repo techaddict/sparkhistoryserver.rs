@@ -2,8 +2,11 @@
 # Checks with real Spark that a job ends well and in time, whatever happens to its history file.
 # Usage: plugin/test.sh JAR SPARK_HOME...
 # For Spark from the package `pyspark`, set PYTHONPATH as usual.
+# To test other storage too, set STORAGE to a folder there, and STORAGE_SETTINGS to what Spark needs for
+# it, such as "spark.hadoop.fs.s3a.endpoint=...". For S3, STORAGE_JARS is the paths of hadoop-aws and the
+# SDK of AWS that it needs, with a comma between them.
 set -euo pipefail
-jar=$(realpath "$1")
+jar=$(realpath "$1")${STORAGE_JARS:+,$STORAGE_JARS}
 shift
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -12,13 +15,19 @@ cd "$work" # Spark makes a folder where it starts
 
 # The events of so many tasks don't fit in the pipe to the program.
 cat > "$work/job.py" <<'END'
-import time
+import os, time
 from pyspark.sql import SparkSession
 spark = SparkSession.builder.getOrCreate()
+name, conf = spark.sparkContext.applicationId, spark.sparkContext._jsc.hadoopConfiguration()
+folder = spark.conf.get("spark.fasthistory.dir")
 print("counted", spark.range(0, 2000, 1, 2000).count())
 start = time.time()
 spark.stop()
 print("stopped after", int(time.time() - start))
+if folder == os.environ.get("STORAGE"):
+    path = spark._jvm.org.apache.hadoop.fs.Path(folder, name)
+    files = path.getFileSystem(conf).listStatus(path)
+    print("files", *(file.getPath().getName() for file in files))
 END
 cat > "$work/exit.py" <<'END'
 from pyspark.sql import SparkSession
@@ -44,19 +53,20 @@ check() {
   local name=$1 message=$2 out=$work/$1.txt settings=()
   shift 2
   for setting in "$@"; do settings+=(--conf "$setting"); done
-  mkdir "$work/files $name"
+  mkdir "$work/files $name" "$work/tmp"
   local problem=
   SPARK_LOCAL_IP=127.0.0.1 SPARK_HOME=$home timeout 60 "$home/bin/spark-submit" --master 'local[2]' \
     --jars "$jar" --conf spark.plugins=org.apache.spark.fasthistory.FastHistoryPlugin \
     --conf spark.fasthistory.dir="$work/files $name" --conf spark.fasthistory.stopTimeout=4s \
-    --conf spark.ui.enabled=false "${settings[@]}" "$work/job.py" 2> "$out" > "$work/result" ||
+    --driver-java-options "-Djava.io.tmpdir=$work/tmp" --conf spark.ui.enabled=false "${settings[@]}" "$work/job.py" 2> "$out" > "$work/result" ||
     problem="the job ended with $?"
   grep -q "^counted 2000$" "$work/result" || problem+=" no result"
   # 4 s for us, and 2 s for Spark.
   grep -q "^stopped after [0-6]$" "$work/result" || problem+=" too slow at the end"
   grep -qF "$message" "$out" || problem+=" no message '$message'"
   if [ "$message" = "Wrote the history file in" ]; then
-    [ "$(cd "$work/files $name" && ls ./* 2> /dev/null)" = app.shs ] || problem+=" not only app.shs"
+    { grep "^files " "$work/result" || (cd "$work/files $name" && echo files "$(ls ./*)"); } 2> /dev/null |
+      grep -q "^files app.shs$" || problem+=" not only app.shs"
   elif grep -q "Wrote the history file in" "$out"; then
     problem+=" says that it wrote the file"
   fi
@@ -67,7 +77,11 @@ check() {
   else
     echo "ok   $name"
   fi
-  rm -r "$work/files $name"
+  if compgen -G "$work/tmp/fast-history*" > /dev/null; then
+    echo "FAIL $name: left a temporary folder"
+    failed=1
+  fi
+  rm -r "$work/files $name" "$work/tmp"
 }
 
 # The driver ends without spark.stop(), with the default timeout. Spark's own event log must be whole.
@@ -101,6 +115,13 @@ for home in "$@"; do
   check short-timeout "took longer than 0.5 s" spark.fasthistory.stopTimeout=500ms \
     spark.fasthistory.writer="$work/halts"
   check no-folder "is not a folder" spark.fasthistory.dir=/nope
+  check no-storage "No history file is written in" spark.fasthistory.dir=nope://a/b
+  check storage-away "is not complete" spark.fasthistory.dir=hdfs://127.0.0.1:1/a \
+    spark.hadoop.dfs.client.retry.policy.enabled=true
+  if [ -n "${STORAGE:-}" ]; then
+    # shellcheck disable=SC2086
+    check storage "Wrote the history file in" spark.fasthistory.dir="$STORAGE" ${STORAGE_SETTINGS:-}
+  fi
   check no-program "No history file is written" spark.fasthistory.writer=/nope
   check ends "History file: no room" spark.fasthistory.writer="$work/ends"
   check bad-text "History file: after it" spark.fasthistory.writer="$work/badtext"
