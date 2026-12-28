@@ -1,8 +1,12 @@
 //! The program as the plugin starts it.
+use shs_format::container::{BlockKind, Reader};
+use shs_format::proto::App;
+use std::ffi::OsStr;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const START: &str = r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app","Timestamp":1,"User":"u"}"#;
 const END: &str = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":9}"#;
@@ -27,7 +31,7 @@ fn only_the_end_of_the_events_stops_it() {
         }
     }
     assert!(saved.exists());
-    for signal in ["-TERM", "-INT", "-HUP"] {
+    for signal in ["-TERM", "-INT", "-HUP", "-QUIT"] {
         let id = program.id().to_string();
         assert!(Command::new("kill").args([signal, &id]).status().unwrap().success());
     }
@@ -37,17 +41,69 @@ fn only_the_end_of_the_events_stops_it() {
     assert!(dir.path().join("app/app.shs").exists() && !saved.exists());
 }
 
+/// The history is worth more than a setting.
 #[test]
 fn says_what_is_wrong() {
     let dir = tempfile::tempdir().unwrap();
-    for (setting, problem) in [
-        ("spark.ui.retainedJobs=1", "the log has no application start"),
+    let bad = [
         ("spark.ui.retainedJobs=many", "spark.ui.retainedJobs is \"many\""),
-    ] {
-        let output = start(dir.path(), &[setting]).wait_with_output().unwrap(); // without events
-        let text = String::from_utf8(output.stderr).unwrap();
-        assert!(!output.status.success() && text.contains(problem), "{text}");
+        ("spark.sql.connect.ui.retainedSessions=5000000000", "retainedSessions is \"5000000000\""),
+        ("spark.fasthistory.saveSeconds=5s", "spark.fasthistory.saveSeconds is \"5s\""),
+    ];
+    // Nothing is wrong with these, and they don't change the others.
+    let good = [
+        r"spark.x.retainedFoo=C:\users",
+        r"spark.x.retainedBar=\",
+        "spark.ui.retainedStages= 7 ",
+        "spark.x=a\nspark.ui.retainedTasks=3",
+        "nothing",
+    ];
+    let settings: Vec<&str> = good.iter().copied().chain(bad.map(|(setting, _)| setting)).collect();
+    let mut program = start(dir.path(), &settings);
+    writeln!(program.stdin.take().unwrap(), "{START}\n{END}").unwrap();
+    let output = program.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{text}");
+    assert_eq!(text.lines().count(), bad.len(), "{text}");
+    for (_, problem) in bad {
+        assert!(text.contains(problem), "{text}");
     }
+    let reader = Reader::open(&dir.path().join("app")).unwrap();
+    let app: App = reader.message(BlockKind::App, 0, 0).unwrap().unwrap();
+    let limit = |name: &str| app.limits[&format!("spark.ui.retained{name}")];
+    assert_eq!((limit("Jobs"), limit("Stages"), limit("Tasks")), (1000, 7, 100_000));
+
+    let output = start(dir.path(), &[]).wait_with_output().unwrap(); // without events
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        !output.status.success() && text.contains("the log has no application start"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_folder_can_have_any_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().join(OsStr::from_bytes(b"caf\xe9"));
+    let mut program = start(&dir, &[]);
+    writeln!(program.stdin.take().unwrap(), "{START}\n{END}").unwrap();
+    assert!(program.wait().unwrap().success());
+    assert!(dir.join("app/app.shs").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_stops_it_before_the_driver() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut program = start(dir.path(), &[]);
+    let file = format!("/proc/{}/oom_score_adj", program.id());
+    let start = Instant::now();
+    while std::fs::read_to_string(&file).unwrap().trim() != "1000" {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(program.stdin.take());
+    program.wait().unwrap();
 }
 
 /// The driver was killed, so nobody reads the messages.

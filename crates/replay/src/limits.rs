@@ -1,7 +1,7 @@
 //! How much Spark's history server keeps of an application. We keep all of it, and mark what
 //! Spark would have dropped.
 use crate::properties::Properties;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +63,14 @@ impl Limits {
         let mut limits = self.clone();
         let settings = limits.settings().into_iter();
         settings.map(|(name, limit)| (name.to_owned(), *limit)).collect()
+    }
+
+    /// Changes one limit. Other settings are ignored.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<()> {
+        if let Some((_, limit)) = self.settings().into_iter().find(|(known, _)| *known == name) {
+            *limit = value.trim().parse().with_context(|| format!("{name} is {value:?}"))?;
+        }
+        Ok(())
     }
 
     /// Reads the limits from the text of a properties file, such as `spark-defaults.conf`. Other

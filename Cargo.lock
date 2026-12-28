@@ -1229,6 +1229,7 @@ name = "shs-writer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "shs-format",
  "shs-replay",
  "signal-hook",
  "tempfile",

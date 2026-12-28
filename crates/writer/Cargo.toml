@@ -10,4 +10,5 @@ shs-replay = { path = "../replay" }
 signal-hook.workspace = true
 
 [dev-dependencies]
+shs-format = { path = "../format" }
 tempfile.workspace = true
