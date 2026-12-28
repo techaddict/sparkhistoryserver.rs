@@ -15,6 +15,7 @@ fn every_address_answers_like_sparks() {
         ("/static/../Cargo.toml", "404 Not Found"),
         ("/json", "301 /json/"),
         ("/json/", "json"),
+        ("/api", "301 /api/"),
         ("/history", "301 /history/"),
         ("/history/", "302 /"),
         ("/history/nope", "404 page"),
@@ -35,6 +36,8 @@ fn every_address_answers_like_sparks() {
         ("{app}/stages/pool/", "400 Missing poolname parameter"),
         ("{app}/stages/pool/?poolname=default", "400 Unknown pool: default"),
         ("{app}/jobs/hold/", "405 Method Not Allowed"),
+        ("{app}/jobs/hold", "301 {app}/jobs/hold/"),
+        ("{app}/stages/stage/kill?id=1", "301 {app}/stages/stage/kill/?id=1"),
         // One with two attempts.
         ("{attempts}", "302 {attempts}/2/"),
         ("{attempts}/", "302 {attempts}/2/"),
@@ -55,6 +58,11 @@ fn links_and_redirects_start_with_the_path_of_a_proxy() {
     let app = "/history/local-1422981780767";
     let to_jobs = get_below(&site, "/gateway/shs", &format!("{app}/"));
     assert_eq!(to_jobs, format!("302 /gateway/shs{app}/jobs/"));
+    // Spark leaves the path out of these two.
+    let with_slash = get_below(&site, "/gateway/shs", &format!("{app}/jobs?x=1"));
+    assert_eq!(with_slash, format!("301 /gateway/shs{app}/jobs/?x=1"));
+    let newest = get_below(&site, "/gateway/shs", "/history/local-1426533911241");
+    assert_eq!(newest, "302 /gateway/shs/history/local-1426533911241/2/");
     let jobs = get_below(&site, "/gateway/shs", &format!("{app}/jobs/"));
     assert!(jobs.contains("src=\"/gateway/shs/static/webui.js\""));
     assert!(jobs.contains(&format!("href=\"/gateway/shs{app}/stages/\"")));

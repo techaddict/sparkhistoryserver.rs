@@ -1204,6 +1204,8 @@ dependencies = [
  "axum",
  "crc32c",
  "form_urlencoded",
+ "hyper",
+ "hyper-util",
  "include_dir",
  "jiff",
  "maud",

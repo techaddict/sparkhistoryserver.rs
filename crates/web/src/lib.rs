@@ -56,9 +56,10 @@ impl Site {
             .map(|part| percent_decode_str(part).decode_utf8_lossy().into_owned())
             .collect();
         let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
-        let with_slash = |permanent| Answer::Redirect { to: with_query(path, query), permanent };
         match parts[..] {
-            ["static" | "history" | "json" | "logPage"] => with_slash(true),
+            ["static" | "history" | "json" | "logPage" | "api"] => {
+                with_slash(&request, path, query)
+            }
             ["static", ref file @ ..] => static_file(&file.join("/")),
             ["json", ..] => Answer::Json,
             ["history", ""] => {
@@ -84,15 +85,18 @@ impl Site {
             (Some(app), rest) => (app, rest),
             (None, [] | [""]) => {
                 let newest = app_path("", newest).split_off("/history/".len());
-                let to = format!("{}{newest}", path.trim_end_matches('/'));
-                return Answer::Redirect { to: with_query(&to, query), permanent: false };
+                let path = format!("{}{newest}", path.trim_end_matches('/'));
+                return Answer::Redirect {
+                    to: with_query(request, &path, query),
+                    permanent: false,
+                };
             }
             (None, [attempt, rest @ ..]) => match self.library.attempt(id, Some(attempt)) {
                 Some(app) => (app, rest),
                 None => return not_found(),
             },
         };
-        let with_slash = || Answer::Redirect { to: with_query(path, query), permanent: true };
+        let with_slash = || with_slash(request, path, query);
         let (tab, page_name) = match rest {
             [] => return with_slash(),
             [tab, page_name @ ..] => (*tab, page_name),
@@ -113,6 +117,7 @@ impl Site {
             [name] if tab.pages().contains(name) => with_slash(),
             [name, "json"] if tab.pages().contains(name) => with_slash(),
             [name, "json", ..] if tab.pages().contains(name) => Answer::Json,
+            ["hold" | "resume"] | [_, "kill"] if is_action(tab, page_name) => with_slash(),
             _ if is_action(tab, page_name) => {
                 Answer::Error { status: 405, message: "Method Not Allowed".into() }
             }
@@ -158,10 +163,15 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
     }
 }
 
-fn with_query(path: &str, query: &str) -> String {
+fn with_slash(request: &Request, path: &str, query: &str) -> Answer {
+    Answer::Redirect { to: with_query(request, path, query), permanent: true }
+}
+
+fn with_query(request: &Request, path: &str, query: &str) -> String {
+    let root = request.root;
     match query {
-        "" => format!("{path}/"),
-        query => format!("{path}/?{query}"),
+        "" => format!("{root}{path}/"),
+        query => format!("{root}{path}/?{query}"),
     }
 }
 

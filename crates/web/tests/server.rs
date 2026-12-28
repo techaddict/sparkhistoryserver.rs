@@ -24,8 +24,13 @@ fn serve(site: Site) -> SocketAddr {
 }
 
 fn ask(address: SocketAddr, path: &str, headers: &str) -> Vec<u8> {
+    send(address, "GET", path, headers)
+}
+
+fn send(address: SocketAddr, method: &str, path: &str, headers: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).unwrap();
-    write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n").unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n")
+        .unwrap();
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).unwrap();
     answer
@@ -72,6 +77,15 @@ fn browsers_can_keep_static_files() {
     let (status, _, again) =
         get(address, "/static/webui.css", &format!("If-None-Match: {tag}\r\n"));
     assert_eq!((status.as_str(), again.len()), ("http/1.1 304 not modified", 0));
+    for (known, status) in [
+        (format!("W/{tag}"), "304"),
+        (format!("\"x\", W/{tag}"), "304"),
+        ("*".into(), "304"),
+        ("\"x\", W/\"y\"".into(), "200"),
+    ] {
+        let answer = get(address, "/static/webui.css", &format!("If-None-Match: {known}\r\n"));
+        assert_eq!(answer.0.split(' ').nth(1), Some(status), "{known}");
+    }
     let (_, headers, small) = get(address, "/static/webui.css", "Accept-Encoding: gzip\r\n");
     assert!(headers.contains("content-encoding: gzip"));
     assert!(small.len() < body.len() / 2);
@@ -108,4 +122,41 @@ fn an_id_can_have_any_letters() {
     let name = b"filename=eventLogs-\xef    .zip\r\n";
     let found = answer.windows(name.len()).any(|bytes| bytes == name);
     assert!(found, "{}", answer.escape_ascii());
+}
+
+/// Recorded from Spark's history server.
+#[test]
+fn odd_addresses_answer_like_sparks() {
+    let (address, _store) = start();
+    let long = format!("/?a={}", "b".repeat(9000));
+    for (path, status) in [
+        ("//x", 400),
+        ("/history//x", 400),
+        ("/%zz", 400),
+        ("/%", 400),
+        ("/static%2Fwebui.css", 400),
+        ("/a/../../x", 400),
+        ("/static/./webui.css", 200),
+        ("/static/sql/../webui.css", 200),
+        ("/static/..", 200),
+        ("/history/app-rules/./jobs/", 200),
+        (&long, 414),
+    ] {
+        let answer = get(address, path, "");
+        assert_eq!(answer.0.split(' ').nth(1), Some(status.to_string().as_str()), "{path}");
+    }
+    let answer = ask(address, "/history/app-rules?x=é", "");
+    let location = "location: /history/app-rules/?x=é\r\n".as_bytes();
+    assert!(answer.windows(location.len()).any(|part| part == location));
+}
+
+#[test]
+fn other_methods_change_nothing() {
+    let (address, _store) = start();
+    for (method, status) in [("OPTIONS", "200"), ("POST", "405"), ("DELETE", "405")] {
+        let answer = String::from_utf8(send(address, method, "/", "")).unwrap().to_lowercase();
+        assert_eq!(answer.split(' ').nth(1), Some(status));
+        assert!(answer.contains("allow: get, head, options\r\n"), "{answer}");
+        assert!(answer.contains("x-content-type-options: nosniff\r\n"), "{answer}");
+    }
 }

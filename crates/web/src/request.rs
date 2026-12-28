@@ -52,6 +52,38 @@ impl Visit {
     }
 }
 
+/// A path without its `.` and `..`. `None` if Spark's web server refuses it, as others could take
+/// it for another path.
+pub fn plain_path(path: &str) -> Option<String> {
+    let is_code = |text: &str| {
+        let digits = text.as_bytes().get(..2).unwrap_or_default();
+        digits.len() == 2
+            && digits.iter().all(u8::is_ascii_hexdigit)
+            && !digits.eq_ignore_ascii_case(b"2f")
+    };
+    if !path.split('%').skip(1).all(is_code) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut given = path.split('/').skip(1).peekable();
+    while let Some(part) = given.next() {
+        let is_last = given.peek().is_none();
+        match part {
+            "" if !is_last => return None,
+            "." | ".." => {
+                if part == ".." {
+                    parts.pop()?;
+                }
+                if is_last {
+                    parts.push("");
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
 pub struct Request<'a> {
     pub site: &'a Site,
     pub root: &'a str,
