@@ -35,6 +35,13 @@ spark = SparkSession.builder.getOrCreate()
 spark.range(0, 20, 1, 20).count()
 spark._jvm.System.exit(7)
 END
+cat > "$work/kill.py" <<'END'
+import os
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+spark.range(0, 20, 1, 20).count()
+os.kill(spark._jvm.ProcessHandle.current().pid(), 9)
+END
 program() {
   printf '#!/bin/sh\n%s\n' "$2" > "$work/$1"
   chmod +x "$work/$1"
@@ -107,6 +114,28 @@ check_exit() {
   rm -r "$work/files" "$work/logs"
 }
 
+# After `kill -9` of the driver, only our program can delete the temporary folder.
+check_kill() {
+  local out=$work/kill.txt
+  mkdir "$work/tmp"
+  # In a shell of its own, as this one would say that it was killed.
+  (SPARK_LOCAL_IP=127.0.0.1 SPARK_HOME=$home timeout 60 "$home/bin/spark-submit" --master 'local[2]' \
+    --jars "$jar" --conf spark.plugins=org.apache.spark.fasthistory.FastHistoryPlugin \
+    --conf spark.fasthistory.dir=hdfs://127.0.0.1:1/a --driver-java-options "-Djava.io.tmpdir=$work/tmp" \
+    --conf spark.ui.enabled=false "$work/kill.py" > "$out" 2>&1 || true) 2> /dev/null
+  for _ in {1..50}; do
+    compgen -G "$work/tmp/fast-history*" > /dev/null || break
+    sleep 0.1
+  done
+  if ! grep -q "Writing the history file in" "$out" || compgen -G "$work/tmp/fast-history*" > /dev/null; then
+    echo "FAIL kill: left a temporary folder, or never started"
+    failed=1
+  else
+    echo "ok   kill"
+  fi
+  rm -r "$work/tmp"
+}
+
 for home in "$@"; do
   echo "$home"
   check written "Wrote the history file in"
@@ -132,6 +161,7 @@ for home in "$@"; do
   wait $! 2> /dev/null || true
   check halts "is not complete" spark.fasthistory.writer="$work/halts"
   check stays "is not complete" spark.fasthistory.writer="$work/stays"
+  check_kill
   check_exit
   check_exit --conf spark.fasthistory.stopTimeout=60s
 done

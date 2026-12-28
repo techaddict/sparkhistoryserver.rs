@@ -122,6 +122,40 @@ fn ends_the_file_also_when_its_messages_go_nowhere() {
     assert!(dir.path().join("app/app.shs").exists());
 }
 
+/// Then nobody else would delete them. They stay as long as the driver can copy them.
+#[test]
+fn deletes_its_files_in_a_temporary_folder_when_the_driver_was_killed() {
+    for killed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        let mut driver = Command::new("sh");
+        driver.args(["-c", r#"exec 3<&0; "$0" "$1" --temporary <&3 & wait"#]);
+        driver.arg(env!("CARGO_BIN_EXE_shs-writer")).arg(&app).stdin(Stdio::piped());
+        let mut driver = driver.spawn().unwrap();
+        let mut input = driver.stdin.take().unwrap(); // else `wait` closes it
+        let wait_for = |what: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !what() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for(&|| app.join("app.shs.tmp").exists());
+        if killed {
+            driver.kill().unwrap();
+        }
+        writeln!(input, "{START}\n{END}").unwrap();
+        drop(input);
+        let status = driver.wait().unwrap();
+        if killed {
+            wait_for(&|| !app.exists());
+        } else {
+            assert!(status.success());
+            assert!(app.join("app.shs").exists());
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn needs_no_processor_while_it_waits_for_the_application() {

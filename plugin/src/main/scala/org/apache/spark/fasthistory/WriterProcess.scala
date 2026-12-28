@@ -80,14 +80,15 @@ private object Folders {
 }
 
 private object WriterProcess {
-  def start(conf: SparkConf, folder: Path, target: String): WriterProcess = {
+  /** When the folder is `temporary`, the program deletes its files if the driver is killed. */
+  def start(conf: SparkConf, folder: Path, target: String, temporary: Boolean): WriterProcess = {
     val settings = conf.getAll.collect {
       case (key, value) if FastHistory.isForProgram(key) => s"$key=$value"
     }
     val own = conf.getOption(FastHistory.Writer).map(Paths.get(_))
     val program = own.getOrElse(unpack())
     try {
-      val command = Seq(program.toString, folder.toString) ++ settings
+      val command = Seq(program.toString, folder.toString) ++ Option.when(temporary)("--temporary") ++ settings
       val builder = new ProcessBuilder(command.asJava)
       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
       new WriterProcess(startWithRetries(builder), target)

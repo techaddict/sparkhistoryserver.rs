@@ -30,7 +30,8 @@ pub const INDEX_NAME: &str = "index.shs";
 /// Other storage than a disk has `app.shs.tmp` in parts, as most of it can't add to a file. The name
 /// of a part has the position at which it starts. It can grow, and then replaces those after it.
 const PART_START: &str = "part-";
-const INDEX_TEMP_NAME: &str = "index.shs.tmp";
+/// `index.shs` while it is written.
+pub const INDEX_TEMP_NAME: &str = "index.shs.tmp";
 const ZSTD_LEVEL: i32 = 3;
 /// The most that a message may take unpacked: this much, or so many times its packed size. The
 /// jobs and stages of an application with the same long description pack very well.

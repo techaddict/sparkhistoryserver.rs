@@ -166,7 +166,7 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
         upload.start()
         (folder, target.toString)
     }
-    val writer = WriterProcess.start(sc.conf, folder, target)
+    val writer = WriterProcess.start(sc.conf, folder, target, temporary = upload.isDefined)
     process = Some(writer)
     writer
   }

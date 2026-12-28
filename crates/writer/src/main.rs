@@ -2,13 +2,15 @@
 //! standard input, one JSON object per line, and ends when the driver does.
 use anyhow::{Context, Result, bail};
 use mimalloc::MiMalloc;
+use shs_format::container::{FILE_NAME, INDEX_NAME, INDEX_TEMP_NAME, PART_NAME};
 use shs_replay::follow::follow;
 use shs_replay::limits::Limits;
 use shs_replay::memory::Counted;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::process::parent_id;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -17,6 +19,8 @@ use std::time::Duration;
 #[global_allocator]
 static ALLOCATOR: Counted<MiMalloc> = Counted(MiMalloc);
 
+/// The driver copies the files from the folder and then deletes it. If it was killed, we do that.
+const TEMPORARY: &str = "--temporary";
 const INTERVAL: &str = "spark.fasthistory.saveSeconds";
 const MEMORY: &str = "spark.fasthistory.memory";
 /// In MB, as in the other settings. A container has at least 384 MB beside the heap of the driver,
@@ -28,8 +32,15 @@ const LEAST_MEMORY: usize = 32;
 fn main() -> Result<()> {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let [dir, settings @ ..] = &args[..] else {
-        bail!("usage: shs-writer <folder for the history file> [<setting>=<value>]...");
+        bail!(
+            "usage: shs-writer <folder for the history file> [{TEMPORARY}] [<setting>=<value>]..."
+        );
     };
+    let (temporary, settings) = match settings {
+        [first, rest @ ..] if first == TEMPORARY => (true, rest),
+        _ => (false, settings),
+    };
+    let driver = parent_id();
     // YARN and a terminal send these to the driver and to us. Spark then still has events to write,
     // so only the end of the input counts.
     for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
@@ -55,8 +66,27 @@ fn main() -> Result<()> {
         }
     }
     let (dir, interval) = (PathBuf::from(dir), Duration::from_secs(seconds));
-    follow(std::io::stdin(), &dir, &limits, interval, memory << 20, report)
-        .with_context(|| format!("write the history file in {}", dir.display()))
+    let result = follow(std::io::stdin(), &dir, &limits, interval, memory << 20, report)
+        .with_context(|| format!("write the history file in {}", dir.display()));
+    if temporary && is_gone(driver) {
+        delete(&dir);
+    }
+    result
+}
+
+/// Whether our parent was killed. Linux gives us another one only some time after it has closed our
+/// input. Before that, it takes the memory of a process, and with it the text of its command line.
+fn is_gone(parent: u32) -> bool {
+    let command = std::fs::read(format!("/proc/{parent}/cmdline"));
+    parent_id() != parent || command.is_ok_and(|command| command.is_empty())
+}
+
+/// Deletes what we wrote, and the folder if nothing else is in it.
+fn delete(dir: &Path) {
+    for name in [FILE_NAME, INDEX_NAME, INDEX_TEMP_NAME, PART_NAME] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Gives what is no longer in use back to the system, at once and also in small pieces.
