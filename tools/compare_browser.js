@@ -1,22 +1,32 @@
 // Opens pages of Spark's history server and of ours in a browser, uses them, and compares what they show.
 //
-// Usage: node tools/compare_browser.js SPARK_URL OUR_URL [most jobs and stages of each application] [only this application]
+// Usage: node tools/compare_browser.js SPARK_URL OUR_URL [most jobs and stages of each application] [only this application] [only paths with this pattern]
 // Needs Playwright with Chromium.
 const fs = require("fs");
 const os = require("os");
 const { chromium } = require("playwright");
-const [spark, ours, most = "3", only] = process.argv.slice(2);
+const [spark, ours, most = "3", only, pattern = ""] = process.argv.slice(2);
 const folder = fs.mkdtempSync(`${os.tmpdir()}/pictures-`);
-const APP_PAGES = ["jobs/", "stages/", "storage/", "environment/", "executors/"];
+const APP_PAGES = ["jobs/", "stages/", "storage/", "environment/", "executors/", "SQL/"];
+/** The tabs that only some applications have, with what the links to their other pages start with. */
+const TABS = { "StreamingQuery/": "StreamingQuery/statistics/?id=", "connect/": "connect/session/?", "sqlserver/": "sqlserver/session/?" };
 
 async function json(path) {
   const response = await fetch(spark + "/api/v1" + path);
   return response.ok ? response.json() : [];
 }
 
+/** The addresses that the links of a page have, or nothing if the application has no such page. */
+async function links(path) {
+  const response = await fetch(spark + path, { redirect: "manual" });
+  if (!response.ok) return;
+  const text = await response.text();
+  return new Set([...text.matchAll(/href="([^"]*)"/g)].map((link) => link[1].replaceAll("&amp;", "&")));
+}
+
 async function pages() {
   const paths = ["/", "/?showIncomplete=true"];
-  for (const app of await json("/applications")) {
+  for (const app of await json("/applications?minDate=1960-01-01&minEndDate=1960-01-01")) {
     if (only && app.id !== only) continue;
     for (const { attemptId } of app.attempts) {
       const id = attemptId ? `${app.id}/${attemptId}` : app.id;
@@ -27,9 +37,15 @@ async function pages() {
         paths.push(`/history/${id}/stages/stage/?id=${stage.stageId}&attempt=${stage.attemptId}`);
       }
       for (const rdd of newest(await json(`/applications/${id}/storage/rdd`))) paths.push(`/history/${id}/storage/rdd/?id=${rdd.id}`);
+      for (const query of newest(await json(`/applications/${id}/sql?details=false&length=100000`))) paths.push(`/history/${id}/SQL/execution/?id=${query.id}`);
+      for (const [tab, details] of Object.entries(TABS)) {
+        const inTab = await links(`/history/${id}/${tab}`);
+        if (!inTab) continue;
+        paths.push(`/history/${id}/${tab}`, ...newest([...inTab].filter((link) => link.startsWith(`/history/${id}/${details}`))));
+      }
     }
   }
-  return paths;
+  return paths.filter((path) => path.match(pattern));
 }
 
 /** The text without what must differ: the address of the server, and IDs that are new on each page. */
@@ -50,7 +66,7 @@ function shown() {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.data.replace(/\s+/g, " ").trim();
       if (text) lines.push(" ".repeat(depth) + text);
-    } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(LEFT_OUT)) {
+    } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(LEFT_OUT) && (node.offsetParent || !node.matches(".vis-timeline"))) {
       const names = [...node.attributes].map((one) => {
         const value = one.name === "class" ? [...node.classList].sort().join(" ") : one.value;
         return `${one.name}="${value.replace(/\s+/g, " ").trim()}"`;
@@ -69,8 +85,8 @@ async function visit(browser, origin, path) {
   await page.clock.setFixedTime("2027-01-01T00:00:00Z");
   await page.addInitScript(repeatable);
   const problems = [];
-  page.on("console", (message) => message.type() === "error" && problems.push(clean(message.text(), origin)));
-  page.on("pageerror", (error) => problems.push(clean(String(error), origin)));
+  page.on("console", (message) => message.type() === "error" && problems.push(clean(message.text().split("\n")[0], origin)));
+  page.on("pageerror", (error) => problems.push(clean(error.message, origin)));
   const steps = [];
   let failed;
   const record = async (name, withPicture = true) => {
@@ -84,7 +100,7 @@ async function visit(browser, origin, path) {
     // The server's clock is on the list of applications.
     await page.evaluate(() => document.getElementById("last-updated")?.replaceChildren("NOW"));
     const lines = clean(await page.evaluate(shown), origin).split("\n");
-    const picture = withPicture ? await page.screenshot({ fullPage: true }) : Buffer.alloc(0);
+    const picture = withPicture ? await page.screenshot({ fullPage: true, animations: "disabled" }) : Buffer.alloc(0);
     steps.push({ name, lines, picture });
   };
   try {
@@ -95,10 +111,38 @@ async function visit(browser, origin, path) {
       if (await links.count()) {
         await links.first().click();
         await record(name);
+        // Later steps would only find that it sometimes draws its axis in another way.
+        if (name.endsWith("-timeline")) await links.first().click();
       }
     }
     for (const box of await page.locator("input[type=checkbox]:visible").all()) await box.click();
     if (await page.locator("input[type=checkbox]:visible").count()) await record("all boxes");
+    for (const name of ["#plan-viz-graph g.node", "#plan-viz-graph g.cluster"]) {
+      const parts = page.locator(name);
+      for (const at of new Set([0, (await parts.count()) - 1])) {
+        if (at < 0 || !(await parts.count())) continue;
+        await parts.nth(at).dispatchEvent("click");
+        await record(`${name} ${at}`);
+      }
+    }
+    if (await page.locator("#plan-viz-search-toggle:visible").count()) {
+      await page.locator("#plan-viz-search-toggle").click();
+      for (const text of ["Scan", "nothing has this", "e"]) {
+        await page.locator("#plan-viz-search-input").fill(text);
+        await record(`search the plan for "${text}"`);
+      }
+      await page.locator("#plan-viz-search-next").click();
+      await record("next in the plan");
+      await page.locator("#plan-viz-zoom-out").click();
+      await record("zoom out");
+    }
+    for (const name of ["[onclick]:not(.collapse-table, .expand-dag-viz, a, button)", ".collapse-table, [data-collapse-name]"]) {
+      const headings = await page.locator(`:is(${name}):visible`).all();
+      for (const heading of headings) await heading.click({ position: { x: 5, y: 5 } });
+      if (headings.length) await record(`click ${name}`);
+      for (const heading of headings) if (await heading.isVisible()) await heading.click({ position: { x: 5, y: 5 } });
+      if (headings.length) await record(`click ${name} again`);
+    }
     const tables = page.locator("table.dataTable:visible");
     for (let at = 0; at < (await tables.count()); at++) {
       const table = tables.nth(at);
@@ -175,8 +219,8 @@ async function difference(canvas, path, theirs, our) {
   const work = async () => {
     for (let path = waiting.shift(); path; path = waiting.shift()) {
       let theirs, our, found;
-      // Timelines do not always draw the same, not even on the same server.
-      for (let attempt = 0; attempt < 3 && (attempt === 0 || found); attempt++) {
+      // Timelines and the widths of columns are not always the same, not even on the same server.
+      for (let attempt = 0; attempt < 5 && (attempt === 0 || found); attempt++) {
         [theirs, our] = await Promise.all([visit(browser, spark, path), visit(browser, ours, path)]);
         found = await difference(canvas, path, theirs, our);
       }

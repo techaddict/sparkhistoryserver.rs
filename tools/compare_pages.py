@@ -1,5 +1,5 @@
 """Follows every link on two history servers and lists each difference between their pages.
-Usage: compare_pages.py SPARK_URL OUR_URL [most pages of one kind, 400] [only this application]
+Usage: compare_pages.py SPARK_URL OUR_URL [most pages of one kind, 400] [only this application] [only pages with this pattern]
 Needs: pip install selectolax"""
 import collections
 import difflib
@@ -15,14 +15,20 @@ from selectolax.lexbor import LexborHTMLParser
 spark, ours = (url.rstrip("/") for url in sys.argv[1:3])
 most = int(sys.argv[3]) if len(sys.argv) > 3 else 400
 only = sys.argv[4] if len(sys.argv) > 4 else None
+pattern = re.compile(sys.argv[5] if len(sys.argv) > 5 else "")
+# How many links away from the pages that it starts with. Tables link to ever more sortings.
+DEPTH = 3
 start = time.time()
 # These don't start a new line or box, so a space next to them can be seen.
 INLINE = {"a", "b", "br", "i", "span", "strong", "sup"}
 # Pages of a later plan.
-LATER = re.compile(r"/(SQL|sqlserver|StreamingQuery|connect|logPage)/")
+LATER = re.compile(r"/logPage/")
+DURATION = re.compile(r"(?=\d)(?:(\d+) years?)? *(?:(\d+) weeks?)? *(?:(\d+) days?)? *(?:(\d+) hours?)? *(?:(\d+) minutes?)? *(?:(\d+) seconds?)?")
+SECONDS = [365 * 86400, 7 * 86400, 86400, 3600, 60, 1]
 
 
 def get(server, path):
+    path = re.sub(r"[^!-~]", lambda char: urllib.parse.quote(char[0]), path)  # as a browser does
     host = urllib.parse.urlsplit(server).netloc
     connection = http.client.HTTPConnection(host, timeout=120)
     connection.request("GET", path)
@@ -46,6 +52,28 @@ def moments(text):
 
     text = re.sub(r"\b\d{13}\b", number, text)
     return re.sub(r"\b\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\b", date, text)
+
+
+AGE = re.compile(r'(?<=sorttable_customkey=")\d+(?=")')
+
+
+def hide_ages(pages):
+    """Hides how long ago something was, which can change between the two answers."""
+    def seconds(text):
+        match = DURATION.fullmatch(text)
+        return match and sum(int(count or 0) * unit for count, unit in zip(match.groups(), SECONDS))
+
+    if len(pages[0]) != len(pages[1]):
+        return
+    for at, texts in enumerate(zip(*pages)):
+        ages = [seconds(text) for text in texts] if texts[0] != texts[1] else [None]
+        # Only the three largest units are there, so a long one can differ by its last unit.
+        if None not in ages and abs(ages[0] - ages[1]) <= (60 if min(ages) < 7 * 86400 else 3600 if min(ages) < 365 * 86400 else 86400):
+            pages[1][at] = texts[0]
+        # What still runs also has its age in milliseconds, to sort by.
+        keys = [AGE.search(text) for text in texts] if texts[0] != texts[1] else [None]
+        if None not in keys and min(int(key[0]) for key in keys) > 10**10 and abs(int(keys[0][0]) - int(keys[1][0])) < 60000:
+            pages[1][at] = AGE.sub(keys[0][0], texts[1])
 
 
 def script(text):
@@ -133,6 +161,7 @@ def compare(path):
         return found, set()
     pages = [tokens(*page) for page in ((body, nonces[0]), (our_body, nonces[1]))]
     pages = [without_trace(page) for page in pages]
+    hide_ages(pages)
     if pages[0] != pages[1]:
         # `difflib` is slow on long pages, so it gets the part around the first difference.
         first = next((at for at, pair in enumerate(zip(*pages)) if pair[0] != pair[1]), min(map(len, pages)))
@@ -163,6 +192,22 @@ def probes(path):
         kind = "Job" if match[2] == "jobs" else "Stage"
         names = ["active", "completed", "failed"] + (["pending", "skipped"] if kind == "Stage" else [])
         tags = [name + kind for name in names]
+    elif re.fullmatch(r"/history/.*/StreamingQuery/", path):
+        tags = ["active", "completed"]
+        for tag in tags:
+            for column in ("Name", "Status", "ID", "Run ID", "Start Time", "Duration", "Avg Input /sec", "Avg Process /sec", "Latest Batch", "Error"):
+                yield from (f"{path}?{tag}.sort={urllib.parse.quote(column)}&{tag}.desc={desc}" for desc in ("true", "false"))
+    elif re.fullmatch(r"/history/.*/(sqlserver|connect)/|/history/.*/(sqlserver|connect)/session/\?id=[^&]+(&userId=[^&]*)?", path):
+        tags = ["sqlsessionstat"] if "/session/" in path else ["sqlstat", "sessionstat"]
+        for tag in tags:
+            for column in ("User", "IP", "JobID", "Job ID", "GroupID", "SQL Query ID", "Session ID", "Start Time", "Finish Time", "Close Time", "Execution Time",
+                           "Duration", "Statement", "State", "Operation ID", "Job Tag", "Spark Session Tags", "Detail", "Total Execute", "ML Cache"):
+                yield from (f"{path}{'&' if '?' in path else '?'}{tag}.sort={urllib.parse.quote(column)}&{tag}.desc={desc}" for desc in ("true", "false"))
+        if "/session/" in path:
+            yield from (path + "x", path.replace("id=", "id=x"), path.replace("userId=", "user="), path.replace("id=", "ib=", 1), path.split("&")[0])
+    elif re.fullmatch(r"/history/.*/(SQL/execution|StreamingQuery/statistics)/\?id=[^&]+", path):
+        yield from (path + "9", path + "x", path.replace("id=", "ib="), path + "&id=7")
+        return
     elif re.fullmatch(r"/history/.*/storage/rdd/\?id=\d+", path):
         tags = ["block"]
     elif re.fullmatch(r"/history/.*/stages/stage/\?id=\d+&attempt=\d+", path):
@@ -192,14 +237,18 @@ def fixed(apps):
         yield from (base + "/", f"{base}/?a=1", f"{base}/7", f"{base}/7/jobs/")
         attempts = [one["attemptId"] for one in app["attempts"] if "attemptId" in one]
         for root in [f"{base}/{attempt}" for attempt in attempts] or [base]:
-            yield from (f"{root}/{page}/" for page in "jobs stages storage environment executors".split())
+            yield from (f"{root}/{page}/" for page in "jobs stages storage environment executors SQL sqlserver connect StreamingQuery".split())
             yield from (f"{root}/{page}" for page in ("jobs", "jobs?x=1", "foo", "foo/", "jobs/foo", "jobs/json", "jobs/json/", "jobs/job"))
             yield from (f"{root}/{page}" for page in ("jobs/job/", "jobs/job/?id=", "jobs/job/?id=x", "jobs/job/?id=99999", "jobs/job/?id=99999999999"))
             yield from (f"{root}/{page}" for page in ("stages/pool/", "stages/pool/?poolname=default", "stages/stage", "stages/stage/kill/", "jobs/hold/"))
+            for page in ("SQL/execution", "sqlserver/session", "connect/session", "StreamingQuery/statistics"):
+                yield from (f"{root}/{page}{more}" for more in ("", "/", "/?id=", "/?id=x", "/?id=99999", "/?id=99999999999999999999", "/json/"))
+            queries = json.loads(get(ours, f"/api/v1/applications{root[8:]}/sql?details=false&planDescription=false&length=0")[3])
+            yield from (f"{root}/SQL/execution/?id={query['id']}" for query in queries)
             yield from (f"{root}/{page}" for page in ("storage/rdd/", "storage/rdd/?id=99999", "storage/rdd/?id=x", "executors/threadDump/", "static/webui.css"))
 
 
-apps = json.loads(get(spark, "/api/v1/applications")[3])
+apps = json.loads(get(spark, "/api/v1/applications?minDate=1960-01-01&minEndDate=1960-01-01")[3])
 if only:
     apps = [app for app in apps if app["id"] == only] or sys.exit(f"Spark doesn't have {only}")
 for app in apps:  # so that Spark has loaded each one, and doesn't redirect for that
@@ -208,11 +257,12 @@ for app in apps:  # so that Spark has loaded each one, and doesn't redirect for 
 seen, kinds, waiting = set(), collections.Counter(), list(fixed(apps))
 places, counts, asked = collections.defaultdict(list), collections.Counter(), 0
 with ProcessPoolExecutor() as pool:
-    while waiting:
+    for _ in range(DEPTH + 1):
         batch = []
         for path in waiting:
-            kind = re.sub(r"\d+", "0", re.sub(r"=[^&]*", "", path))
-            if path in seen or LATER.search(path) or (only and path.startswith("/history/") and only not in path):
+            page, _, query = path.partition("?")
+            kind = re.sub(r"\d+", "0", page), *sorted({re.sub(r"\d+", "0", part.split("=")[0]) for part in query.split("&")})
+            if path in seen or LATER.search(path) or not pattern.search(path) or (only and path.startswith("/history/") and only not in path):
                 continue
             seen.add(path)
             kinds[kind] += 1

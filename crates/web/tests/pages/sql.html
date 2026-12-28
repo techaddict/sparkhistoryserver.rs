@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/local-1798141814918')</script>
+<link rel="stylesheet" href="/static/dataTables.bootstrap5.min.css" type="text/css">
+<link rel="stylesheet" href="/static/jquery.dataTables.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui-dataTables.css" type="text/css">
+<script src="/static/jquery.dataTables.min.js">
+</script>
+<script src="/static/dataTables.bootstrap5.min.js">
+</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>sql-mix - SQL / DataFrame</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798141814918/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798141814918/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798141814918/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798141814918/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798141814918/executors/">Executors</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/local-1798141814918/SQL/">SQL / DataFrame</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="sql-mix">sql-mix</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">SQL / DataFrame </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<span>
+<div id="group-sub-exec-config" style="display:none" data-value="true">
+</div>
+<div class="mb-3" id="sql-summary-bar">
+<div class="text-center p-3">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+</div>
+</div>
+<div id="sql-executions-table">
+<div class="text-center p-3">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+</div>
+</div>
+<script src="/static/sql/sql-table-utils.js">
+</script>
+<script src="/static/sql/allexecutionspage.js">
+</script>
+</span>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2026/12/24 19:50:13</span> <span id="footer-uptime" data-start-time="1798141813363">
+</span> <span>root</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,799 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/local-1798142229696')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>connect-mix - Spark Connect</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/executors/">Executors</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-1798142229696/SQL/">SQL / DataFrame</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/local-1798142229696/connect/">Connect</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="connect-mix">connect-mix</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Spark Connect </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<ul class="list-unstyled">
+<li>
+<strong>Started at: </strong> 2026/12/24 19:57:08</li>
+<li>
+<strong>Time since start: </strong>LONG</li>
+</ul>
+<br>
+<h4>0 session(s) are online, running 0 Request(s)</h4>
+<span class="collapse-table" id="sessionstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sessionstat" aria-expanded="true" aria-controls="aggregated-sessionstat" data-collapse-name="collapse-aggregated-sessionstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Session Statistics (2)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sessionstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-top-page" method="get" action="/history/local-1798142229696/connect/?&sessionstat.sort=Start+Time&sessionstat.desc=true#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="Start Time">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-top-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sessionstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=User&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">User</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=Session+ID&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Session ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=Start+Time&sessionstat.desc=false&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Start Time&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=Finish+Time&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=Duration&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Elapsed time since session start, or until closed if the session was closed">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sessionstat.sort=Total+Execute&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Number of operations submitted in this session">Total Execute</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="Current cached ML model usage for an active Spark Connect session">ML Cache</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=2fb2af1e-9267-4aba-8032-d5cdaccf05ac&amp;userId=">2fb2af1e-9267-4aba-8032-d5cdaccf05ac</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:18</td>
+<td>1 second 153 ms</td>
+<td>1</td>
+<td>
+<span>N/A</span>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:12</td>
+<td>2026/12/24 19:57:18</td>
+<td>5 seconds 609 ms</td>
+<td>8</td>
+<td>
+<span>N/A</span>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-bottom-page" method="get" action="/history/local-1798142229696/connect/?&sessionstat.sort=Start+Time&sessionstat.desc=true#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="Start Time">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-bottom-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="sqlstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sqlstat" aria-expanded="true" aria-controls="aggregated-sqlstat" data-collapse-name="collapse-aggregated-sqlstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Request Statistics (9)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sqlstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-top-page" method="get" action="/history/local-1798142229696/connect/?&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-top-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sqlstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=User&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">User</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Job+ID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Job ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=SQL+Query+ID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">SQL Query ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Session+ID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Session ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Start+Time&sqlstat.desc=false&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Start Time&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Finish+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Execution finish time, before fetching the results">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Close+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Operation close time after fetching the results">Close Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Execution+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and finish time">Execution Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Duration&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and close time">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Statement&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Statement</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=State&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">State</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Operation+ID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Operation ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Job+Tag&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Job Tag</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Spark+Session+Tags&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Spark Session Tags</span>
+</a>
+</th>
+<th>
+<a href="/history/local-1798142229696/connect/?&sqlstat.sort=Detail&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Detail</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+</td>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=6">[6]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:18</td>
+<td>2026/12/24 19:57:18</td>
+<td>2026/12/24 19:57:18</td>
+<td>67 ms</td>
+<td>78 ms</td>
+<td>
+<span class="description-input">sql_command {
+  input {
+    common {
+      plan_id: 11
+    }
+    sql {
+      query: &quot;create temp view v as select 1&quot;
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>10d76062-c75f-4b99-abb7-7b213a878c1a</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_10d76062-c75f-4b99-abb7-7b213a878c1a</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/jobs/job/?id=6">[6]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=5">[5]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:18</td>
+<td>2026/12/24 19:57:18</td>
+<td>2026/12/24 19:57:18</td>
+<td>223 ms</td>
+<td>234 ms</td>
+<td>
+<span class="description-input">write_operation {
+  input {
+    common {
+      plan_id: 9
+    }
+    range {
+      start: 0
+      end: 10
+      step: 1
+    }
+  }
+  source: &quot;noop&quot;
+  mode: SAVE_MODE_OVERWRITE
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>e38a2a1c-3f3d-48c1-8b28-e9de7eeb6825</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_e38a2a1c-3f3d-48c1-8b28-e9de7eeb6825</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=4">[4]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:18</td>
+<td>2026/12/24 19:57:18</td>
+<td>36 ms</td>
+<td>43 ms</td>
+<td>
+<span class="description-input">sql_command {
+  input {
+    common {
+      plan_id: 8
+    }
+    sql {
+      query: &quot;select nope&quot;
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>bc3cc821-d94c-4a98-9985-3d33b1c1bb55</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_bc3cc821-d94c-4a98-9985-3d33b1c1bb55</td>
+<td>mytag</td>
+<td>UNRESOLVED_COLUMN.WITHOUT_SUGGESTION<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>INTERNAL: [UNRESOLVED_COLUMN.WITHOUT_SUGGESTION] A column, variable, or function parameter with name `nope` cannot be resolved.  SQLSTATE: 42703; line 1 pos 7;
+'Project ['nope]
++- OneRowRelation
+</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/jobs/job/?id=5">[5]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=3">[3]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>168 ms</td>
+<td>181 ms</td>
+<td>
+<span class="description-input">common {
+  plan_id: 7
+}
+sql {
+  query: &quot;select raise_error(\'x\') from range(3)&quot;
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>857316be-6d97-4892-b57d-f20f56772cbe</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_857316be-6d97-4892-b57d-f20f56772cbe</td>
+<td>mytag</td>
+<td>USER_RAISED_EXCEPTION<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>INTERNAL: [USER_RAISED_EXCEPTION] x SQLSTATE: P0001</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>65 ms</td>
+<td>76 ms</td>
+<td>
+<span class="description-input">sql_command {
+  input {
+    common {
+      plan_id: 6
+    }
+    sql {
+      query: &quot;select raise_error(\'x\') from range(3)&quot;
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>22e0db44-c119-4213-a65a-410846ec7e8b</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_22e0db44-c119-4213-a65a-410846ec7e8b</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/jobs/job/?id=3">[3]</a>
+<a href="/history/local-1798142229696/jobs/job/?id=4">[4]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=2">[2]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=2fb2af1e-9267-4aba-8032-d5cdaccf05ac&amp;userId=">2fb2af1e-9267-4aba-8032-d5cdaccf05ac</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>346 ms</td>
+<td>366 ms</td>
+<td>
+<span class="description-input">common {
+  plan_id: 5
+}
+aggregate {
+  input {
+    common {
+      plan_id: 4
+    }
+    range {
+      start: 0
+      end: 5
+      step: 1
+    }
+  }
+  group_type: GROUP_TYPE_GROUPBY
+  aggregate_expressions {
+    unresolved_function {
+      function_name: &quot;count&quot;
+      arguments {
+        literal {
+          integer: 1
+        }
+      }
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>c52c4a6a-9df9-449f-a3d3-1e0fcc0de731</td>
+<td>SparkConnect_OperationTag_User__Session_2fb2af1e-9267-4aba-8032-d5cdaccf05ac_Operation_c52c4a6a-9df9-449f-a3d3-1e0fcc0de731</td>
+<td>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/jobs/job/?id=2">[2]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=1">[1]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>106 ms</td>
+<td>130 ms</td>
+<td>
+<span class="description-input">common {
+  plan_id: 3
+}
+sql {
+  query: &quot;select 1&quot;
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>d5f94887-4b7b-46a5-975d-1ac852cb0572</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_d5f94887-4b7b-46a5-975d-1ac852cb0572</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+</td>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:16</td>
+<td>2026/12/24 19:57:17</td>
+<td>2026/12/24 19:57:17</td>
+<td>349 ms</td>
+<td>362 ms</td>
+<td>
+<span class="description-input">sql_command {
+  input {
+    common {
+      plan_id: 2
+    }
+    sql {
+      query: &quot;select 1&quot;
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>92d79f3d-d15a-4e05-b5e8-8b5f2ad15bdd</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_92d79f3d-d15a-4e05-b5e8-8b5f2ad15bdd</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+</td>
+<td>
+<a href="/history/local-1798142229696/jobs/job/?id=0">[0]</a>
+<a href="/history/local-1798142229696/jobs/job/?id=1">[1]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/SQL/execution/?id=0">[0]</a>
+</td>
+<td>
+<a href="/history/local-1798142229696/connect/session/?id=48953118-041c-4ca3-89da-74a799c525c2&amp;userId=">48953118-041c-4ca3-89da-74a799c525c2</a>
+</td>
+<td>2026/12/24 19:57:13</td>
+<td>2026/12/24 19:57:16</td>
+<td>2026/12/24 19:57:16</td>
+<td>3 seconds 409 ms</td>
+<td>3 seconds 474 ms</td>
+<td>
+<span class="description-input">common {
+  plan_id: 1
+}
+aggregate {
+  input {
+    common {
+      plan_id: 0
+    }
+    range {
+      start: 0
+      end: 100
+      step: 1
+    }
+  }
+  group_type: GROUP_TYPE_GROUPBY
+  grouping_expressions {
+    alias {
+      expr {
+        unresolved_function {
+          function_name: &quot;%&quot;
+          arguments {
+            unresolved_attribute {
+              unparsed_identifier: &quot;id&quot;
+              is_metadata_column: false
+            }
+            common {
+              origin {
+                python_origin {
+                }
+              }
+            }
+          }
+          arguments {
+            literal {
+              integer: 3
+            }
+            common {
+              origin {
+                python_origin {
+                }
+              }
+            }
+          }
+        }
+        common {
+          origin {
+            python_origin {
+              fragment: &quot;__mod__&quot;
+              call_site: &quot;/tmp/lab/p3/connect.py:4&quot;
+            }
+          }
+        }
+      }
+      name: &quot;k&quot;
+    }
+    common {
+      origin {
+        python_origin {
+          fragment: &quot;alias&quot;
+          call_site: &quot;/tmp/lab/p3/connect.py:4&quot;
+        }
+      }
+    }
+  }
+  aggregate_expressions {
+    alias {
+      expr {
+        unresolved_function {
+          function_name: &quot;count&quot;
+          arguments {
+            literal {
+              integer: 1
+            }
+          }
+        }
+      }
+      name: &quot;count&quot;
+    }
+    common {
+      origin {
+        python_origin {
+          fragment: &quot;alias&quot;
+          call_site: &quot;/tmp/lab/p3/connect.py:4&quot;
+        }
+      }
+    }
+  }
+}
+</span>
+</td>
+<td>CLOSED</td>
+<td>8da7b073-d333-42c0-8d04-fbadf03b6c63</td>
+<td>SparkConnect_OperationTag_User__Session_48953118-041c-4ca3-89da-74a799c525c2_Operation_8da7b073-d333-42c0-8d04-fbadf03b6c63</td>
+<td>mytag</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-bottom-page" method="get" action="/history/local-1798142229696/connect/?&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-bottom-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2026/12/24 19:57:08</span> <span id="footer-uptime" data-start-time="1798142228501">
+</span> <span>root</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-odd')</script>
+<link rel="stylesheet" href="/static/dataTables.bootstrap5.min.css" type="text/css">
+<link rel="stylesheet" href="/static/jquery.dataTables.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui-dataTables.css" type="text/css">
+<script src="/static/jquery.dataTables.min.js">
+</script>
+<script src="/static/dataTables.bootstrap5.min.js">
+</script>
+<link rel="stylesheet" href="/static/vis-timeline-graph2d.min.css" type="text/css">
+<link rel="stylesheet" href="/static/timeline-view.css" type="text/css">
+<script src="/static/vis-timeline-graph2d.min.js">
+</script>
+<script src="/static/timeline-view.js">
+</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>odd &lt;names&gt; &amp; more - Details for Query 3</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/executors/">Executors</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-odd/SQL/">SQL / DataFrame</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/sqlserver/">JDBC/ODBC Server</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/StreamingQuery/">Structured Streaming</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/connect/">Connect</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="odd &lt;names&gt; &amp; more">odd &lt;names&gt; &amp; more</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Details for Query 3 </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<div class="mb-3">
+<table class="table table-striped compact cell-border" id="sql-execution-table" style="width:100%" data-execution-id="3">
+</table>
+<div id="plan-viz-download-btn-container">
+<select id="plan-viz-format-select" aria-label="Plan visualization download format">
+<option value="svg">SVG</option>
+<option value="dot">DOT</option>
+<option value="txt">TXT</option>
+</select> <button class="btn btn-sm btn-outline-secondary ms-2" id="plan-viz-download-btn" type="button" title="Download plan visualization">⬇️ Download</button> <button class="btn btn-sm btn-outline-secondary ms-2" id="copy-plan-btn" type="button" title="Copy physical plan to clipboard">📋 Copy Plan</button> <button class="btn btn-sm btn-outline-secondary ms-2" id="copy-link-btn" type="button" title="Copy shareable link to this execution">🔗 Copy Link</button>
+</div>
+<script src="/static/sql/sql-table-utils.js">
+</script>
+<script src="/static/sql/executionpage.js">
+</script>
+</div>
+<div>
+<div>
+<span data-action="togglePlanViz">
+<h4>
+<span class="arrow-open" id="plan-viz-graph-arrow">
+</span> <a>Plan Visualization</a>
+</h4>
+</span>
+</div>
+<div class="row" id="plan-viz-content">
+<div class="col-12" id="plan-viz-graph-col">
+<div id="plan-viz-graph">
+<div>
+<input type="checkbox" id="stageId-and-taskId-checkbox"> <span>Show the Stage ID and Task ID that corresponds to the max metric</span>
+</div>
+<div>
+<input type="checkbox" id="detailed-labels-checkbox"> <span>Show metrics in graph nodes (detailed mode)</span>
+</div>
+<div class="plan-viz-zoom-toolbar" id="plan-viz-zoom-toolbar">
+<div class="btn-group btn-group-sm me-2" id="plan-viz-search-collapsed" role="group" aria-label="Search">
+<button class="btn btn-light border" id="plan-viz-search-toggle" type="button" title="Find node (/)">🔍</button>
+</div>
+<div class="input-group input-group-sm me-2 d-none" id="plan-viz-search-expanded" role="group" aria-label="Search">
+<input class="form-control form-control-sm border" id="plan-viz-search-input" type="search" autocomplete="off" placeholder="Find node..." aria-label="Find node">
+<span class="input-group-text bg-light" id="plan-viz-search-count">
+</span>
+<button class="btn btn-light border" id="plan-viz-search-prev" type="button" title="Previous match (Shift+Enter)">↑</button>
+<button class="btn btn-light border" id="plan-viz-search-next" type="button" title="Next match (Enter)">↓</button>
+<button class="btn btn-light border" id="plan-viz-search-close" type="button" title="Close search (Esc)">×</button>
+</div>
+<div class="btn-group btn-group-sm" role="group" aria-label="Zoom controls">
+<button class="btn btn-light border" id="plan-viz-zoom-out" type="button" title="Zoom out (-)">−</button>
+<button class="btn btn-light border" id="plan-viz-zoom-reset" type="button" title="Reset zoom to fit (0)">
+<span id="plan-viz-zoom-level">100%</span>
+</button>
+<button class="btn btn-light border" id="plan-viz-zoom-in" type="button" title="Zoom in (+)">+</button>
+</div>
+</div>
+</div>
+</div>
+<div class="col-4 d-none" id="plan-viz-details-col">
+<div class="sticky-top" id="plan-viz-details-panel" style="top: 4rem; z-index: 1;">
+<div class="card">
+<div class="card-header d-flex justify-content-between align-items-center">
+<span class="fw-bold" id="plan-viz-details-title">Details</span> <button class="btn btn-sm btn-close" id="plan-viz-panel-close" type="button" title="Close panel">
+</button>
+</div>
+<div class="card-body" id="plan-viz-details-body">
+<p class="text-muted mb-0">Click a node to view details</p>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div id="plan-viz-metadata" style="display:none">
+<div class="dot-file">digraph G {
+  0 [id=&quot;node0&quot; label=&quot;AQEShuffleRead&quot; tooltip=&quot; AQEShuffleRead&quot;];
+  1 [id=&quot;node1&quot; label=&quot;a.b.c zzzzzzzzzz...zzzzzzzzzzzzzzzz&quot; tooltip=&quot;&lt;b&gt;x&lt;/b&gt; a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;];
+  2 [id=&quot;node2&quot; label=&quot;a.b.c zzzzzzzzzz...zzzzzzzzzzzzzzzz&quot; tooltip=&quot;two\nlines a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;];
+  3 [id=&quot;node3&quot; label=&quot;Scan a.b.c\nmore more more more more more more more&quot; tooltip=&quot; Scan a.b.c\nmore more more more more more more more&quot;];
+  4 [id=&quot;node4&quot; label=&quot;a b&quot; tooltip=&quot;&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt; a b&quot;];
+  5 [id=&quot;node5&quot; label=&quot;Leaf&quot; tooltip=&quot;a &amp; b Leaf&quot;];
+  6 [id=&quot;node6&quot; label=&quot;Leaf&quot; tooltip=&quot; Leaf&quot;];
+  7 [id=&quot;node7&quot; label=&quot;AQEShuffleRead&quot; tooltip=&quot;x|y AQEShuffleRead&quot;];
+  8 [id=&quot;node8&quot; label=&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00....table_name_long&quot; tooltip=&quot; Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;];
+
+  subgraph cluster9 {
+    isCluster=&quot;true&quot;;
+    id=&quot;cluster9&quot;;
+    label=&quot;(85) / 1 ms&quot;;
+    tooltip=&quot;a &amp; b WholeStageCodegen (85)&quot;;
+      10 [id=&quot;node10&quot; label=&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00....table_name_long&quot; tooltip=&quot;a b Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;];
+  }
+     
+
+  subgraph cluster11 {
+    isCluster=&quot;true&quot;;
+    id=&quot;cluster11&quot;;
+    label=&quot;WholeStageCodegen / 0 ms&quot;;
+    tooltip=&quot;a &amp; b WholeStageCodegen&quot;;
+      12 [id=&quot;node12&quot; label=&quot;Project&quot; tooltip=&quot;a &amp; b Project&quot;];
+  }
+     
+  13 [id=&quot;node13&quot; label=&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00....table_name_long&quot; tooltip=&quot;&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt; Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;];
+  14 [id=&quot;node14&quot; label=&quot;Scan parquet spa...e_with_long_name&quot; tooltip=&quot;it's \&quot;q\&quot; Scan parquet spark_catalog.default.a_table_with_long_name&quot;];
+
+  subgraph cluster15 {
+    isCluster=&quot;true&quot;;
+    id=&quot;cluster15&quot;;
+    label=&quot;WholeStageCodegen / 2.78 h&quot;;
+    tooltip=&quot; WholeStageCodegen&quot;;
+      16 [id=&quot;node16&quot; label=&quot;ReusedExchange&quot; tooltip=&quot;a/b ReusedExchange&quot;];    
+  17 [id=&quot;node17&quot; label=&quot;BroadcastExchange&quot; tooltip=&quot;a/b BroadcastExchange&quot;];
+  }
+     
+  18 [id=&quot;node18&quot; label=&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00....table_name_long&quot; tooltip=&quot;$1 Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;];
+  1-&gt;0;
+
+  2-&gt;1;
+
+  3-&gt;2 [label=&quot;1&quot; labeltooltip=&quot;1 rows&quot;];
+
+  4-&gt;3 [label=&quot;1&quot; labeltooltip=&quot;1 rows&quot;];
+
+  5-&gt;4;
+
+  6-&gt;5 [label=&quot;100,000,000,000&quot; labeltooltip=&quot;100,000,000,000 rows&quot;];
+
+  7-&gt;6 [label=&quot;100,000,000,000&quot; labeltooltip=&quot;100,000,000,000 rows&quot;];
+
+  8-&gt;4;
+
+  10-&gt;3;
+
+  12-&gt;1;
+
+  13-&gt;0 [label=&quot;10,000,000&quot; labeltooltip=&quot;10,000,000 rows&quot;];
+
+  14-&gt;13;
+
+  16-&gt;14 [label=&quot;10,000,000&quot; labeltooltip=&quot;10,000,000 rows&quot;];
+
+  17-&gt;16;
+
+  18-&gt;13;
+
+}</div>
+<div class="node-details">{
+  &quot;node0&quot;:{&quot;name&quot;:&quot;AQEShuffleRead&quot;,&quot;desc&quot;:&quot; AQEShuffleRead&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;it's \&quot;q\&quot;&quot;,&quot;value&quot;:&quot;27777.78 h&quot;}]},
+  &quot;node1&quot;:{&quot;name&quot;:&quot;a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;,&quot;desc&quot;:&quot;&lt;b&gt;x&lt;\/b&gt; a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;,&quot;metrics&quot;:[]},
+  &quot;node2&quot;:{&quot;name&quot;:&quot;a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;,&quot;desc&quot;:&quot;two\nlines a.b.c zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&quot;,&quot;metrics&quot;:[]},
+  &quot;node3&quot;:{&quot;name&quot;:&quot;Scan a.b.c\nmore more more more more more more more&quot;,&quot;desc&quot;:&quot; Scan a.b.c\nmore more more more more more more more&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;1&quot;},{&quot;name&quot;:&quot;x|y&quot;,&quot;value&quot;:&quot;500&quot;}]},
+  &quot;node4&quot;:{&quot;name&quot;:&quot;a b&quot;,&quot;desc&quot;:&quot;&lt;\/script&gt;&lt;script&gt;alert(1)&lt;\/script&gt; a b&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;1&quot;},{&quot;name&quot;:&quot; lead&quot;,&quot;value&quot;:&quot;9.5 MiB&quot;}]},
+  &quot;node5&quot;:{&quot;name&quot;:&quot;Leaf&quot;,&quot;desc&quot;:&quot;a &amp; b Leaf&quot;,&quot;metrics&quot;:[]},
+  &quot;node6&quot;:{&quot;name&quot;:&quot;Leaf&quot;,&quot;desc&quot;:&quot; Leaf&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;100,000,000,000&quot;}]},
+  &quot;node7&quot;:{&quot;name&quot;:&quot;AQEShuffleRead&quot;,&quot;desc&quot;:&quot;x|y AQEShuffleRead&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;100,000,000,000&quot;},{&quot;name&quot;:&quot;a &amp; b&quot;,&quot;value&quot;:&quot;10,000,000,000&quot;}]},
+  &quot;node8&quot;:{&quot;name&quot;:&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;desc&quot;:&quot; Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;a\/b&quot;,&quot;value&quot;:&quot;5.0 s&quot;}]},
+  &quot;node10&quot;:{&quot;name&quot;:&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;desc&quot;:&quot;a b Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;a &amp; b&quot;,&quot;value&quot;:&quot;100,000,000,000&quot;}]},
+  &quot;cluster9&quot;:{&quot;name&quot;:&quot;WholeStageCodegen (85)&quot;,&quot;desc&quot;:&quot;a &amp; b WholeStageCodegen (85)&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;duration&quot;,&quot;value&quot;:&quot;1 ms&quot;},{&quot;name&quot;:&quot;\\back&quot;,&quot;value&quot;:&quot;1.0 B&quot;}],&quot;children&quot;:[&quot;node10&quot;]},
+  &quot;node12&quot;:{&quot;name&quot;:&quot;Project&quot;,&quot;desc&quot;:&quot;a &amp; b Project&quot;,&quot;metrics&quot;:[]},
+  &quot;cluster11&quot;:{&quot;name&quot;:&quot;WholeStageCodegen&quot;,&quot;desc&quot;:&quot;a &amp; b WholeStageCodegen&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;duration&quot;,&quot;value&quot;:&quot;0 ms&quot;},{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;1&quot;}],&quot;children&quot;:[&quot;node12&quot;]},
+  &quot;node13&quot;:{&quot;name&quot;:&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;desc&quot;:&quot;&lt;\/script&gt;&lt;script&gt;alert(1)&lt;\/script&gt; Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;10,000,000&quot;}]},
+  &quot;node14&quot;:{&quot;name&quot;:&quot;Scan parquet spark_catalog.default.a_table_with_long_name&quot;,&quot;desc&quot;:&quot;it's \&quot;q\&quot; Scan parquet spark_catalog.default.a_table_with_long_name&quot;,&quot;metrics&quot;:[]},
+  &quot;node16&quot;:{&quot;name&quot;:&quot;ReusedExchange&quot;,&quot;desc&quot;:&quot;a\/b ReusedExchange&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;number of output rows&quot;,&quot;value&quot;:&quot;10,000,000&quot;},{&quot;name&quot;:&quot;tab\there&quot;,&quot;value&quot;:&quot;0 ms&quot;}]},
+  &quot;node17&quot;:{&quot;name&quot;:&quot;BroadcastExchange&quot;,&quot;desc&quot;:&quot;a\/b BroadcastExchange&quot;,&quot;metrics&quot;:[]},
+  &quot;cluster15&quot;:{&quot;name&quot;:&quot;WholeStageCodegen&quot;,&quot;desc&quot;:&quot; WholeStageCodegen&quot;,&quot;metrics&quot;:[{&quot;name&quot;:&quot;duration&quot;,&quot;value&quot;:&quot;2.78 h&quot;},{&quot;name&quot;:&quot;tab\there&quot;,&quot;value&quot;:&quot;0 ms&quot;}],&quot;children&quot;:[&quot;node16&quot;,&quot;node17&quot;]},
+  &quot;node18&quot;:{&quot;name&quot;:&quot;Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;desc&quot;:&quot;$1 Execute \uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00\uD83D\uDE00 cat.schema.table_name_long&quot;,&quot;metrics&quot;:[]}
+}</div>
+</div>
+<link rel="stylesheet" href="/static/sql/spark-sql-viz.css" type="text/css">
+<script src="/static/d3.min.js">
+</script>
+<script src="/static/dagre-d3.min.js">
+</script>
+<script src="/static/graphlib-dot.min.js">
+</script>
+<script src="/static/sql/spark-sql-viz.js">
+</script>
+</div>
+<div>
+<span class="collapse-table" data-bs-toggle="collapse" data-bs-target="#physical-plan-details" aria-expanded="false" aria-controls="physical-plan-details" data-collapse-name="collapse-plan-details">
+<h4>
+<span class="collapse-table-arrow arrow-closed">
+</span> <a>Plan Details</a>
+</h4>
+</span>
+<div class="collapsible-table collapse" id="physical-plan-details">
+<div>
+<ul class="nav nav-pills nav-pills-sm mb-2" role="tablist">
+<li class="nav-item" role="presentation">
+<button class="nav-link active btn-sm" data-bs-toggle="pill" data-bs-target="#plan-unified-tab" type="button" role="tab">Unified</button>
+</li>
+<li class="nav-item" role="presentation">
+<button class="nav-link btn-sm" data-bs-toggle="pill" data-bs-target="#plan-split-tab" type="button" role="tab">Split</button>
+</li>
+</ul>
+<div class="tab-content">
+<div class="tab-pane fade show active" id="plan-unified-tab" role="tabpanel">
+<pre>== Physical Plan ==
+AdaptiveSparkPlan (9)
++- == Final Plan ==
+   * A (3)
+   +- (x) y
+   (+) keep
++- == Initial Plan ==
+   B (4)
+   $1
+
+(1) Scan
+Output: x
+</pre>
+</div>
+<div class="tab-pane fade" id="plan-split-tab" role="tabpanel">
+<div class="row">
+<div class="col-6">
+<h6 class="fw-bold text-muted">Initial Plan</h6>
+<pre class="border rounded p-2" style="font-size: 0.8rem; max-height: 600px; overflow: auto;">B (4)
+   $1</pre>
+</div>
+<div class="col-6">
+<h6 class="fw-bold text-muted">Final Plan</h6>
+<pre class="border rounded p-2" style="font-size: 0.8rem; max-height: 600px; overflow: auto;">* A (3)
+   +- (x) y
+   (+) keep</pre>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<div>
+<span class="collapse-table" data-bs-toggle="collapse" data-bs-target="#sql-jobs-table" aria-expanded="true" aria-controls="sql-jobs-table" data-collapse-name="collapse-sql-jobs">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Associated Jobs (2)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="sql-jobs-table">
+<div>
+<span class="expand-application-timeline">
+<span class="expand-application-timeline-arrow arrow-closed">
+</span> <a>Job Timeline</a>
+</span>
+<div class="collapsed" id="application-timeline">
+<div class="control-panel">
+<div id="application-timeline-zoom-lock">
+<input type="checkbox"> <span>Enable zooming</span>
+</div>
+</div>
+</div>
+<script type="text/javascript" nonce="NONCE">drawApplicationTimeline([{'id': 'jobs', 'content': '<div>Jobs</div>'}], [{
+  'className': 'job application-timeline-object succeeded',
+  'group': 'jobs',
+  'start': new Date(1700120628330),
+  'end': new Date(1700120630330),
+  'content': '<div class="application-timeline-content"' +
+    'data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="%41+b (Job 26)<br>' +
+    'Status: SUCCEEDED<br>' +
+    'Duration: 2 s">' +
+    '%41+b (Job 26)</div>'
+},{
+  'className': 'job application-timeline-object failed',
+  'group': 'jobs',
+  'start': new Date(1700160793819),
+  'end': new Date(1700160794908),
+  'content': '<div class="application-timeline-content"' +
+    'data-bs-html="true" data-bs-toggle="tooltip"' +
+    'data-bs-title="a\/b (Job 43)<br>' +
+    'Status: FAILED<br>' +
+    'Duration: 1 s">' +
+    'a\/b (Job 43)</div>'
+}], 1700000700097, 0);</script>
+</div>
+<div class="table-responsive">
+<table class="table table-bordered table-hover table-sm sortable">
+<thead>
+<tr>
+<th>Job ID</th>
+<th>Description</th>
+<th>Submitted</th>
+<th>Duration</th>
+<th class="sorttable_nosort">Stages: Succeeded/Total</th>
+<th class="sorttable_nosort">Tasks (for all stages): Succeeded/Total</th>
+</tr>
+</thead>
+<tbody>
+<tr id="job-43">
+<td>
+<a href="/history/app-odd/jobs/job/?id=43">43</a>
+</td>
+<td>
+<span class="description-input">a/b</span> <a class="name-link" href="/history/app-odd/jobs/job/?id=43">a/b</a>
+</td>
+<td sorttable_customkey="1700160793819">2023/11/16 18:53:13</td>
+<td sorttable_customkey="1089">1 s</td>
+<td class="stage-progress-cell">1/1</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="0/1">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">0/1</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+</tr>
+<tr id="job-26">
+<td>
+<a href="/history/app-odd/jobs/job/?id=26">26</a>
+</td>
+<td>
+<span class="description-input">%41+b</span> <a class="name-link" href="/history/app-odd/jobs/job/?id=26">%41+b</a>
+</td>
+<td sorttable_customkey="1700120628330">2023/11/16 07:43:48</td>
+<td sorttable_customkey="2000">2 s</td>
+<td class="stage-progress-cell">1/1</td>
+<td class="progress-cell">
+<div class="progress-stacked" title="0/1">
+<span class="position-absolute w-100 h-100 d-flex align-items-center justify-content-center">0/1</span>
+<div class="progress" role="progressbar" aria-label="Completed" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-completed">
+</div>
+</div>
+<div class="progress" role="progressbar" aria-label="Running" aria-valuenow="0" aria-valuemin="0" aria-valuemax="100" style="width: 0.0%">
+<div class="progress-bar progress-started">
+</div>
+</div>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<div>
+<span class="collapse-table" data-bs-toggle="collapse" data-bs-target="#pandas-on-spark-properties" aria-expanded="false" aria-controls="pandas-on-spark-properties" data-collapse-name="collapse-pandas-on-spark-properties">
+<h4>
+<span class="collapse-table-arrow arrow-closed">
+</span> <a>Pandas API Properties</a>
+</h4>
+</span>
+<div class="collapsible-table collapse" id="pandas-on-spark-properties">
+<div class="table-responsive">
+<table class="table table-bordered table-hover table-sm table-striped sortable">
+<thead>
+<th width="50.0%" class="">Name</th>
+<th width="50.0%" class="">Value</th>
+</thead>
+<tbody>
+<tr>
+<td>o13</td>
+<td>10</td>
+</tr>
+<tr>
+<td>o73</td>
+<td>1.50</td>
+</tr>
+<tr>
+<td>o74</td>
+<td>{&quot;a&quot;:1}</td>
+</tr>
+<tr>
+<td>o81</td>
+<td>True</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<br>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2023/11/14 22:25:00</span> <span id="footer-uptime" data-start-time="1700000700000">
+</span> <span>u</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

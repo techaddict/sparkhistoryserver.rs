@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/local-thrift')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>thrift - JDBC/ODBC Server</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/local-thrift/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-thrift/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-thrift/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-thrift/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/local-thrift/executors/">Executors</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/local-thrift/sqlserver/">JDBC/ODBC Server</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="thrift">thrift</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">JDBC/ODBC Server </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<ul class="list-unstyled">
+<li>
+<strong>Started at: </strong> 1970/01/01 00:00:00</li>
+<li>
+<strong>Time since start: </strong>LONG</li>
+</ul>
+<br>
+<h4>2 session(s) are online, running 2 SQL statement(s)</h4>
+<span class="collapse-table" id="sessionstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sessionstat" aria-expanded="true" aria-controls="aggregated-sessionstat" data-collapse-name="collapse-aggregated-sessionstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Session Statistics (6)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sessionstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-top-page" method="get" action="/history/local-thrift/sqlserver/?&sessionstat.sort=Start+Time&sessionstat.desc=true#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="Start Time">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-top-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sessionstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=User&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">User</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=IP&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">IP</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=Session+ID&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Session ID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=Start+Time&sessionstat.desc=false&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Start Time&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=Finish+Time&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=Duration&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Elapsed time since session start, or until closed if the session was closed">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sessionstat.sort=Total+Execute&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Number of operations submitted in this session">Total Execute</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u1</td>
+<td>10.0.0.5</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s5">s5</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>
+</td>
+<td>57 years 1 week 4 days</td>
+<td>1</td>
+</tr>
+<tr>
+<td>u0</td>
+<td>10.0.0.4</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s4">s4</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>82 ms</td>
+<td>1</td>
+</tr>
+<tr>
+<td>u1</td>
+<td>10.0.0.3</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s3">s3</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>
+</td>
+<td>57 years 1 week 4 days</td>
+<td>1</td>
+</tr>
+<tr>
+<td>u0</td>
+<td>10.0.0.2</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s2">s2</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>86 ms</td>
+<td>2</td>
+</tr>
+<tr>
+<td>u1</td>
+<td>10.0.0.1</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s1">s1</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>88 ms</td>
+<td>2</td>
+</tr>
+<tr>
+<td>u0</td>
+<td>10.0.0.0</td>
+<td>
+<a href="/history/local-thrift/sqlserver/session/?id=s0">s0</a>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>90 ms</td>
+<td>2</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-bottom-page" method="get" action="/history/local-thrift/sqlserver/?&sessionstat.sort=Start+Time&sessionstat.desc=true#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="Start Time">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-bottom-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="sqlstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sqlstat" aria-expanded="true" aria-controls="aggregated-sqlstat" data-collapse-name="collapse-aggregated-sqlstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>SQL Statistics (9)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sqlstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-top-page" method="get" action="/history/local-thrift/sqlserver/?&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-top-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sqlstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=User&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">User</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=JobID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">JobID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=GroupID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">GroupID</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Start+Time&sqlstat.desc=false&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Start Time&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Finish+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Execution finish time, before fetching the results">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Close+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Operation close time after fetching the results">Close Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Execution+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and finish time">Execution Time</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Duration&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and close time">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Statement&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Statement</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=State&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">State</span>
+</a>
+</th>
+<th>
+<a href="/history/local-thrift/sqlserver/?&sqlstat.sort=Detail&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Detail</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=8">[8]</a>
+</td>
+<td>g8</td>
+<td>1970/01/01 00:00:00</td>
+<td>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>57 years 1 week 4 days</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 8</span>
+</td>
+<td>CLOSED</td>
+<td>plan 8</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=7">[7]</a>
+</td>
+<td>g7</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>16 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 7</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=6">[6]</a>
+</td>
+<td>g6</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>18 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 6</span>
+</td>
+<td>CLOSED</td>
+<td>plan 6</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=21">[21]</a>
+<a href="/history/local-thrift/jobs/job/?id=5">[5]</a>
+</td>
+<td>g5</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>
+</td>
+<td>20 ms</td>
+<td>57 years 1 week 4 days</td>
+<td>
+<span class="description-input">select 5</span>
+</td>
+<td>FINISHED</td>
+<td>plan 5</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=4">[4]</a>
+</td>
+<td>g4</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>18 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 4</span>
+</td>
+<td>CLOSED</td>
+<td>plan 4</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=3">[3]</a>
+</td>
+<td>g3</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>18 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 3</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=2">[2]</a>
+</td>
+<td>g2</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>18 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 2</span>
+</td>
+<td>CLOSED</td>
+<td>bad</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=20">[20]</a>
+</td>
+<td>
+</td>
+<td>1970/01/01 00:00:00</td>
+<td>
+</td>
+<td>
+</td>
+<td>57 years 1 week 4 days</td>
+<td>57 years 1 week 4 days</td>
+<td>
+<span class="description-input">select 1</span>
+</td>
+<td>STARTED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>u</td>
+<td>
+<a href="/history/local-thrift/jobs/job/?id=0">[0]</a>
+</td>
+<td>g0</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>1970/01/01 00:00:00</td>
+<td>30 ms</td>
+<td>40 ms</td>
+<td>
+<span class="description-input">select 0</span>
+</td>
+<td>CLOSED</td>
+<td>plan 0</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-bottom-page" method="get" action="/history/local-thrift/sqlserver/?&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-bottom-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 1970/01/01 00:00:00</span> <span id="footer-uptime" data-start-time="100">
+</span> <span>u</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-odd')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>odd &lt;names&gt; &amp; more - Streaming Query Statistics</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/executors/">Executors</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/SQL/">SQL / DataFrame</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/sqlserver/">JDBC/ODBC Server</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-odd/StreamingQuery/">Structured Streaming</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/connect/">Connect</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="odd &lt;names&gt; &amp; more">odd &lt;names&gt; &amp; more</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Streaming Query Statistics </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<script src="/static/d3.min.js">
+</script>
+<link rel="stylesheet" href="/static/streaming-page.css" type="text/css">
+<script type="module" src="/static/streaming-page.js">
+</script>
+<script type="module" src="/static/structured-streaming-page.js">
+</script>
+<div>Running batches for <strong>3 hours 1 minute 8 seconds </strong>since <strong>2023/11/15 13:29:13 </strong>(<strong>12</strong> completed batches)</div>
+<br>
+<div>
+<strong>Name: </strong>&lt;no name&gt;</div>
+<div>
+<strong>Id: </strong>5f2ee40d-ada6-5cc4-68b3-e3aa53c69b0a</div>
+<div>
+<strong>RunId: </strong>13f38870-4fec-0f40-9efa-c2922f65ab4e</div>
+<br>
+<script nonce="NONCE">var formattedTimeToValues = {};
+formattedTimeToValues["13:29:08.337"] = ["0.0","0.0","0.0","746.0","1340.0","0.0"];
+formattedTimeToValues["16:29:09.352"] = ["1520.0","1946.0","101.0","4513.0","478.0","859.0"];
+formattedTimeToValues["16:29:10.358"] = ["1304.0","0.0","1661.0","0.0","0.0","0.0"];
+formattedTimeToValues["16:29:13.337"] = ["341.0","1786.0","3313.0","4631.0","3874.0","1498.0"];
+formattedTimeToValues["16:29:14.337"] = ["0.0","0.0","2041.0","4772.0","2524.0","3441.0"];
+formattedTimeToValues["16:29:14.344"] = ["3738.0","0.0","1176.0","4114.0","2082.0","0.0"];
+formattedTimeToValues["16:29:14.344"] = ["0.0","0.0","0.0","0.0","0.0","1884.0"];
+formattedTimeToValues["16:29:14.351"] = ["4825.0","0.0","2467.0","0.0","4780.0","0.0"];
+formattedTimeToValues["16:29:15.351"] = ["2141.0","317.0","1902.0","3706.0","1436.0","862.0"];
+formattedTimeToValues["16:29:15.365"] = ["0.0","0.0","0.0","0.0","0.0","0.0"];
+formattedTimeToValues["16:29:15.372"] = ["0.0","3144.0","0.0","0.0","877.0","0.0"];
+formattedTimeToValues["16:30:16.372"] = ["0.0","0.0","0.0","3575.0","255.0","805.0"];</script>
+<script nonce="NONCE">var formattedTimeTipStrings = {};
+formattedTimeTipStrings["13:29:08.337"] = 'batch 0 (13:29:08.337)';
+formattedTimeTipStrings["16:29:09.352"] = 'batch 6 (16:29:09.352)';
+formattedTimeTipStrings["16:29:10.358"] = 'batch 8 (16:29:10.358)';
+formattedTimeTipStrings["16:29:13.337"] = 'batch 1 (16:29:13.337)';
+formattedTimeTipStrings["16:29:14.337"] = 'batch 2 (16:29:14.337)';
+formattedTimeTipStrings["16:29:14.344"] = 'batch 3 (16:29:14.344)';
+formattedTimeTipStrings["16:29:14.344"] = 'batch 4 (16:29:14.344)';
+formattedTimeTipStrings["16:29:14.351"] = 'batch 5 (16:29:14.351)';
+formattedTimeTipStrings["16:29:15.351"] = 'batch 7 (16:29:15.351)';
+formattedTimeTipStrings["16:29:15.365"] = 'batch 9 (16:29:15.365)';
+formattedTimeTipStrings["16:29:15.372"] = 'batch 10 (16:29:15.372)';
+formattedTimeTipStrings["16:30:16.372"] = 'batch 11 (16:30:16.372)';</script>
+<script nonce="NONCE">var timeFormat = {};
+timeFormat[1700054948337] = '13:29:08.337';
+timeFormat[1700065749352] = '16:29:09.352';
+timeFormat[1700065750358] = '16:29:10.358';
+timeFormat[1700065753337] = '16:29:13.337';
+timeFormat[1700065754337] = '16:29:14.337';
+timeFormat[1700065754344] = '16:29:14.344';
+timeFormat[1700065754344] = '16:29:14.344';
+timeFormat[1700065754351] = '16:29:14.351';
+timeFormat[1700065755351] = '16:29:15.351';
+timeFormat[1700065755365] = '16:29:15.365';
+timeFormat[1700065755372] = '16:29:15.372';
+timeFormat[1700065816372] = '16:30:16.372';</script>
+<script nonce="NONCE">var timeTipStrings = {};
+timeTipStrings[1700054948337] = 'batch 0 (13:29:08.337)';
+timeTipStrings[1700065749352] = 'batch 6 (16:29:09.352)';
+timeTipStrings[1700065750358] = 'batch 8 (16:29:10.358)';
+timeTipStrings[1700065753337] = 'batch 1 (16:29:13.337)';
+timeTipStrings[1700065754337] = 'batch 2 (16:29:14.337)';
+timeTipStrings[1700065754344] = 'batch 3 (16:29:14.344)';
+timeTipStrings[1700065754344] = 'batch 4 (16:29:14.344)';
+timeTipStrings[1700065754351] = 'batch 5 (16:29:14.351)';
+timeTipStrings[1700065755351] = 'batch 7 (16:29:15.351)';
+timeTipStrings[1700065755365] = 'batch 9 (16:29:15.365)';
+timeTipStrings[1700065755372] = 'batch 10 (16:29:15.372)';
+timeTipStrings[1700065816372] = 'batch 11 (16:30:16.372)';</script>
+<table class="table table-bordered" id="stat-table" style="width: auto">
+<thead>
+<tr>
+<th style="width: 160px;">
+</th>
+<th style="width: 492px;">Timelines</th>
+<th style="width: 350px;">Histograms</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Input Rate <sup> (<a data-bs-toggle="tooltip" title="The aggregate (across all sources) rate of data arriving.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="timeline">
+<div id="input-rate-timeline">
+</div>
+</td>
+<td class="histogram">
+<div id="input-rate-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Process Rate <sup> (<a data-bs-toggle="tooltip" title="The aggregate (across all sources) rate at which Spark is processing data.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="timeline">
+<div id="process-rate-timeline">
+</div>
+</td>
+<td class="histogram">
+<div id="process-rate-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Input Rows <sup> (<a data-bs-toggle="tooltip" title="The aggregate (across all sources) number of records processed in a trigger.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="timeline">
+<div id="input-rows-timeline">
+</div>
+</td>
+<td class="histogram">
+<div id="input-rows-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Batch Duration <sup> (<a data-bs-toggle="tooltip" title="The process duration of each batch.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="timeline">
+<div id="batch-duration-timeline">
+</div>
+</td>
+<td class="histogram">
+<div id="batch-duration-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: auto;">
+<div>
+<strong>Operation Duration <sup> (<a data-bs-toggle="tooltip" title="The amount of time taken to perform various operations in milliseconds.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="duration-area-stack" colspan="2">
+<div id="duration-area-stack">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Global Watermark Gap <sup> (<a data-bs-toggle="tooltip" title="The gap between batch timestamp and global watermark for the batch.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="watermark-gap-timeline">
+<div id="watermark-gap-timeline">
+</div>
+</td>
+<td class="watermark-gap-histogram">
+<div id="watermark-gap-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Aggregated Number Of Total State Rows <sup> (<a data-bs-toggle="tooltip" title="Aggregated number of total state rows.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-num-total-state-rows-timeline">
+<div id="aggregated-num-total-state-rows-timeline">
+</div>
+</td>
+<td class="aggregated-num-total-state-rows-histogram">
+<div id="aggregated-num-total-state-rows-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Aggregated Number Of Updated State Rows <sup> (<a data-bs-toggle="tooltip" title="Aggregated number of updated state rows.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-num-updated-state-rows-timeline">
+<div id="aggregated-num-updated-state-rows-timeline">
+</div>
+</td>
+<td class="aggregated-num-updated-state-rows-histogram">
+<div id="aggregated-num-updated-state-rows-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Aggregated Number Of Removed State Rows<sup> (<a data-bs-toggle="tooltip" title="Aggregated number of state rows removed from the state. Normally it means the number of rows evicted from the state because watermark has passed, except in flatMapGroupsWithState, where users can manually remove the state.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-num-removed-state-rows-timeline">
+<div id="aggregated-num-removed-state-rows-timeline">
+</div>
+</td>
+<td class="aggregated-num-removed-state-rows-histogram">
+<div id="aggregated-num-removed-state-rows-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Aggregated State Memory Used In Bytes <sup> (<a data-bs-toggle="tooltip" title="Aggregated state memory used in bytes.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-state-memory-used-bytes-timeline">
+<div id="aggregated-state-memory-used-bytes-timeline">
+</div>
+</td>
+<td class="aggregated-state-memory-used-bytes-histogram">
+<div id="aggregated-state-memory-used-bytes-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 160px;">
+<div>
+<strong>Aggregated Number Of Late Rows Dropped By Watermark <sup> (<a data-bs-toggle="tooltip" title="Accumulates all late input rows being dropped in stateful operators by watermark. This only represents the late rows ever reached to stateful operators, not rows from the source. A row could be filtered out at an earlier stage.">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-num-rows-dropped-by-watermark-timeline">
+<div id="aggregated-num-rows-dropped-by-watermark-timeline">
+</div>
+</td>
+<td class="aggregated-num-rows-dropped-by-watermark-histogram">
+<div id="aggregated-num-rows-dropped-by-watermark-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 240px;">
+<div>
+<strong>Aggregated Custom Metric stateOnCurrentVersionSizeBytes <sup> (<a data-bs-toggle="tooltip" title="estimated size of state only on current version">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-stateOnCurrentVersionSizeBytes-timeline">
+<div id="aggregated-stateOnCurrentVersionSizeBytes-timeline">
+</div>
+</td>
+<td class="aggregated-stateOnCurrentVersionSizeBytes-histogram">
+<div id="aggregated-stateOnCurrentVersionSizeBytes-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 240px;">
+<div>
+<strong>Aggregated Custom Metric forceSnapshotCount <sup> (<a data-bs-toggle="tooltip" title="number of stores that had forced snapshot">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-forceSnapshotCount-timeline">
+<div id="aggregated-forceSnapshotCount-timeline">
+</div>
+</td>
+<td class="aggregated-forceSnapshotCount-histogram">
+<div id="aggregated-forceSnapshotCount-histogram">
+</div>
+</td>
+</tr>
+<tr>
+<td style="vertical-align: middle;">
+<div style="width: 240px;">
+<div>
+<strong>Aggregated Custom Metric loadedMapCacheHitCount <sup> (<a data-bs-toggle="tooltip" title="count of cache hit on states cache in provider">?</a>)</sup>
+</strong>
+</div>
+</div>
+</td>
+<td class="aggregated-loadedMapCacheHitCount-timeline">
+<div id="aggregated-loadedMapCacheHitCount-timeline">
+</div>
+</td>
+<td class="aggregated-loadedMapCacheHitCount-histogram">
+<div id="aggregated-loadedMapCacheHitCount-histogram">
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+<script type="module" nonce="NONCE">
+import {registerTimeline} from "/static/streaming-page.js";
+import {drawHistogram} from "/static/streaming-page.js";
+import {drawAreaStack} from "/static/structured-streaming-page.js";
+import {registerHistogram} from "/static/streaming-page.js";
+import {drawTimeline} from "/static/streaming-page.js";
+
+$(document).ready(function() {
+    var v1 = [{"x": 1700054948337, "y": 712.6720703123399},{"x": 1700065749352, "y": 0.0},{"x": 1700065750358, "y": 0.0},{"x": 1700065753337, "y": 0.0},{"x": 1700065754337, "y": 1.234567890001E7},{"x": 1700065754344, "y": 1.234567890001E7},{"x": 1700065754344, "y": 0.0},{"x": 1700065754351, "y": 1.0E-5},{"x": 1700065755351, "y": 0.0},{"x": 1700065755365, "y": 0.0},{"x": 1700065755372, "y": 1.23456789E7},{"x": 1700065816372, "y": 0.0}];
+var v2 = [{"x": 1700054948337, "y": 1.23456789E7},{"x": 1700065749352, "y": 0.0},{"x": 1700065750358, "y": 0.0},{"x": 1700065753337, "y": 0.0},{"x": 1700065754337, "y": 0.0},{"x": 1700065754344, "y": 0.0},{"x": 1700065754344, "y": 0.0},{"x": 1700065754351, "y": 1.0E-5},{"x": 1700065755351, "y": 0.0},{"x": 1700065755365, "y": 0.0},{"x": 1700065755372, "y": 1.0E-5},{"x": 1700065816372, "y": 1.23456789E7}];
+var v3 = [{"x": 1700054948337, "y": 1097792.0},{"x": 1700065749352, "y": 0.0},{"x": 1700065750358, "y": 0.0},{"x": 1700065753337, "y": 0.0},{"x": 1700065754337, "y": 1607371.0},{"x": 1700065754344, "y": 1638100.0},{"x": 1700065754344, "y": 156620.0},{"x": 1700065754351, "y": 913609.0},{"x": 1700065755351, "y": 0.0},{"x": 1700065755365, "y": 361615.0},{"x": 1700065755372, "y": 308763.0},{"x": 1700065816372, "y": 302340.0}];
+var v4 = [{"x": 1700054948337, "y": 4641.0},{"x": 1700065749352, "y": 3268.0},{"x": 1700065750358, "y": 5383.0},{"x": 1700065753337, "y": 6284.0},{"x": 1700065754337, "y": 7320.0},{"x": 1700065754344, "y": 8290.0},{"x": 1700065754344, "y": 8455.0},{"x": 1700065754351, "y": 7780.0},{"x": 1700065755351, "y": 860.0},{"x": 1700065755365, "y": 3472.0},{"x": 1700065755372, "y": 554.0},{"x": 1700065816372, "y": 8812.0}];
+registerTimeline(0.0, Infinity);
+registerHistogram(v1.map(function(d) { return d.y; }), 0.0, Infinity);
+registerTimeline(0.0, NaN);
+registerHistogram(v2.map(function(d) { return d.y; }), 0.0, NaN);
+registerTimeline(0.0, 1638100.0);
+registerHistogram(v3.map(function(d) { return d.y; }), 0.0, 1638100.0);
+registerTimeline(0.0, 8812.0);
+registerHistogram(v4.map(function(d) { return d.y; }), 0.0, 8812.0);
+var v5 = [{x: "13:29:08.337", "addBatch": "0.0","commitOffsets": "0.0","getBatch": "0.0","latestOffset": "746.0","queryPlanning": "1340.0","walCommit": "0.0"},{x: "16:29:09.352", "addBatch": "1520.0","commitOffsets": "1946.0","getBatch": "101.0","latestOffset": "4513.0","queryPlanning": "478.0","walCommit": "859.0"},{x: "16:29:10.358", "addBatch": "1304.0","commitOffsets": "0.0","getBatch": "1661.0","latestOffset": "0.0","queryPlanning": "0.0","walCommit": "0.0"},{x: "16:29:13.337", "addBatch": "341.0","commitOffsets": "1786.0","getBatch": "3313.0","latestOffset": "4631.0","queryPlanning": "3874.0","walCommit": "1498.0"},{x: "16:29:14.337", "addBatch": "0.0","commitOffsets": "0.0","getBatch": "2041.0","latestOffset": "4772.0","queryPlanning": "2524.0","walCommit": "3441.0"},{x: "16:29:14.344", "addBatch": "3738.0","commitOffsets": "0.0","getBatch": "1176.0","latestOffset": "4114.0","queryPlanning": "2082.0","walCommit": "0.0"},{x: "16:29:14.344", "addBatch": "0.0","commitOffsets": "0.0","getBatch": "0.0","latestOffset": "0.0","queryPlanning": "0.0","walCommit": "1884.0"},{x: "16:29:14.351", "addBatch": "4825.0","commitOffsets": "0.0","getBatch": "2467.0","latestOffset": "0.0","queryPlanning": "4780.0","walCommit": "0.0"},{x: "16:29:15.351", "addBatch": "2141.0","commitOffsets": "317.0","getBatch": "1902.0","latestOffset": "3706.0","queryPlanning": "1436.0","walCommit": "862.0"},{x: "16:29:15.365", "addBatch": "0.0","commitOffsets": "0.0","getBatch": "0.0","latestOffset": "0.0","queryPlanning": "0.0","walCommit": "0.0"},{x: "16:29:15.372", "addBatch": "0.0","commitOffsets": "3144.0","getBatch": "0.0","latestOffset": "0.0","queryPlanning": "877.0","walCommit": "0.0"},{x: "16:30:16.372", "addBatch": "0.0","commitOffsets": "0.0","getBatch": "0.0","latestOffset": "3575.0","queryPlanning": "255.0","walCommit": "805.0"}];
+var v6 = ["addBatch","commitOffsets","getBatch","latestOffset","queryPlanning","walCommit"];
+var v7 = [{"x": 1700054948337, "y": 695.25},{"x": 1700065749352, "y": 538.432},{"x": 1700065754337, "y": 528.04},{"x": 1700065754344, "y": 248.931},{"x": 1700065754344, "y": 265.973},{"x": 1700065755351, "y": 278.908}];
+registerTimeline(0.0, 695.25);
+registerHistogram(v7.map(function(d) { return d.y; }), 0.0, 695.25);
+var v8 = [{"x": 1700054948337, "y": 4.4865806E8},{"x": 1700065749352, "y": 8.73360984E8},{"x": 1700065750358, "y": 4.0743019E8},{"x": 1700065753337, "y": 1.60489123E8},{"x": 1700065754337, "y": 1.919463E8},{"x": 1700065754344, "y": 3.99718592E8},{"x": 1700065754344, "y": 6.86376406E8},{"x": 1700065754351, "y": 1.5152664E7},{"x": 1700065755351, "y": 7.36300957E8},{"x": 1700065755365, "y": 6.06883788E8},{"x": 1700065755372, "y": 8.85901714E8},{"x": 1700065816372, "y": 7.67070496E8}];
+var v9 = [{"x": 1700054948337, "y": 6.0},{"x": 1700065749352, "y": 78.0},{"x": 1700065750358, "y": 80.0},{"x": 1700065753337, "y": 31.0},{"x": 1700065754337, "y": 2.0},{"x": 1700065754344, "y": 4.0},{"x": 1700065754344, "y": 74.0},{"x": 1700065754351, "y": 31.0},{"x": 1700065755351, "y": 100.0},{"x": 1700065755365, "y": 21.0},{"x": 1700065755372, "y": 96.0},{"x": 1700065816372, "y": 11.0}];
+var v10 = [{"x": 1700054948337, "y": 2.0},{"x": 1700065749352, "y": 1.0},{"x": 1700065750358, "y": 3.0},{"x": 1700065753337, "y": 1.0},{"x": 1700065754337, "y": 0.0},{"x": 1700065754344, "y": 1.0},{"x": 1700065754344, "y": 2.0},{"x": 1700065754351, "y": 1.0},{"x": 1700065755351, "y": 2.0},{"x": 1700065755365, "y": 1.0},{"x": 1700065755372, "y": 2.0},{"x": 1700065816372, "y": 2.0}];
+var v11 = [{"x": 1700054948337, "y": 6.25971458373E11},{"x": 1700065749352, "y": 3.41486733749E11},{"x": 1700065750358, "y": 9.21150829409E11},{"x": 1700065753337, "y": 9.70839127878E11},{"x": 1700065754337, "y": 5.13203501583E11},{"x": 1700065754344, "y": 4.43163729523E11},{"x": 1700065754344, "y": 3.148377591E9},{"x": 1700065754351, "y": 1.05015614434E11},{"x": 1700065755351, "y": 7.05644301838E11},{"x": 1700065755365, "y": 2.591116668E10},{"x": 1700065755372, "y": 1.09423377202E11},{"x": 1700065816372, "y": 4.77473108836E11}];
+var v12 = [{"x": 1700054948337, "y": 2.0},{"x": 1700065749352, "y": 0.0},{"x": 1700065750358, "y": 4.0},{"x": 1700065753337, "y": 4.0},{"x": 1700065754337, "y": 1.0},{"x": 1700065754344, "y": 1.0},{"x": 1700065754344, "y": 5.0},{"x": 1700065754351, "y": 0.0},{"x": 1700065755351, "y": 1.0},{"x": 1700065755365, "y": 0.0},{"x": 1700065755372, "y": 1.0},{"x": 1700065816372, "y": 0.0}];
+registerTimeline(0.0, 8.85901714E8);
+registerHistogram(v8.map(function(d) { return d.y; }), 0.0, 8.85901714E8);
+registerTimeline(0.0, 100.0);
+registerHistogram(v9.map(function(d) { return d.y; }), 0.0, 100.0);
+registerTimeline(0.0, 3.0);
+registerHistogram(v10.map(function(d) { return d.y; }), 0.0, 3.0);
+registerTimeline(0.0, 9.70839127878E11);
+registerHistogram(v11.map(function(d) { return d.y; }), 0.0, 9.70839127878E11);
+registerTimeline(0.0, 5.0);
+registerHistogram(v12.map(function(d) { return d.y; }), 0.0, 5.0);
+var v13 = [{"x": 1700054948337, "y": 424.0},{"x": 1700065749352, "y": 307.0},{"x": 1700065750358, "y": 714.0},{"x": 1700065753337, "y": 862.0},{"x": 1700065754337, "y": 457.0},{"x": 1700065754344, "y": 651.0},{"x": 1700065754344, "y": 34.0},{"x": 1700065754351, "y": 653.0},{"x": 1700065755351, "y": 87.0},{"x": 1700065755365, "y": 109.0},{"x": 1700065755372, "y": 100.0},{"x": 1700065816372, "y": 536.0}];
+registerTimeline(0.0, 862.0);
+registerHistogram(v13.map(function(d) { return d.y; }), 0.0, 862.0);
+var v14 = [{"x": 1700054948337, "y": 0.0},{"x": 1700065749352, "y": 0.0},{"x": 1700065750358, "y": 0.0},{"x": 1700065753337, "y": 0.0},{"x": 1700065754337, "y": 0.0},{"x": 1700065754344, "y": 0.0},{"x": 1700065754344, "y": 0.0},{"x": 1700065754351, "y": 0.0},{"x": 1700065755351, "y": 0.0},{"x": 1700065755365, "y": 0.0},{"x": 1700065755372, "y": 0.0},{"x": 1700065816372, "y": 0.0}];
+registerTimeline(0.0, 0.0);
+registerHistogram(v14.map(function(d) { return d.y; }), 0.0, 0.0);
+var v15 = [{"x": 1700054948337, "y": 4.0},{"x": 1700065749352, "y": 4.0},{"x": 1700065750358, "y": 4.0},{"x": 1700065753337, "y": 4.0},{"x": 1700065754337, "y": 4.0},{"x": 1700065754344, "y": 4.0},{"x": 1700065754344, "y": 4.0},{"x": 1700065754351, "y": 4.0},{"x": 1700065755351, "y": 4.0},{"x": 1700065755365, "y": 4.0},{"x": 1700065755372, "y": 4.0},{"x": 1700065816372, "y": 4.0}];
+registerTimeline(0.0, 4.0);
+registerHistogram(v15.map(function(d) { return d.y; }), 0.0, 4.0);
+    drawTimeline('#input-rate-timeline', v1, 1700054948337, 1700065816372, 0.0, Infinity, 'records/sec');
+drawHistogram('#input-rate-histogram', v1.map(function(d) { return d.y; }), 0.0, Infinity, 'records/sec');
+drawTimeline('#process-rate-timeline', v2, 1700054948337, 1700065816372, 0.0, NaN, 'records/sec');
+drawHistogram('#process-rate-histogram', v2.map(function(d) { return d.y; }), 0.0, NaN, 'records/sec');
+drawTimeline('#input-rows-timeline', v3, 1700054948337, 1700065816372, 0.0, 1638100.0, 'records');
+drawHistogram('#input-rows-histogram', v3.map(function(d) { return d.y; }), 0.0, 1638100.0, 'records');
+drawTimeline('#batch-duration-timeline', v4, 1700054948337, 1700065816372, 0.0, 8812.0, 'ms');
+drawHistogram('#batch-duration-histogram', v4.map(function(d) { return d.y; }), 0.0, 8812.0, 'ms');
+drawAreaStack('#duration-area-stack', v6, v5)
+drawTimeline('#watermark-gap-timeline', v7, 1700054948337, 1700065816372, 0.0, 695.25, 'seconds');
+drawHistogram('#watermark-gap-histogram', v7.map(function(d) { return d.y; }), 0.0, 695.25, 'seconds');
+drawTimeline('#aggregated-num-total-state-rows-timeline', v8, 1700054948337, 1700065816372, 0.0, 8.85901714E8, 'records');
+drawHistogram('#aggregated-num-total-state-rows-histogram', v8.map(function(d) { return d.y; }), 0.0, 8.85901714E8, 'records');
+drawTimeline('#aggregated-num-updated-state-rows-timeline', v9, 1700054948337, 1700065816372, 0.0, 100.0, 'records');
+drawHistogram('#aggregated-num-updated-state-rows-histogram', v9.map(function(d) { return d.y; }), 0.0, 100.0, 'records');
+drawTimeline('#aggregated-num-removed-state-rows-timeline', v10, 1700054948337, 1700065816372, 0.0, 3.0, 'records');
+drawHistogram('#aggregated-num-removed-state-rows-histogram', v10.map(function(d) { return d.y; }), 0.0, 3.0, 'records');
+drawTimeline('#aggregated-state-memory-used-bytes-timeline', v11, 1700054948337, 1700065816372, 0.0, 9.70839127878E11, 'bytes');
+drawHistogram('#aggregated-state-memory-used-bytes-histogram', v11.map(function(d) { return d.y; }), 0.0, 9.70839127878E11, 'bytes');
+drawTimeline('#aggregated-num-rows-dropped-by-watermark-timeline', v12, 1700054948337, 1700065816372, 0.0, 5.0, 'records');
+drawHistogram('#aggregated-num-rows-dropped-by-watermark-histogram', v12.map(function(d) { return d.y; }), 0.0, 5.0, 'records');
+drawTimeline('#aggregated-stateOnCurrentVersionSizeBytes-timeline', v13, 1700054948337, 1700065816372, 0.0, 862.0, '');
+drawHistogram('#aggregated-stateOnCurrentVersionSizeBytes-histogram', v13.map(function(d) { return d.y; }), 0.0, 862.0, '');
+drawTimeline('#aggregated-forceSnapshotCount-timeline', v14, 1700054948337, 1700065816372, 0.0, 0.0, '');
+drawHistogram('#aggregated-forceSnapshotCount-histogram', v14.map(function(d) { return d.y; }), 0.0, 0.0, '');
+drawTimeline('#aggregated-loadedMapCacheHitCount-timeline', v15, 1700054948337, 1700065816372, 0.0, 4.0, '');
+drawHistogram('#aggregated-loadedMapCacheHitCount-histogram', v15.map(function(d) { return d.y; }), 0.0, 4.0, '');
+});</script>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2023/11/14 22:25:00</span> <span id="footer-uptime" data-start-time="1700000700000">
+</span> <span>u</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

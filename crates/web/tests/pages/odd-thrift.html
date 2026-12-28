@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-odd')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>odd &lt;names&gt; &amp; more - JDBC/ODBC Server</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/executors/">Executors</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/SQL/">SQL / DataFrame</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-odd/sqlserver/">JDBC/ODBC Server</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/StreamingQuery/">Structured Streaming</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/connect/">Connect</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="odd &lt;names&gt; &amp; more">odd &lt;names&gt; &amp; more</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">JDBC/ODBC Server </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<ul class="list-unstyled">
+<li>
+<strong>Started at: </strong> 2023/11/14 22:25:00</li>
+<li>
+<strong>Time since start: </strong>LONG</li>
+</ul>
+<br>
+<h4>0 session(s) are online, running 0 SQL statement(s)</h4>
+<span class="collapse-table" id="sessionstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sessionstat" aria-expanded="true" aria-controls="aggregated-sessionstat" data-collapse-name="collapse-aggregated-sessionstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Session Statistics (3)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sessionstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-top-page" method="get" action="/history/app-odd/sqlserver/?&sessionstat.sort=User&sessionstat.desc=false#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="false">
+<input type="hidden" name="sessionstat.sort" value="User">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-top-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sessionstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=User&sessionstat.desc=true&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">User&nbsp;▴</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=IP&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">IP</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=Session+ID&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Session ID</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=Start+Time&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Start Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=Finish+Time&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=Duration&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Elapsed time since session start, or until closed if the session was closed">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?&sessionstat.sort=Total+Execute&sessionstat.pageSize=100#sessionstat">
+<span data-bs-toggle="tooltip" title="Number of operations submitted in this session">Total Execute</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+</td>
+<td>
+<a href="/history/app-odd/sqlserver/session/?id=829c1172-9bb3-3b8c-6776-6a7f3f0a483a">829c1172-9bb3-3b8c-6776-6a7f3f0a483a</a>
+</td>
+<td>2023/11/16 22:57:24</td>
+<td>2023/11/17 16:18:25</td>
+<td>17 hours 21 minutes </td>
+<td>6</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>10.0.0.1</td>
+<td>
+<a href="/history/app-odd/sqlserver/session/?id=63d2c4cb-03d7-1035-4f8f-dd8425234bb0">63d2c4cb-03d7-1035-4f8f-dd8425234bb0</a>
+</td>
+<td>2023/11/17 00:57:24</td>
+<td>2023/11/17 16:18:25</td>
+<td>15 hours 21 minutes </td>
+<td>5</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>a &amp; b</td>
+<td>
+<a href="/history/app-odd/sqlserver/session/?id=79d81d15-f370-bdbc-4c18-d04f354359fe">79d81d15-f370-bdbc-4c18-d04f354359fe</a>
+</td>
+<td>2023/11/16 22:57:23</td>
+<td>2023/11/17 16:18:25</td>
+<td>17 hours 21 minutes 1 second</td>
+<td>7</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sessionstat-bottom-page" method="get" action="/history/app-odd/sqlserver/?&sessionstat.sort=User&sessionstat.desc=false#sessionstat">
+<input type="hidden" name="sessionstat.desc" value="false">
+<input type="hidden" name="sessionstat.sort" value="User">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sessionstat.page" id="form-sessionstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sessionstat-bottom-page-size" name="sessionstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+<span class="collapse-table" id="sqlstat" data-bs-toggle="collapse" data-bs-target="#aggregated-sqlstat" aria-expanded="true" aria-controls="aggregated-sqlstat" data-collapse-name="collapse-aggregated-sqlstat">
+<h4>
+<span class="collapse-table-arrow arrow-open">
+</span> <a>SQL Statistics (18)</a>
+</h4>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-sqlstat">
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-top-page" method="get" action="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="User">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-top-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="sqlstat" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=User&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">User</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=JobID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">JobID</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=GroupID&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">GroupID</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Start+Time&sqlstat.desc=false&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Start Time&nbsp;▾</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Finish+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Execution finish time, before fetching the results">Finish Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Close+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Operation close time after fetching the results">Close Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Execution+Time&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and finish time">Execution Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Duration&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="Difference between start time and close time">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Statement&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Statement</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=State&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">State</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Detail&sqlstat.pageSize=100#sqlstat">
+<span data-bs-toggle="tooltip" title="">Detail</span>
+</a>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>g17</td>
+<td>2023/11/17 16:18:25</td>
+<td>
+</td>
+<td>2023/11/17 16:18:25</td>
+<td>3 years 5 weeks 2 days</td>
+<td>0 ms</td>
+<td>
+<span class="description-input">a b</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>g16</td>
+<td>2023/11/17 16:18:23</td>
+<td>2023/11/17 16:18:24</td>
+<td>2023/11/17 16:18:24</td>
+<td>1 second </td>
+<td>1 second 7 ms</td>
+<td>
+<span class="description-input"> lead</span>
+</td>
+<td>CLOSED</td>
+<td>A_B.C_D<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>x: [A_B.C_D] y
+z</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>g15</td>
+<td>2023/11/17 16:17:22</td>
+<td>2023/11/17 16:17:22</td>
+<td>2023/11/17 16:17:22</td>
+<td>0 ms</td>
+<td>0 ms</td>
+<td>
+<span class="description-input"> lead</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>two
+lines</td>
+<td>2023/11/17 16:16:21</td>
+<td>2023/11/17 16:16:21</td>
+<td>2023/11/17 16:17:22</td>
+<td>1 ms</td>
+<td>1 minute 1 second</td>
+<td>
+<span class="description-input">select 1</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+</td>
+<td>a;b</td>
+<td>2023/11/17 16:15:20</td>
+<td>2023/11/17 16:15:20</td>
+<td>2023/11/17 16:16:21</td>
+<td>97 ms</td>
+<td>1 minute 1 second</td>
+<td>
+<span class="description-input">a/b</span>
+</td>
+<td>CLOSED</td>
+<td>A_B.C_D<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>x: [A_B.C_D] y
+z</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+</td>
+<td>plain</td>
+<td>2023/11/17 16:15:19</td>
+<td>2023/11/17 16:15:20</td>
+<td>2023/11/17 16:15:20</td>
+<td>999 ms</td>
+<td>1 second 6 ms</td>
+<td>
+<span class="description-input">&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>\back</td>
+<td>2023/11/17 12:13:08</td>
+<td>2023/11/17 16:15:19</td>
+<td>2023/11/17 16:15:19</td>
+<td>4 hours 2 minutes 11 seconds</td>
+<td>4 hours 2 minutes 11 seconds</td>
+<td>
+<span class="description-input">é😀ü</span>
+</td>
+<td>CLOSED</td>
+<td>
+<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>:start</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=75">[75]</a>
+<a href="/history/app-odd/jobs/job/?id=76">[76]</a>
+<a href="/history/app-odd/jobs/job/?id=77">[77]</a>
+</td>
+<td>g10</td>
+<td>2023/11/17 12:12:04</td>
+<td>2023/11/17 12:12:07</td>
+<td>2023/11/17 12:12:07</td>
+<td>3 seconds 98 ms</td>
+<td>3 seconds 189 ms</td>
+<td>
+<span class="description-input">select 1</span>
+</td>
+<td>CLOSED</td>
+<td>&lt;i&gt;: x<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>&lt;i&gt;: x
+	at y</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=72">[72]</a>
+<a href="/history/app-odd/jobs/job/?id=73">[73]</a>
+<a href="/history/app-odd/jobs/job/?id=74">[74]</a>
+</td>
+<td>g9</td>
+<td>2023/11/17 12:11:58</td>
+<td>2023/11/17 12:12:02</td>
+<td>2023/11/17 12:12:03</td>
+<td>4 seconds 185 ms</td>
+<td>5 seconds 184 ms</td>
+<td>
+<span class="description-input">é😀ü</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=61">[61]</a>
+<a href="/history/app-odd/jobs/job/?id=62">[62]</a>
+<a href="/history/app-odd/jobs/job/?id=63">[63]</a>
+<a href="/history/app-odd/jobs/job/?id=64">[64]</a>
+<a href="/history/app-odd/jobs/job/?id=65">[65]</a>
+<a href="/history/app-odd/jobs/job/?id=66">[66]</a>
+<a href="/history/app-odd/jobs/job/?id=67">[67]</a>
+<a href="/history/app-odd/jobs/job/?id=68">[68]</a>
+<a href="/history/app-odd/jobs/job/?id=69">[69]</a>
+<a href="/history/app-odd/jobs/job/?id=70">[70]</a>
+<a href="/history/app-odd/jobs/job/?id=71">[71]</a>
+</td>
+<td>g8</td>
+<td>2023/11/17 06:04:44</td>
+<td>2023/11/17 10:10:56</td>
+<td>2023/11/17 12:10:57</td>
+<td>4 hours 6 minutes 12 seconds</td>
+<td>6 hours 6 minutes 12 seconds</td>
+<td>
+<span class="description-input">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</span>
+</td>
+<td>CLOSED</td>
+<td>DIVIDE_BY_ZERO<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>[DIVIDE_BY_ZERO] Division by zero. SQLSTATE: 22012</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=60">[60]</a>
+</td>
+<td>g7</td>
+<td>2023/11/17 06:03:41</td>
+<td>2023/11/17 06:03:42</td>
+<td>2023/11/17 06:04:43</td>
+<td>1 second 97 ms</td>
+<td>1 minute 2 seconds</td>
+<td>
+<span class="description-input">select 1</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>g6</td>
+<td>2023/11/17 06:03:41</td>
+<td>2023/11/17 06:03:41</td>
+<td>2023/11/17 06:03:41</td>
+<td>7 ms</td>
+<td>7 ms</td>
+<td>
+<span class="description-input">&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+</td>
+<td>g5</td>
+<td>2023/11/17 06:03:41</td>
+<td>2023/11/17 06:03:41</td>
+<td>2023/11/17 06:03:41</td>
+<td>1 ms</td>
+<td>1 ms</td>
+<td>
+<span class="description-input">%41+b</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=59">[59]</a>
+</td>
+<td>g4</td>
+<td>2023/11/17 06:02:39</td>
+<td>2023/11/17 06:02:40</td>
+<td>2023/11/17 06:02:40</td>
+<td>1 second 187 ms</td>
+<td>1 second 188 ms</td>
+<td>
+<span class="description-input">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</span>
+</td>
+<td>CLOSED</td>
+<td>&lt;i&gt;: x<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>&lt;i&gt;: x
+	at y</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;b&gt;x&lt;/b&gt;</td>
+<td>
+</td>
+<td>plain</td>
+<td>2023/11/17 05:02:38</td>
+<td>2023/11/17 05:02:38</td>
+<td>2023/11/17 06:02:38</td>
+<td>90 ms</td>
+<td>1 hour  </td>
+<td>
+<span class="description-input">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</span>
+</td>
+<td>CLOSED</td>
+<td>A_B.C_D<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>x: [A_B.C_D] y
+z</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+<a href="/history/app-odd/jobs/job/?id=48">[48]</a>
+<a href="/history/app-odd/jobs/job/?id=49">[49]</a>
+<a href="/history/app-odd/jobs/job/?id=50">[50]</a>
+<a href="/history/app-odd/jobs/job/?id=51">[51]</a>
+<a href="/history/app-odd/jobs/job/?id=52">[52]</a>
+<a href="/history/app-odd/jobs/job/?id=53">[53]</a>
+<a href="/history/app-odd/jobs/job/?id=54">[54]</a>
+<a href="/history/app-odd/jobs/job/?id=55">[55]</a>
+<a href="/history/app-odd/jobs/job/?id=56">[56]</a>
+<a href="/history/app-odd/jobs/job/?id=57">[57]</a>
+<a href="/history/app-odd/jobs/job/?id=58">[58]</a>
+</td>
+<td>g2</td>
+<td>2023/11/17 00:57:27</td>
+<td>2023/11/17 05:02:38</td>
+<td>2023/11/17 05:02:38</td>
+<td>4 hours 5 minutes 11 seconds</td>
+<td>4 hours 5 minutes 11 seconds</td>
+<td>
+<span class="description-input">xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>a/b</td>
+<td>2023/11/17 00:57:27</td>
+<td>2023/11/17 00:57:27</td>
+<td>2023/11/17 00:57:27</td>
+<td>1 ms</td>
+<td>91 ms</td>
+<td>
+<span class="description-input">&lt;b&gt;x&lt;/b&gt;</span>
+</td>
+<td>CLOSED</td>
+<td>[a] b</td>
+</tr>
+<tr>
+<td>a/b</td>
+<td>
+</td>
+<td>%41+b</td>
+<td>2023/11/17 00:57:25</td>
+<td>
+</td>
+<td>2023/11/17 00:57:27</td>
+<td>3 years 6 weeks 3 days</td>
+<td>2 seconds 97 ms</td>
+<td>
+<span class="description-input">\back</span>
+</td>
+<td>CLOSED</td>
+<td>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-sqlstat-bottom-page" method="get" action="/history/app-odd/sqlserver/?sessionstat.sort=User&sqlstat.sort=Start+Time&sqlstat.desc=true#sqlstat">
+<input type="hidden" name="sqlstat.sort" value="Start Time">
+<input type="hidden" name="sqlstat.desc" value="true">
+<input type="hidden" name="sessionstat.sort" value="User">
+<label class="text-nowrap">1 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="sqlstat.page" id="form-sqlstat-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-sqlstat-bottom-page-size" name="sqlstat.pageSize" value="100" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2023/11/14 22:25:00</span> <span id="footer-uptime" data-start-time="1700000700000">
+</span> <span>u</span>
+</div>
+</div>
+</footer>
+</body>
+</html>

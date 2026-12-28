@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="light">
+<head>
+<meta http-equiv="Content-type" content="text/html; charset=utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/static/bootstrap.min.css" type="text/css">
+<link rel="stylesheet" href="/static/webui.css" type="text/css">
+<script src="/static/sorttable.js">
+</script>
+<script src="/static/jquery.min.js">
+</script>
+<script src="/static/bootstrap.bundle.min.js">
+</script>
+<script src="/static/initialize-tooltips.js">
+</script>
+<script src="/static/table.js">
+</script>
+<script src="/static/log-view.js">
+</script>
+<script src="/static/webui.js">
+</script>
+<script type="module" src="/static/scroll-button.js">
+</script>
+<script nonce="NONCE">setUIRoot('')</script>
+<script nonce="NONCE">document.documentElement.setAttribute('data-bs-theme',localStorage.getItem('spark-theme')||(matchMedia('(prefers-color-scheme:dark)').matches?'dark':'light'))</script>
+<script nonce="NONCE">setAppBasePath('/history/app-odd')</script>
+<link rel="shortcut icon" href="/static/spark-logo.svg">
+<title>odd &lt;names&gt; &amp; more - Streaming Query</title>
+</head>
+<body class="d-flex flex-column min-vh-100">
+<div class="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center d-none" id="loading-overlay">
+<div class="text-center">
+<div class="spinner-border text-primary" role="status">
+<span class="visually-hidden">Loading...</span>
+</div>
+<h3 class="mt-2">Loading...</h3>
+</div>
+</div>
+<nav class="navbar navbar-expand-md navbar-light bg-light mb-4">
+<div class="navbar-header">
+<div class="navbar-brand">
+<a href="/">
+<img class="spark-logo" src="/static/spark-logo.svg" alt="Spark Logo" height="36">
+</a>
+</div>
+</div>
+<button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarCollapse" aria-controls="navbarCollapse" aria-expanded="false" aria-label="Toggle navigation">
+<span class="navbar-toggler-icon">
+</span>
+</button>
+<div class="collapse navbar-collapse" id="navbarCollapse">
+<ul class="navbar-nav me-auto">
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/jobs/">Jobs</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/stages/">Stages</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/storage/">Storage</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/environment/">Environment</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/executors/">Executors</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/SQL/">SQL / DataFrame</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/sqlserver/">JDBC/ODBC Server</a>
+</li>
+<li class="nav-item active">
+<a class="nav-link" href="/history/app-odd/StreamingQuery/">Structured Streaming</a>
+</li>
+<li class="nav-item">
+<a class="nav-link" href="/history/app-odd/connect/">Connect</a>
+</li>
+</ul>
+<span class="navbar-text navbar-right d-none d-md-block">
+<strong class="text-nowrap" title="odd &lt;names&gt; &amp; more">odd &lt;names&gt; &amp; more</strong> <span class="text-nowrap">application UI</span>
+</span>
+<button class="btn btn-sm btn-link text-decoration-none fs-5 ms-2 p-0" id="theme-toggle" type="button" title="Toggle dark mode">
+</button>
+</div>
+</nav>
+<div class="container-fluid flex-fill">
+<div class="row">
+<div class="col-12">
+<h3 class="align-bottom text-nowrap overflow-hidden text-truncate">Streaming Query </h3>
+</div>
+</div>
+<div class="row">
+<div class="col-12">
+<span class="collapse-table" id="completed" data-bs-toggle="collapse" data-bs-target="#aggregated-completedQueries" aria-expanded="true" aria-controls="aggregated-completedQueries" data-collapse-name="collapse-aggregated-completedQueries">
+<h5 id="completedqueries">
+<span class="collapse-table-arrow arrow-open">
+</span> <a>Completed Streaming Queries (4)</a>
+</h5>
+</span>
+<div class="collapsible-table collapse show" id="aggregated-completedQueries">
+<ul>
+<div>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-odd/StreamingQuery/?&completed.page=2&completed.sort=Avg+Input+%2Fsec&completed.desc=false&completed.pageSize=3#completed">2</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-odd/StreamingQuery/?&completed.page=2&completed.sort=Avg+Input+%2Fsec&completed.desc=false&completed.pageSize=3#completed" aria-label="Next">
+<span aria-hidden="true">&gt;</span>
+</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completed-table-top-page" method="get" action="/history/app-odd/StreamingQuery/?&completed.sort=Avg+Input+%2Fsec&completed.desc=false#completed">
+<input type="hidden" name="completed.sort" value="Avg Input /sec">
+<input type="hidden" name="completed.desc" value="false">
+<label class="text-nowrap">2 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completed.page" id="form-completed-table-top-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completed-table-top-page-size" name="completed.pageSize" value="3" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+<table id="completed-table" class="table table-bordered table-sm table-striped table-head-clickable table-cell-width-limited">
+<thead>
+<tr>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Name&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Name</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Status&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Status</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=ID&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">ID</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Run+ID&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Run ID</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Start+Time&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Start Time</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Duration&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Duration</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Avg+Input+%2Fsec&completed.desc=true&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Avg Input /sec&nbsp;▴</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Avg+Process+%2Fsec&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Avg Process /sec</span>
+</a>
+</th>
+<th>
+<a href="/history/app-odd/StreamingQuery/?&completed.sort=Latest+Batch&completed.pageSize=3#completed">
+<span data-bs-toggle="tooltip" title="">Latest Batch</span>
+</a>
+</th>
+<th>
+<span data-bs-toggle="tooltip" title="">Error</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>&lt;no name&gt;</td>
+<td>FAILED</td>
+<td>72f92026-2d81-9d38-ddba-8547833e469f</td>
+<td>
+<a href="/history/app-odd/StreamingQuery/statistics/?id=c71c588c-c666-4843-428b-f7739a60f919">c71c588c-c666-4843-428b-f7739a60f919</a>
+</td>
+<td>2023/11/15 13:29:13</td>
+<td>90 ms</td>
+<td>0.00</td>
+<td>0.00</td>
+<td>0</td>
+<td>
+<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>:start</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;no name&gt;</td>
+<td>FAILED</td>
+<td>a502e8a8-50fc-c626-f57d-170947529194</td>
+<td>
+<a href="/history/app-odd/StreamingQuery/statistics/?id=79ad8999-3e0b-25cd-e23f-03ccd6e3a71e">79ad8999-3e0b-25cd-e23f-03ccd6e3a71e</a>
+</td>
+<td>2023/11/15 13:29:10</td>
+<td>3 seconds 13 ms</td>
+<td>460.37</td>
+<td>2469135.78</td>
+<td>4</td>
+<td>DIVIDE_BY_ZERO<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>[DIVIDE_BY_ZERO] Division by zero. SQLSTATE: 22012</pre>
+</div>
+</td>
+</tr>
+<tr>
+<td>&lt;no name&gt;</td>
+<td>FAILED</td>
+<td>d0b3a175-48a2-8354-28ad-5dc9f1a17500</td>
+<td>
+<a href="/history/app-odd/StreamingQuery/statistics/?id=3b4563c7-b311-10c8-f033-b91536f784cc">3b4563c7-b311-10c8-f033-b91536f784cc</a>
+</td>
+<td>2023/11/15 13:29:13</td>
+<td>3 hours 3 minutes 6 seconds</td>
+<td>1028806.58</td>
+<td>3086527.74</td>
+<td>10</td>
+<td>
+<span class="expand-details float-end" data-toggle-details=".stacktrace-details">+details</span>
+<div class=" collapsed stacktrace-details">
+<pre>:start</pre>
+</div>
+</td>
+</tr>
+</tbody>
+</table>
+<div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex align-items-center">
+<span class="pe-1">Page: </span>
+<ul class="pagination mb-0">
+<li class="page-item disabled">
+<a class="page-link" href="#">1</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-odd/StreamingQuery/?&completed.page=2&completed.sort=Avg+Input+%2Fsec&completed.desc=false&completed.pageSize=3#completed">2</a>
+</li>
+<li class="page-item">
+<a class="page-link" href="/history/app-odd/StreamingQuery/?&completed.page=2&completed.sort=Avg+Input+%2Fsec&completed.desc=false&completed.pageSize=3#completed" aria-label="Next">
+<span aria-hidden="true">&gt;</span>
+</a>
+</li>
+</ul>
+</div>
+<div>
+<form class="d-flex align-items-center gap-1 mb-0" id="form-completed-table-bottom-page" method="get" action="/history/app-odd/StreamingQuery/?&completed.sort=Avg+Input+%2Fsec&completed.desc=false#completed">
+<input type="hidden" name="completed.sort" value="Avg Input /sec">
+<input type="hidden" name="completed.desc" value="false">
+<label class="text-nowrap">2 Pages. Jump to</label>
+<input class="form-control form-control-sm" type="text" name="completed.page" id="form-completed-table-bottom-page-no" value="1" style="width: 60px;">
+<label class="text-nowrap">. Show </label>
+<input class="form-control form-control-sm" type="text" id="form-completed-table-bottom-page-size" name="completed.pageSize" value="3" style="width: 60px;">
+<label class="text-nowrap">items in a page.</label>
+<button class="btn btn-outline-secondary btn-sm" type="submit">Go</button>
+</form>
+</div>
+</div>
+</div>
+</ul>
+</div>
+</div>
+</div>
+</div>
+<footer class="footer mt-auto py-2 bg-body-tertiary border-top">
+<div class="container-fluid">
+<div class="d-flex justify-content-between align-items-center small text-body-secondary">
+<span>4.3.0</span> <span>Started: 2023/11/14 22:25:00</span> <span id="footer-uptime" data-start-time="1700000700000">
+</span> <span>u</span>
+</div>
+</div>
+</footer>
+</body>
+</html>
