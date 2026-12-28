@@ -37,6 +37,7 @@ fn pages_of_an_application_with_failures() {
         ),
         ("job-with-skipped-stage", "jobs/job/?id=4"),
         ("stages", "stages/"),
+        ("stage-with-failures", "stages/stage/?id=8&attempt=0&task.eventTimelinePageSize=5"),
         ("executors", "executors/"),
         ("environment", "environment/"),
     ] {
@@ -72,7 +73,7 @@ fn every_script_and_style_that_a_page_names_is_there() {
     for page in [
         "",
         "history/app-rules/jobs/",
-        "history/app-rules/stages/",
+        "history/app-rules/stages/stage/?id=8&attempt=0",
         "history/app-rules/executors/",
         "history/app-rules/environment/",
     ] {

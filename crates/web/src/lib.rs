@@ -15,7 +15,7 @@ mod timeline;
 use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
 use maud::{Markup, html};
-use pages::{environment, executors, home, job, jobs, stages};
+use pages::{environment, executors, home, job, jobs, stage, stages};
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
 pub use request::{Site, Visit};
@@ -137,6 +137,7 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
     match (tab, name) {
         (Tab::Jobs, "job") => job::show(page),
         (Tab::Jobs, "") => jobs::show(page),
+        (Tab::Stages, "stage") => stage::show(page),
         // Pools are only known while an application runs.
         (Tab::Stages, "pool") => {
             let name = page.request.param("poolname").filter(|name| !name.is_empty());

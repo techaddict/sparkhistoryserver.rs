@@ -30,6 +30,7 @@ fn every_address_answers_like_sparks() {
         ("{app}/jobs/job", "301 {app}/jobs/job/"),
         ("{app}/jobs/job/", "400 requirement failed: Missing id parameter"),
         ("{app}/jobs/job/?id=x", "400 For input string: \"x\""),
+        ("{app}/stages/stage/", "400 requirement failed: Missing id parameter"),
         ("{app}/stages/stage/kill/", "405 Method Not Allowed"),
         ("{app}/stages/pool/", "400 Missing poolname parameter"),
         ("{app}/stages/pool/?poolname=default", "400 Unknown pool: default"),
