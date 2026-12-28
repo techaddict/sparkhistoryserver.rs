@@ -20,6 +20,12 @@ start = time.time()
 spark.stop()
 print("stopped after", int(time.time() - start))
 END
+cat > "$work/exit.py" <<'END'
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+spark.range(0, 20, 1, 20).count()
+spark._jvm.System.exit(7)
+END
 program() {
   printf '#!/bin/sh\n%s\n' "$2" > "$work/$1"
   chmod +x "$work/$1"
@@ -29,6 +35,8 @@ program halts 'exec sleep 40'
 # To kill the next one leaves its child, which keeps the pipe open. So does a program that waits for a
 # disk that doesn't answer.
 program stays 'exec 3<&0; sleep 40 <&3 & wait'
+program hangs 'exec sleep 90'
+program busy 'echo "it runs" >&2; exit 3'
 program badtext 'printf "\\377\\n" >&2; echo "after it" >&2; cat > /dev/null; exit 3'
 
 # check NAME MESSAGE [SETTING...]: the driver's log must have MESSAGE.
@@ -62,15 +70,48 @@ check() {
   rm -r "$work/files $name"
 }
 
+# The driver ends without spark.stop(), with the default timeout. Spark's own event log must be whole.
+check_exit() {
+  local out=$work/exit.txt start=$SECONDS problem= status=0
+  mkdir "$work/files" "$work/logs"
+  SPARK_LOCAL_IP=127.0.0.1 SPARK_HOME=$home timeout 60 "$home/bin/spark-submit" --master 'local[2]' \
+    --jars "$jar" --conf spark.plugins=org.apache.spark.fasthistory.FastHistoryPlugin \
+    --conf spark.fasthistory.dir="$work/files" --conf spark.fasthistory.writer="$work/hangs" \
+    --conf spark.eventLog.enabled=true --conf spark.eventLog.dir="$work/logs" \
+    --conf spark.ui.enabled=false "$@" "$work/exit.py" > "$out" 2>&1 || status=$?
+  [ $status = 7 ] || problem="the job ended with $status"
+  grep -qF "is not complete, because it took longer than 15.0 s" "$out" || problem+=" no message"
+  if [ -z "$(find "$work/logs" -type f)" ] || [ -n "$(find "$work/logs" -name '*.inprogress')" ]; then
+    problem+=" the event log is not complete"
+  fi
+  if [ -n "$problem" ]; then
+    echo "FAIL exit $*: $problem, after $((SECONDS - start)) s"
+    failed=1
+  else
+    echo "ok   exit $*"
+  fi
+  rm -r "$work/files" "$work/logs"
+}
+
 for home in "$@"; do
   echo "$home"
   check written "Wrote the history file in"
   check bad-timeout "Wrote the history file in" spark.fasthistory.stopTimeout=soon
+  check zero-timeout "Wrote the history file in" spark.fasthistory.stopTimeout=0
+  check short-timeout "took longer than 0.5 s" spark.fasthistory.stopTimeout=500ms \
+    spark.fasthistory.writer="$work/halts"
   check no-folder "is not a folder" spark.fasthistory.dir=/nope
   check no-program "No history file is written" spark.fasthistory.writer=/nope
   check ends "History file: no room" spark.fasthistory.writer="$work/ends"
   check bad-text "History file: after it" spark.fasthistory.writer="$work/badtext"
+  # As when another thread starts a process while the program is written.
+  while :; do sleep 0.9 3>> "$work/busy"; sleep 0.1; done 2> /dev/null &
+  check busy "History file: it runs" spark.fasthistory.writer="$work/busy"
+  kill $!
+  wait $! 2> /dev/null || true
   check halts "is not complete" spark.fasthistory.writer="$work/halts"
   check stays "is not complete" spark.fasthistory.writer="$work/stays"
+  check_exit
+  check_exit --conf spark.fasthistory.stopTimeout=60s
 done
 exit $failed

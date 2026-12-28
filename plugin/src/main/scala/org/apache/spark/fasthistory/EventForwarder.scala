@@ -7,12 +7,13 @@ import java.util.concurrent.{ArrayBlockingQueue, TimeUnit}
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.CommonConfigurationKeysPublic.{SERVICE_SHUTDOWN_TIMEOUT, SERVICE_SHUTDOWN_TIMEOUT_DEFAULT}
 
 import org.apache.spark.{SparkContext, SparkFirehoseListener}
 import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.{EVENT_LOG_COMPRESS, EVENT_LOG_ENABLE_ROLLING}
 import org.apache.spark.scheduler.{EventLoggingListener, SparkListenerApplicationEnd, SparkListenerBus, SparkListenerEvent}
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{ShutdownHookManager, Utils}
 
 /**
  * Passes each event on to Spark's own listener for event logs. So the events have the same form,
@@ -24,12 +25,18 @@ import org.apache.spark.util.Utils
 private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehoseListener with Logging {
   import EventForwarder._
 
-  private val timeout =
-    try sc.conf.getTimeAsSeconds(FastHistory.StopTimeout, DefaultTimeout) catch {
-      case error: IllegalArgumentException =>
-        logWarning(s"${FastHistory.StopTimeout} is not a time, so it is $DefaultTimeout.", error)
-        Utils.timeStringAsSeconds(DefaultTimeout)
+  /** In milliseconds. */
+  private val timeout = {
+    val text = sc.conf.get(FastHistory.StopTimeout, s"${DefaultSeconds}s").trim
+    val time =
+      try Utils.timeStringAsMs(if (text.forall(_.isDigit)) s"${text}s" else text) catch {
+        case _: IllegalArgumentException => 0
+      }
+    if (time > 0) time else {
+      logWarning(s"${FastHistory.StopTimeout} is '$text' and not a time such as 10s, so it is ${DefaultSeconds}s.")
+      TimeUnit.SECONDS.toMillis(DefaultSeconds)
     }
+  }
 
   /** Events for our thread, and `None` after the last. When it is full, Spark's queue fills up. */
   private val events = new ArrayBlockingQueue[Option[SparkListenerEvent]](1000)
@@ -50,6 +57,7 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
       case _: Throwable => // `stop` has told
     } finally {
       over = true
+      events.clear() // they can be large, and the application can go on for long
       process.filter(_.isAlive).foreach(_.kill())
     }
   }
@@ -67,8 +75,14 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
       if (event.isInstanceOf[SparkListenerApplicationEnd]) ended = true
     } catch {
       case error: Throwable =>
-        logWarning("The history file is not complete.", error)
-        giveUp()
+        // The first of all, as memory can also be missing for the rest.
+        over = true
+        try {
+          giveUp()
+          logWarning("The history file is not complete.", error)
+        } catch {
+          case _: Throwable => // the application matters more than this message
+        }
     } finally {
       passing = false
     }
@@ -140,7 +154,8 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
   /** Waits for the end of the history file, but in all not longer than the timeout. */
   def stop(): Unit = {
     val start = System.nanoTime()
-    def left: Long = TimeUnit.SECONDS.toNanos(timeout) - (System.nanoTime() - start)
+    val limit = if (ShutdownHookManager.inShutdown()) math.min(timeout, shutdownLimit) else timeout
+    def left: Long = TimeUnit.MILLISECONDS.toNanos(limit) - (System.nanoTime() - start)
     // An interrupted thread can't wait, and the rest of the file would be missing.
     var interrupted = Thread.interrupted()
     try {
@@ -152,7 +167,7 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
       case _: InterruptedException => interrupted = true
     } finally {
       if (started && !over) {
-        val reason = if (interrupted) "the wait was interrupted" else s"it took longer than $timeout s"
+        val reason = if (interrupted) "the wait was interrupted" else s"it took longer than ${limit / 1000.0} s"
         process match {
           case Some(writer) if writer.hasAll =>
             // It can still end well without us.
@@ -166,6 +181,15 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
       if (interrupted) Thread.currentThread().interrupt()
     }
   }
+
+  /**
+   * When the driver ends without `spark.stop()`, Spark stops in a hook that Hadoop interrupts after
+   * some time. Then the rest of `stop` would be missing, such as the end of Spark's own event log.
+   */
+  private def shutdownLimit: Long =
+    // Hadoop doesn't read the settings of the application for this.
+    new Configuration().getTimeDuration(
+      SERVICE_SHUTDOWN_TIMEOUT, SERVICE_SHUTDOWN_TIMEOUT_DEFAULT, TimeUnit.SECONDS) * 1000 / 2
 
   /** Waits until Spark's thread has passed on the last event. */
   private def waitForEvents(left: => Long): Boolean = {
@@ -191,7 +215,7 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
 }
 
 private object EventForwarder {
-  private val DefaultTimeout = "60s"
+  private val DefaultSeconds = 15L
   private val PollMillis = 10L
 
   /** Calls the method of a listener that belongs to an event. */

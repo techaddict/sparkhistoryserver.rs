@@ -80,12 +80,31 @@ private object WriterProcess {
       val command = Seq(program.toString, folder.toString) ++ settings
       val builder = new ProcessBuilder(command.asJava)
       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
-      new WriterProcess(builder.start(), folder)
+      new WriterProcess(startWithRetries(builder), folder)
+    } catch {
+      case error: IOException if own.isEmpty =>
+        throw new IOException(s"could not start $program. If programs can't run in this folder, set " +
+          s"java.io.tmpdir to another, or ${FastHistory.Writer} to the path of the program", error)
     } finally {
       // A running program doesn't need its file.
       if (own.isEmpty) program.toFile.delete()
     }
   }
+
+  /**
+   * When another thread of the driver starts a process while we write our file, that process has the
+   * file open for a moment, and Linux doesn't run a file that is open for writing.
+   */
+  private def startWithRetries(builder: ProcessBuilder, left: Int = 40): Process =
+    try builder.start() catch {
+      case error: IOException if left > 0 && isBusy(error) =>
+        Thread.sleep(50)
+        startWithRetries(builder, left - 1)
+    }
+
+  /** Java has the number of the error only in its text, in one form or the other. */
+  private def isBusy(error: IOException): Boolean =
+    String.valueOf(error.getMessage).matches("(?s).*error[=:] ?26\\b.*")
 
   private def unpack(): Path = {
     val system = System.getProperty("os.name").toLowerCase(Locale.ROOT)
