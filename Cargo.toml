@@ -44,3 +44,9 @@ zstd = "0.13"
 
 [profile.release]
 debug = 1
+
+# For the program in the jar of our Spark plugin.
+[profile.plugin]
+inherits = "release"
+debug = false
+strip = true

@@ -1,0 +1,117 @@
+package org.apache.spark.fasthistory
+
+import java.io.{BufferedReader, InputStreamReader, IOException, OutputStream}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.file.{Files, Path, Paths}
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.Locale
+
+import scala.jdk.CollectionConverters._
+import scala.util.control.NonFatal
+
+import org.apache.hadoop.fs.{Path => HPath}
+
+import org.apache.spark.SparkConf
+import org.apache.spark.internal.Logging
+
+/** Our program, which turns events into a history file. */
+private class WriterProcess(process: Process, val folder: Path) extends Logging {
+  val input: OutputStream = process.getOutputStream
+  @volatile private var closed = false
+
+  private val messages = new Thread("fast-history-messages") {
+    override def run(): Unit =
+      try {
+        // Unlike Scala's `Source`, this goes on after bytes that are not UTF-8. The program would
+        // wait if nobody read what it says.
+        new BufferedReader(new InputStreamReader(process.getErrorStream, UTF_8)).lines()
+          .forEach(line => logWarning(s"History file: $line"))
+      } catch {
+        case NonFatal(_) => // the program has ended
+      }
+  }
+  messages.setDaemon(true)
+  messages.start()
+
+  def isAlive: Boolean = process.isAlive
+
+  /** The method of `Process` for this also closes the input, and waits for a thread that is writing to it. */
+  def kill(): Unit = process.toHandle.destroyForcibly()
+
+  /** Whether the program got all that it needs to end well. */
+  def hasAll: Boolean = closed
+
+  /** Waits for the program, which ends after its input does. Returns whether it got it, and all went well. */
+  def finish(dropped: Long): Boolean = {
+    try {
+      input.write(s"""{"Event":"SparkFastHistoryEnd","Dropped Events":$dropped}\n""".getBytes(UTF_8))
+      input.close()
+      closed = true
+    } catch {
+      case _: IOException => // it ended before, and its own message says why
+    }
+    val status = process.waitFor()
+    // The driver can end right after this. Not longer, as another process can have the same output.
+    messages.join(1000)
+    closed && status == 0
+  }
+}
+
+private object WriterProcess {
+  def start(conf: SparkConf, dir: String, name: String): WriterProcess = {
+    val uri = new HPath(dir).toUri
+    require(uri.getScheme == null || uri.getScheme == "file",
+      s"${FastHistory.Dir} is $dir, but only folders on a local or shared disk work so far")
+    val base = Paths.get(uri.getPath)
+    require(Files.isDirectory(base), s"${FastHistory.Dir} is $dir, which is not a folder")
+    val folder = base.resolve(name)
+    for (file <- Seq("app.shs", "index.shs")) {
+      require(!Files.exists(folder.resolve(file)), s"$folder already has a history file")
+    }
+    Files.createDirectories(folder)
+    // As Spark does for event logs, whatever the umask is.
+    Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwxrwx---"))
+    val settings = conf.getAll.collect {
+      case (key, value) if FastHistory.isForProgram(key) => s"$key=$value"
+    }
+    val own = conf.getOption(FastHistory.Writer).map(Paths.get(_))
+    val program = own.getOrElse(unpack())
+    try {
+      val command = Seq(program.toString, folder.toString) ++ settings
+      val builder = new ProcessBuilder(command.asJava)
+      builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+      new WriterProcess(builder.start(), folder)
+    } finally {
+      // A running program doesn't need its file.
+      if (own.isEmpty) program.toFile.delete()
+    }
+  }
+
+  private def unpack(): Path = {
+    val system = System.getProperty("os.name").toLowerCase(Locale.ROOT)
+    val machine = System.getProperty("os.arch") match {
+      case "amd64" => "x86_64"
+      case other => other
+    }
+    val name = s"/fasthistory/shs-writer-$system-$machine"
+    val program = getClass.getResourceAsStream(name)
+    require(program != null,
+      s"the plugin has no program for $system on $machine, so set ${FastHistory.Writer} to one")
+    try {
+      // Only we can change this file, so it is not replaced by a copy with other permissions.
+      val file = Files.createTempFile("shs-writer", "")
+      try {
+        val output = Files.newOutputStream(file)
+        try program.transferTo(output) finally output.close()
+        file.toFile.setExecutable(true)
+        file
+      } catch {
+        case error: IOException =>
+          file.toFile.delete()
+          throw error
+      }
+    } finally {
+      program.close()
+    }
+  }
+}
