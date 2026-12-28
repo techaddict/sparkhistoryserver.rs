@@ -1,7 +1,7 @@
 //! The list of streaming queries, after Spark's `StreamingQueryPage`.
 use crate::app::AppPage;
 use crate::layout::{Needs, app_page, arrow, error_cell, foldable};
-use crate::reports::{finite, queries, reports};
+use crate::reports::{Report, finite, queries, reports};
 use crate::request::Result;
 use crate::table::{Column, Table, or_message, page_number};
 use crate::text::{java_order, long_duration, text};
@@ -27,7 +27,7 @@ pub fn show(page: &AppPage) -> Result<Markup> {
             }
         };
         let target = format!("aggregated-{tag}Queries");
-        let table = html! { ul { (table(page, tag, queries)?) } };
+        let table = html! { ul { (table(page, tag, &queries)?) } };
         let name = format!("collapse-{target}");
         content = html! {
             (content) (foldable(Some(tag), &target, &name, true, heading, table))
@@ -36,18 +36,16 @@ pub fn show(page: &AppPage) -> Result<Markup> {
     Ok(app_page(page, "Streaming Query", Needs::default(), content))
 }
 
-struct Row {
-    query: StreamingQuery,
+struct Row<'a> {
+    query: &'a StreamingQuery,
     duration: i64,
     /// Rows per second that came in and that Spark worked on. Not a number before the first batch.
     rates: [f64; 2],
     last_batch: Option<i64>,
 }
 
-impl Row {
-    fn new(page: &AppPage, query: StreamingQuery) -> Result<Self> {
-        let limit = most(page.request.site.settings.streaming_reports);
-        let reports = reports(page.app, &query, limit)?;
+impl<'a> Row<'a> {
+    fn new(query: &'a StreamingQuery, reports: &[Report]) -> Self {
         let last = reports.last();
         let duration = match last {
             _ if query.active => shs_api::now() - query.start_time,
@@ -64,7 +62,7 @@ impl Row {
             average(&mut reports.iter().map(|report| finite(report.input_rate()))),
             average(&mut reports.iter().map(|report| finite(report.process_rate()))),
         ];
-        Ok(Self { duration, rates, last_batch: last.map(|last| last.batch_id), query })
+        Self { duration, rates, last_batch: last.map(|last| last.batch_id), query }
     }
 }
 
@@ -89,14 +87,15 @@ fn uuid_order(a: &str, b: &str) -> Ordering {
     halves(a).cmp(&halves(b))
 }
 
-fn table(page: &AppPage, tag: &str, queries: Vec<StreamingQuery>) -> Result<Markup> {
+fn table(page: &AppPage, tag: &str, queries: &[StreamingQuery]) -> Result<Markup> {
     let number = page_number(page.request, tag)?;
-    let rows: Result<Vec<_>> = queries.into_iter().map(|query| Row::new(page, query)).collect();
+    let limit = most(page.request.site.settings.streaming_reports);
+    let rows = reports(page.app, queries, limit, |query, reports| Row::new(query, &reports))?;
     let is_active = tag == "active";
     let column = |name, order| Column::<Row>::new(name, "", Some(order));
     let mut columns = vec![
-        column("Name", |a, b| java_order(name(&a.query), name(&b.query))),
-        column("Status", |a, b| status(&a.query).cmp(status(&b.query))),
+        column("Name", |a, b| java_order(name(a.query), name(b.query))),
+        column("Status", |a, b| status(a.query).cmp(status(b.query))),
         column("ID", |a, b| uuid_order(&a.query.id, &b.query.id)),
         column("Run ID", |a, b| a.query.run_id.cmp(&b.query.run_id)),
         column("Start Time", |a, b| a.query.start_time.cmp(&b.query.start_time)),
@@ -120,11 +119,11 @@ fn table(page: &AppPage, tag: &str, queries: Vec<StreamingQuery>) -> Result<Mark
         anchor: tag,
         header_anchor: tag,
     };
-    or_message("execution", table.show(page.request, number, rows?, |row| show_row(page, row)))
+    or_message("execution", table.show(page.request, number, rows, |row| show_row(page, row)))
 }
 
 fn show_row(page: &AppPage, row: &Row) -> Markup {
-    let query = &row.query;
+    let query = row.query;
     let rate = |rate: f64| if rate.is_nan() { "NaN".into() } else { fixed(rate, 2) };
     let link = page.link(&format!("/StreamingQuery/statistics/?id={}", query.run_id));
     html! {

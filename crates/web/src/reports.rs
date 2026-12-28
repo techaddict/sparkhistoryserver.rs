@@ -2,6 +2,7 @@
 //! them.
 use crate::charts::Durations;
 use anyhow::Result;
+use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 use shs_api::app::OpenApp;
 use shs_format::container::{BlockKind, progress_id};
@@ -17,6 +18,7 @@ pub struct Report {
     /// From `timestamp`.
     #[serde(skip)]
     pub time: i64,
+    #[serde(deserialize_with = "whole")]
     pub batch_id: i64,
     pub batch_duration: i64,
     #[serde(deserialize_with = "or_default")]
@@ -73,6 +75,24 @@ fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Spark also takes a whole number as a text, with decimals or as `null`.
+fn whole<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Whole {
+        Number(i64),
+        Decimal(f64),
+        Text(String),
+        Missing(()),
+    }
+    Ok(match Whole::deserialize(deserializer)? {
+        Whole::Number(number) => number,
+        Whole::Decimal(number) => number as i64,
+        Whole::Text(text) => text.trim().parse().map_err(D::Error::custom)?,
+        Whole::Missing(()) => 0,
+    })
+}
+
 /// Rates that are not finite are texts in the log, such as `"NaN"`.
 fn rate<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     #[derive(Deserialize)]
@@ -84,9 +104,14 @@ fn rate<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
     }
     Ok(match Rate::deserialize(deserializer)? {
         Rate::Number(rate) => rate,
-        Rate::Text(text) => text.parse().unwrap_or(f64::NAN),
-        Rate::Missing(()) => 0.0,
+        Rate::Text(text) => text.trim().parse().unwrap_or(f64::NAN),
+        Rate::Missing(()) => f64::NAN,
     })
+}
+
+/// Unlike Rust's sum, this is 0.0 for no rates. As in Spark, it is -0.0 when all of them are.
+fn sum(rates: impl Iterator<Item = f64>) -> f64 {
+    rates.reduce(|a, b| a + b).unwrap_or_default()
 }
 
 impl Report {
@@ -105,11 +130,11 @@ impl Report {
     }
 
     pub fn input_rate(&self) -> f64 {
-        self.sources.iter().map(|source| source.input_rows_per_second).sum::<f64>() + 0.0
+        sum(self.sources.iter().map(|source| source.input_rows_per_second))
     }
 
     pub fn process_rate(&self) -> f64 {
-        self.sources.iter().map(|source| source.processed_rows_per_second).sum::<f64>() + 0.0
+        sum(self.sources.iter().map(|source| source.processed_rows_per_second))
     }
 
     pub fn has_watermark(&self) -> bool {
@@ -135,33 +160,70 @@ pub fn queries(app: &OpenApp) -> Result<Vec<StreamingQuery>> {
     let all: Option<StreamingQueries> = app.reader.message(BlockKind::StreamingQueries, 0, 0)?;
     let mut queries = all.unwrap_or_default().queries;
     queries.retain(|query| !query.dropped && query.start_time >= 0);
+    for query in &mut queries {
+        // Spark reads them as UUIDs.
+        query.id.make_ascii_lowercase();
+        query.run_id.make_ascii_lowercase();
+    }
     queries.sort_by(|a, b| (a.start_time, &a.run_id).cmp(&(b.start_time, &b.run_id)));
     Ok(queries)
 }
 
-/// The newest reports of a query, by time.
-pub fn reports(app: &OpenApp, query: &StreamingQuery, most: usize) -> Result<Vec<Report>> {
-    let mut texts = Vec::new();
-    for block in (0..query.report_blocks).rev() {
-        if texts.len() >= most {
+/// Makes something of the newest reports of each query. Reads the queries together, as they share
+/// blocks, but doesn't keep the reports of all.
+pub fn reports<'a, T>(
+    app: &OpenApp,
+    queries: &'a [StreamingQuery],
+    most: usize,
+    make: impl Fn(&'a StreamingQuery, Vec<Report>) -> T,
+) -> Result<Vec<T>> {
+    let mut texts = vec![Vec::new(); queries.len()];
+    let mut made: Vec<Option<T>> = queries.iter().map(|_| None).collect();
+    let blocks = queries.iter().map(|query| query.report_blocks).max().unwrap_or_default();
+    // First the newest block of each query, then the one before it if that has too few reports.
+    for back in 1..=blocks {
+        let waits = |at: &usize| made[*at].is_none() && back <= queries[*at].report_blocks;
+        let waiting: Vec<_> = (0..queries.len()).filter(waits).collect();
+        if waiting.is_empty() {
             break;
         }
-        let id = progress_id(query.number, block);
+        let id = |at: &usize| progress_id(queries[*at].number, queries[*at].report_blocks - back);
+        let ids: Vec<_> = waiting.iter().map(id).collect();
         app.reader.shared(
             BlockKind::StreamingProgress,
-            &[id],
-            |_, progress: StreamingProgress| {
-                texts.extend(progress.reports.into_iter().rev());
+            &ids,
+            |place, progress: StreamingProgress| {
+                let at = waiting[place];
+                texts[at].extend(progress.reports.into_iter().rev());
+                texts[at].truncate(most);
+                if texts[at].len() == most {
+                    made[at] = Some(make(&queries[at], parse_all(&std::mem::take(&mut texts[at]))));
+                }
                 Ok(())
             },
         )?;
     }
-    texts.truncate(most);
+    let all = queries.iter().zip(made).zip(texts);
+    Ok(all
+        .map(|((query, made), texts)| made.unwrap_or_else(|| make(query, parse_all(&texts))))
+        .collect())
+}
+
+/// From the newest to the oldest text. The reports come by time.
+fn parse_all(texts: &[String]) -> Vec<Report> {
     let mut reports: Vec<_> = texts.iter().rev().filter_map(|text| Report::parse(text)).collect();
-    // Those with the same time come by the text of their batch, as in Spark's keys.
-    let key = |report: &Report| (report.timestamp.clone(), report.batch_id.to_string());
+    // Those with the same time come by the text of their batch, as in Spark's keys, which have a
+    // `_` after it. The last one with the same key replaces the others.
+    let key = |report: &Report| (report.timestamp.clone(), format!("{}_", report.batch_id));
     reports.sort_by_cached_key(key);
-    Ok(reports)
+    reports.dedup_by(|next, kept| {
+        let same = (&next.timestamp, next.batch_id) == (&kept.timestamp, kept.batch_id);
+        if same {
+            std::mem::swap(next, kept);
+        }
+        same
+    });
+    reports
 }
 
 #[cfg(test)]
@@ -181,5 +243,15 @@ mod tests {
         assert!(report.process_rate().is_nan() && !report.has_watermark());
         assert!(Report::parse(r#"{"timestamp":"now"}"#).is_none());
         assert!(Report::parse("{}").is_none());
+        for (id, expected) in [("null", 0), ("\"7\"", 7), ("7.9", 7), ("-7.9", -7)] {
+            let json = json.replace("\"batchId\":3", &format!("\"batchId\":{id}"));
+            assert_eq!(Report::parse(&json).unwrap().batch_id, expected, "{id}");
+        }
+        let rate = |rate: &str| {
+            let json = json.replace("Second\":1.5", &format!("Second\":{rate}"));
+            Report::parse(&json).unwrap().input_rate()
+        };
+        assert_eq!(rate("\" 1.5 \""), 3.5);
+        assert!(rate("null").is_nan());
     }
 }

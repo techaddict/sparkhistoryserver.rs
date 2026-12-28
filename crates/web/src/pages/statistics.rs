@@ -11,13 +11,15 @@ use crate::timeline::most;
 use maud::{Markup, PreEscaped, html};
 use shs_format::proto::StreamingQuery;
 use shs_replay::scala_order::mutable_map_order;
+use std::slice;
 
 pub fn show(page: &AppPage) -> Result<Markup> {
     let id = page.request.required("id")?;
     let query = queries(page.app)?.into_iter().find(|query| query.run_id == id);
     let query = query.ok_or_else(|| bad(format!("Failed to find streaming query {id}")))?;
     let limit = most(page.request.site.settings.streaming_reports);
-    let reports = reports(page.app, &query, limit)?;
+    let reports =
+        reports(page.app, slice::from_ref(&query), limit, |_, reports| reports)?.remove(0);
     let root = page.request.root;
     let content = html! {
         (script(root, "d3.min.js"))
@@ -53,9 +55,13 @@ fn facts(page: &AppPage, query: &StreamingQuery, reports: &[Report]) -> Markup {
 }
 
 /// The data for tooltips, which other scripts look up by the names of these variables.
-fn tooltips(page: &AppPage, reports: &[Report], durations: &[(i64, Durations)]) -> Markup {
+fn tooltips(
+    page: &AppPage,
+    reports: &[Report],
+    durations: &[(i64, Durations)],
+    labels: &[&str],
+) -> Markup {
     let clock = |time: i64| page.request.site.clock.time(time);
-    let labels = labels(durations);
     let values = durations.iter().map(|(time, durations)| {
         let values: Vec<_> =
             labels.iter().map(|label| format!("\"{}\"", value(durations, label))).collect();
@@ -131,7 +137,8 @@ fn show_lines(charts: &mut Charts, lines: &[Line]) -> Markup {
 fn charts(page: &AppPage, reports: &[Report]) -> Markup {
     let durations: Vec<_> =
         reports.iter().map(|report| (report.time, report.duration_ms.clone())).collect();
-    let tooltips = tooltips(page, reports, &durations);
+    let labels = labels(&durations);
+    let tooltips = tooltips(page, reports, &durations, &labels);
     let (Some(first), Some(last)) = (reports.first(), reports.last()) else {
         // Spark writes the script all the same.
         let mut charts = Charts::new(page.request, (0, 0));
@@ -158,7 +165,7 @@ fn charts(page: &AppPage, reports: &[Report]) -> Markup {
                 tr {
                     (heading("Operation Duration ", operations, "auto"))
                     td.duration-area-stack colspan="2" {
-                        (charts.draw_areas("duration-area-stack", &durations))
+                        (charts.draw_areas("duration-area-stack", &durations, &labels))
                     }
                 }
                 @if last.has_watermark() {
@@ -178,9 +185,12 @@ fn charts(page: &AppPage, reports: &[Report]) -> Markup {
     html! { (tooltips) (table) (charts.script()) }
 }
 
-/// Java has a number that is none as the highest.
+/// Java has a number that is none as the highest. Rust does so only when its sign is positive.
 fn highest(values: impl Iterator<Item = f64>) -> f64 {
-    values.max_by(f64::total_cmp).unwrap_or_default()
+    values
+        .map(|value| if value.is_nan() { f64::NAN } else { value })
+        .max_by(f64::total_cmp)
+        .unwrap_or_default()
 }
 
 fn main_lines(reports: &[Report]) -> [Line<'static>; 4] {

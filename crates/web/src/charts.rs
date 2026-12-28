@@ -1,13 +1,17 @@
 //! The charts of a streaming query, after Spark's `GraphUIData` and `JsCollector`: elements that
 //! are empty at first, and a script that draws into them.
 use crate::request::Request;
-use crate::text::{double, escape_js};
+use crate::text::{double, escape_js, java_order};
 use maud::{Markup, PreEscaped, html};
 use shs_replay::scala_order::mutable_map_order;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Of one batch, in milliseconds by what they were for.
 pub type Durations = BTreeMap<String, i64>;
+
+/// More names in the reports of a query are left out, as each batch has a value for each name. Spark
+/// shows them all.
+const MOST_LABELS: usize = 1000;
 
 /// Collects the script while the page is written.
 pub struct Charts<'a> {
@@ -78,17 +82,23 @@ impl<'a> Charts<'a> {
     }
 
     /// The parts of each batch on top of each other.
-    pub fn draw_areas(&mut self, name: &str, batches: &[(i64, Durations)]) -> Markup {
-        let labels = labels(batches);
+    pub fn draw_areas(
+        &mut self,
+        name: &str,
+        batches: &[(i64, Durations)],
+        labels: &[&str],
+    ) -> Markup {
+        // Without this, a name with `<!--<script>` would hide the rest of the page.
+        let escape = |label: &&str| escape_js(label).replace('<', "\\u003C");
         let rows = batches.iter().map(|(time, durations)| {
             let parts = labels
                 .iter()
-                .map(|label| format!("\"{}\": \"{}\"", escape_js(label), value(durations, label)));
+                .map(|label| format!("\"{}\": \"{}\"", escape(label), value(durations, label)));
             let parts: Vec<_> = parts.collect();
             format!("{{x: \"{}\", {}}}", self.request.site.clock.time(*time), parts.join(","))
         });
         let rows: Vec<_> = rows.collect();
-        let names: Vec<_> = labels.iter().map(|label| escape_js(label)).collect();
+        let names: Vec<_> = labels.iter().map(escape).collect();
         let rows = self.variable(&format!("[{}]", rows.join(",")));
         let names = self.variable(&format!("[\"{}\"]", names.join("\",\"")));
         self.import("structured-streaming-page", "drawAreaStack");
@@ -111,8 +121,13 @@ impl<'a> Charts<'a> {
 }
 
 /// What any of the batches spent time on.
-pub fn labels(batches: &[(i64, Durations)]) -> BTreeSet<&str> {
-    batches.iter().flat_map(|(_, durations)| durations.keys().map(String::as_str)).collect()
+pub fn labels(batches: &[(i64, Durations)]) -> Vec<&str> {
+    let names = batches.iter().flat_map(|(_, durations)| durations.keys().map(String::as_str));
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable_by(|a, b| java_order(a, b));
+    names.dedup();
+    names.truncate(MOST_LABELS);
+    names
 }
 
 /// As Spark's scripts want it. A batch does not always do everything.

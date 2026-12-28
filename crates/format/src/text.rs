@@ -20,7 +20,7 @@ pub fn fixed(value: f64, decimals: usize) -> String {
         }
     }
     let part = digits.split_off(digits.len() - decimals);
-    let sign = if value < 0.0 { "-" } else { "" };
+    let sign = if value.is_sign_negative() { "-" } else { "" };
     let text = |digits: Vec<u8>| String::from_utf8(digits).unwrap_or_default();
     match decimals {
         0 => format!("{sign}{}", text(digits)),
