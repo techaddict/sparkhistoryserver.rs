@@ -2,6 +2,7 @@
 pub mod environment;
 pub mod executors;
 pub mod home;
+pub mod job;
 pub mod jobs;
 pub mod stage_table;
 pub mod stages;

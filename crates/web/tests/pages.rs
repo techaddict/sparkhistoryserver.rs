@@ -35,6 +35,7 @@ fn pages_of_an_application_with_failures() {
             "jobs-sorted",
             "jobs/?completedJob.sort=Duration&completedJob.pageSize=2&completedJob.page=2&failedJob.desc=x",
         ),
+        ("job-with-skipped-stage", "jobs/job/?id=4"),
         ("stages", "stages/"),
         ("executors", "executors/"),
         ("environment", "environment/"),
@@ -44,8 +45,9 @@ fn pages_of_an_application_with_failures() {
 }
 
 #[test]
-fn descriptions_with_markup() {
+fn graphs_and_descriptions_with_markup() {
     let (site, _store) = site("web/tests/pages/logs", "spark.ui.dagGraph.retainedRootRDDs 2");
+    check(&site, "graphs", "/history/local-dag2/jobs/job/?id=1");
     check(&site, "descriptions", "/history/local-dag2/jobs/");
 }
 

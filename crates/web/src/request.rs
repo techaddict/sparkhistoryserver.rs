@@ -79,6 +79,13 @@ impl<'a> Request<'a> {
         self.params.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
+    /// A parameter that must be there.
+    pub fn required(&self, name: &str) -> Result<&str> {
+        self.param(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| bad(format!("requirement failed: Missing {name} parameter")))
+    }
+
     pub fn number(&self, name: &str, default: i32) -> Result<i32> {
         self.param(name).map_or(Ok(default), number)
     }

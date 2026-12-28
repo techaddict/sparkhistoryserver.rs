@@ -33,6 +33,20 @@ pub const JOBS: Kind = Kind {
     ],
 };
 
+pub const STAGES: Kind = Kind {
+    name: "job-timeline",
+    function: "drawJobTimeline",
+    group: "stages",
+    title: "Stages",
+    help: "Shows when stages started and ended and when executors joined or left. Drag to scroll.
+       Click Enable Zooming and use mouse wheel to zoom in/out.",
+    legend: [
+        ("completed-stage-legend", "Completed"),
+        ("failed-stage-legend", "Failed"),
+        ("active-stage-legend", "Active"),
+    ],
+};
+
 /// A job or a stage.
 pub struct Event {
     /// As in `Job 3`.

@@ -1,6 +1,6 @@
 //! Tables with pages that the server sorts, after Spark's `PagedTable`.
 use crate::layout::tooltip_span;
-use crate::request::{Problem, Request, Result, bad, decode, decode_once};
+use crate::request::{Problem, Request, Result, bad, decode, decode_once, number};
 use crate::text::{encode_url, text};
 use maud::{Markup, PreEscaped, html};
 use shs_replay::scala_order::mutable_map_order;
@@ -252,4 +252,8 @@ pub fn or_message(kind: &str, table: Result<Markup>) -> Result<Markup> {
             pre { "java.lang." (class) ": " (text(&message)) }
         }
     })
+}
+
+pub fn required_number(request: &Request, name: &str) -> Result<i32> {
+    number(request.required(name)?)
 }
