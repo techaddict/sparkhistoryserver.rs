@@ -96,3 +96,87 @@ fn a_reader_keeps_no_file_open() {
     });
     assert_eq!(open.collect::<Vec<_>>(), Vec::<std::path::PathBuf>::new());
 }
+
+#[test]
+fn a_new_writer_does_not_mix_with_what_an_old_one_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let start = |text: &[u8]| {
+        let mut writer = Writer::create(dir.path()).unwrap();
+        writer.add(BlockKind::Tasks, 1, 0, text).unwrap();
+        writer
+    };
+    let mut old = start(b"old");
+    old.save().unwrap().finish().unwrap();
+    drop(old);
+    let reader = Reader::open(dir.path()).unwrap();
+
+    let mut new = start(b"new");
+    let mut save = new.save().unwrap();
+    assert!(Reader::open(dir.path()).is_err());
+    save.add(BlockKind::App, 0, 0, b"running").unwrap();
+    save.finish().unwrap();
+    let read = |reader: &Reader| reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap();
+    assert_eq!(read(&reader), b"old");
+    assert_eq!(read(&Reader::open(dir.path()).unwrap()), b"new");
+}
+
+#[test]
+fn only_the_owner_and_group_can_read_the_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |name| fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.save().unwrap().finish().unwrap();
+    assert_eq!((mode("app.shs.tmp"), mode("index.shs")), (0o660, 0o660));
+    writer.finish().unwrap();
+    assert_eq!(mode("app.shs"), 0o660);
+}
+
+#[test]
+fn what_was_saved_can_be_read_while_the_writer_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |reader: &Reader, stage| reader.read(BlockKind::Tasks, stage, 0).unwrap();
+    let app = |reader: &Reader| reader.read(BlockKind::App, 0, 0).unwrap().unwrap();
+    let save = |writer: &mut Writer, text: &[u8]| {
+        let mut save = writer.save().unwrap();
+        assert_eq!(save.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"stage 1");
+        save.add(BlockKind::App, 0, 0, text).unwrap();
+        assert_eq!(save.read(BlockKind::App, 0, 0).unwrap().unwrap(), text);
+        save.finish().unwrap();
+        Reader::open(dir.path()).unwrap()
+    };
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+    let first = save(&mut writer, b"running");
+    writer.add(BlockKind::Tasks, 2, 0, b"stage 2").unwrap();
+    let second = save(&mut writer, b"still running");
+    writer.add(BlockKind::App, 0, 0, b"done").unwrap();
+    writer.finish().unwrap();
+
+    // Those who opened it before still see the same.
+    assert_eq!((app(&first), read(&first, 2)), (b"running".to_vec(), None));
+    assert_eq!(app(&second), b"still running");
+    for reader in [&first, &second, &Reader::open(dir.path()).unwrap()] {
+        assert_eq!(read(reader, 1).unwrap(), b"stage 1");
+    }
+    assert_eq!(app(&Reader::open(dir.path()).unwrap()), b"done");
+    let names = fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name());
+    assert_eq!(names.collect::<Vec<_>>(), ["app.shs"]);
+}
+
+#[test]
+fn what_was_saved_stays_when_the_writer_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+    writer.save().unwrap().finish().unwrap();
+    drop(writer.save().unwrap()); // one that failed
+    drop(writer);
+    let reader = Reader::open(dir.path()).unwrap();
+    assert_eq!(reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"stage 1");
+
+    let part = fs::OpenOptions::new().write(true).open(dir.path().join("app.shs.tmp")).unwrap();
+    part.set_len(8).unwrap();
+    let error = Reader::open(dir.path()).err().unwrap().to_string();
+    assert!(error.contains("damaged index"), "{error}");
+}
