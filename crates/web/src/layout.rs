@@ -14,7 +14,7 @@ pub struct Needs {
     pub timeline: bool,
 }
 
-fn style(root: &str, file: &str) -> Markup {
+pub fn style(root: &str, file: &str) -> Markup {
     html! { link rel="stylesheet" href={ (root) "/static/" (file) } type="text/css"; }
 }
 
@@ -237,12 +237,29 @@ pub fn fact(name: &str, value: Markup) -> Markup {
 
 /// A heading that folds the table below it.
 pub fn folding(id: Option<&str>, target: &str, name: &str, title: Markup, table: Markup) -> Markup {
+    let heading = html! { h4 { (arrow(true)) " " a { (title) } } };
+    foldable(id, target, name, true, heading, table)
+}
+
+pub fn arrow(open: bool) -> Markup {
+    html! { span.collapse-table-arrow.(if open { "arrow-open" } else { "arrow-closed" }) {} }
+}
+
+/// Any heading that folds what is below it, which can be folded away at the start.
+pub fn foldable(
+    id: Option<&str>,
+    target: &str,
+    name: &str,
+    open: bool,
+    heading: Markup,
+    content: Markup,
+) -> Markup {
     html! {
         span.collapse-table id=[id] data-bs-toggle="collapse" data-bs-target={ "#" (target) }
-            aria-expanded="true" aria-controls=(target) data-collapse-name=(name) {
-            h4 { span."collapse-table-arrow arrow-open" {} " " a { (title) } }
+            aria-expanded=(open) aria-controls=(target) data-collapse-name=(name) {
+            (heading)
         }
-        ."collapsible-table collapse show" id=(target) { (table) }
+        ."collapsible-table collapse".show[open] id=(target) { (content) }
     }
 }
 

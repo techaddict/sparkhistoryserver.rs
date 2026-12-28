@@ -6,6 +6,7 @@ use shs_replay::limits::Limits;
 use shs_web::settings::Settings;
 use shs_web::text::Clock;
 use shs_web::{Answer, Site, Visit};
+use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -37,4 +38,25 @@ pub fn get_below(site: &Site, root: &str, address: &str) -> String {
         }
         Answer::Error { status, message } => format!("{status} {message}"),
     }
+}
+
+/// Compares a page with a saved one. `tools/compare_pages.py` found the saved ones equal to those of
+/// Spark's history server. After a change, compare again, and then save the new pages with
+/// `SAVE_PAGES=1 cargo test -p shs-web`.
+pub fn check(site: &Site, name: &str, address: &str) {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/pages/{name}.html"));
+    let page = get(site, address);
+    assert!(page.starts_with("<!DOCTYPE html>"), "{address}: {page}");
+    // One tag per line, so that `git diff` shows what changed.
+    let page = page.replace("><", ">\n<");
+    if std::env::var_os("SAVE_PAGES").is_some() {
+        fs::write(&file, &page).unwrap();
+    }
+    let saved = fs::read_to_string(&file).unwrap_or_default();
+    if let Some((at, (ours, saved))) =
+        page.lines().zip(saved.lines()).enumerate().find(|(_, (ours, saved))| ours != saved)
+    {
+        panic!("{name}.html, line {}:\n{ours}\ninstead of\n{saved}", at + 1);
+    }
+    assert_eq!(page.len(), saved.len(), "{name}.html");
 }

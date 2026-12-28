@@ -41,23 +41,28 @@ pub fn one(app: &OpenApp, id: &str, query: &Query) -> Reply {
     let execution = executions(app)?.into_iter().find(|execution| execution.id == id);
     let unknown = || not_found(format!("unknown query execution id: {id}"));
     let execution = execution.ok_or_else(unknown)?;
-    let mut found = None;
-    app.reader.shared(BlockKind::SqlDetail, &[id], |_, detail: SqlDetail| {
-        found = Some(detail);
-        Ok(())
-    })?;
     // Spark takes any missing entry for a missing application.
-    let detail = found.filter(|detail| detail.has_graph);
+    let detail = detail(app, id)?.filter(|detail| detail.has_graph);
     let detail = detail.ok_or_else(|| no_such_app(&app.info.id, app.attempt()))?;
     json(&View::new(&execution, detail, &task_times(app)?, query))
 }
 
 /// By ID.
-fn executions(app: &OpenApp) -> Result<Vec<SqlExecution>> {
+pub fn executions(app: &OpenApp) -> Result<Vec<SqlExecution>> {
     let all: Option<SqlExecutions> = app.reader.message(BlockKind::SqlExecutions, 0, 0)?;
     let mut executions = all.unwrap_or_default().executions;
     executions.retain(|execution| !execution.dropped);
     Ok(executions)
+}
+
+/// The parts of a query that only its own page needs.
+pub fn detail(app: &OpenApp, id: i64) -> Result<Option<SqlDetail>> {
+    let mut found = None;
+    app.reader.shared(BlockKind::SqlDetail, &[id], |_, detail: SqlDetail| {
+        found = Some(detail);
+        Ok(())
+    })?;
+    Ok(found)
 }
 
 /// Of all attempts together.
@@ -76,7 +81,7 @@ fn task_time(execution: &SqlExecution, times: &TaskTimes) -> i64 {
     }
 }
 
-fn status(execution: &SqlExecution) -> &'static str {
+pub fn status(execution: &SqlExecution) -> &'static str {
     match &execution.error_message {
         Some(error) if error.is_empty() => COMPLETED,
         Some(_) => FAILED,

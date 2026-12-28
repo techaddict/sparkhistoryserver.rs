@@ -1,30 +1,8 @@
-//! Compares pages with saved ones. `tools/compare_pages.py` found the saved ones equal to those of
-//! Spark's history server. After a change, compare again, and then save the new pages with
-//! `SAVE_PAGES=1 cargo test -p shs-web --test pages`.
+//! The pages about jobs, stages, storage, executors and settings.
 mod common;
 
-use common::{get, site};
-use shs_web::Site;
+use common::{check, get, site};
 use std::fs;
-use std::path::Path;
-
-fn check(site: &Site, name: &str, address: &str) {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/pages/{name}.html"));
-    let page = get(site, address);
-    assert!(page.starts_with("<!DOCTYPE html>"), "{address}: {page}");
-    // One tag per line, so that `git diff` shows what changed.
-    let page = page.replace("><", ">\n<");
-    if std::env::var_os("SAVE_PAGES").is_some() {
-        fs::write(&file, &page).unwrap();
-    }
-    let saved = fs::read_to_string(&file).unwrap_or_default();
-    if let Some((at, (ours, saved))) =
-        page.lines().zip(saved.lines()).enumerate().find(|(_, (ours, saved))| ours != saved)
-    {
-        panic!("{name}.html, line {}:\n{ours}\ninstead of\n{saved}", at + 1);
-    }
-    assert_eq!(page.len(), saved.len(), "{name}.html");
-}
 
 #[test]
 fn pages_of_an_application_with_failures() {

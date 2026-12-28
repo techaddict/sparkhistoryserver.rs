@@ -12,13 +12,19 @@ use shs_format::text::short_duration;
 use std::collections::HashMap;
 
 /// A job with its last stage, which gives it a name.
-struct Row<'a> {
-    job: &'a JobData,
+pub struct Row<'a> {
+    pub job: &'a JobData,
     stage: Option<&'a StageData>,
 }
 
-impl Row<'_> {
-    fn stage_name(&self) -> &str {
+impl<'a> Row<'a> {
+    /// `stages` are the first attempts by ID.
+    pub fn new(job: &'a JobData, stages: &HashMap<i32, &'a StageData>) -> Self {
+        let last = job.stage_ids.iter().max();
+        Self { job, stage: last.and_then(|id| stages.get(id)).copied() }
+    }
+
+    pub fn stage_name(&self) -> &str {
         self.stage.map_or("", |stage| &stage.name)
     }
 
@@ -26,13 +32,17 @@ impl Row<'_> {
         self.stage.and_then(|stage| stage.description.as_deref()).unwrap_or(&self.job.name)
     }
 
-    fn description(&self) -> &str {
+    pub fn description(&self) -> &str {
         self.job.description.as_deref().unwrap_or_else(|| self.stage_description())
     }
 
     fn duration(&self) -> i64 {
         duration(self.job).unwrap_or(-1)
     }
+}
+
+pub fn first_attempts(stages: &[StageData]) -> HashMap<i32, &StageData> {
+    stages.iter().filter(|stage| stage.attempt_id == 0).map(|s| (s.stage_id, s)).collect()
 }
 
 pub fn duration(job: &JobData) -> Option<i64> {
@@ -44,12 +54,10 @@ pub fn show(page: &AppPage) -> Result<Markup> {
     let mut jobs = app.jobs()?;
     jobs.reverse();
     let stages = app.stages()?;
-    let first_attempts: HashMap<i32, &StageData> =
-        stages.iter().filter(|stage| stage.attempt_id == 0).map(|s| (s.stage_id, s)).collect();
+    let first_attempts = first_attempts(&stages);
     let rows = |status: fn(&str) -> bool| -> Vec<Row> {
         let jobs = jobs.iter().filter(|job| status(&job.status));
-        let last_stage = |job: &JobData| first_attempts.get(job.stage_ids.iter().max()?).copied();
-        jobs.map(|job| Row { job, stage: last_stage(job) }).collect()
+        jobs.map(|job| Row::new(job, &first_attempts)).collect()
     };
     let active = rows(|status| status != "SUCCEEDED" && status != "FAILED");
     let completed = rows(|status| status == "SUCCEEDED");
@@ -180,10 +188,6 @@ fn table(page: &AppPage, id: &str, tag: &str, number: i32, rows: Vec<Row>) -> Re
 
 fn show_row(page: &AppPage, row: &Row) -> Markup {
     let job = row.job;
-    let ended = |count: i32, what: &str| match count {
-        1.. => format!(" ({count} {what})"),
-        _ => String::new(),
-    };
     html! {
         tr id={ "job-" (job.job_id) } {
             td { (job.job_id) @if let Some(group) = &job.job_group { " (" (text(group)) ")" } }
@@ -195,23 +199,36 @@ fn show_row(page: &AppPage, row: &Row) -> Markup {
             }
             td { (submitted(page, job.submission_time)) }
             td { (formatted_duration(job)) }
-            td.stage-progress-cell {
-                (job.num_completed_stages) "/"
-                (job.stage_ids.len() as i64 - i64::from(job.num_skipped_stages))
-                (ended(job.num_failed_stages, "failed"))
-                (ended(job.num_skipped_stages, "skipped"))
-            }
+            td.stage-progress-cell { (stages(job)) }
             td.progress-cell {
-                (progress_bar(&Progress {
-                    started: job.num_active_tasks,
-                    completed: job.num_completed_indices,
-                    failed: job.num_failed_tasks,
-                    skipped: job.num_skipped_tasks,
-                    killed: &job.killed_tasks_summary,
-                    total: job.num_tasks.wrapping_sub(job.num_skipped_tasks),
-                }))
+                (tasks(job))
             }
         }
+    }
+}
+
+pub fn tasks(job: &JobData) -> Markup {
+    progress_bar(&Progress {
+        started: job.num_active_tasks,
+        completed: job.num_completed_indices,
+        failed: job.num_failed_tasks,
+        skipped: job.num_skipped_tasks,
+        killed: &job.killed_tasks_summary,
+        total: job.num_tasks.wrapping_sub(job.num_skipped_tasks),
+    })
+}
+
+/// How many of its stages are done.
+pub fn stages(job: &JobData) -> Markup {
+    let ended = |count: i32, what: &str| match count {
+        1.. => format!(" ({count} {what})"),
+        _ => String::new(),
+    };
+    html! {
+        (job.num_completed_stages) "/"
+        (job.stage_ids.len() as i64 - i64::from(job.num_skipped_stages))
+        (ended(job.num_failed_stages, "failed"))
+        (ended(job.num_skipped_stages, "skipped"))
     }
 }
 

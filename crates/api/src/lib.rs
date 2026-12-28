@@ -10,7 +10,7 @@ mod quantiles;
 mod query;
 pub mod response;
 pub mod settings;
-mod sql;
+pub mod sql;
 mod stages;
 pub mod tasks;
 

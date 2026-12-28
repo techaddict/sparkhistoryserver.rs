@@ -1212,6 +1212,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "roxmltree",
+ "serde_json",
  "shs-api",
  "shs-format",
  "shs-replay",

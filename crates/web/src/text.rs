@@ -31,6 +31,11 @@ pub fn escape_js(text: &str) -> String {
     escape_code(text, "\"'\\/")
 }
 
+/// `StringEscapeUtils.escapeJson`.
+pub fn escape_json(text: &str) -> String {
+    escape_code(text, "\"\\/")
+}
+
 /// `StringEscapeUtils.escapeJava`, for the graphs.
 pub fn escape_java(text: &str) -> String {
     escape_code(text, "\"\\")
