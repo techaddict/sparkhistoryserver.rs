@@ -59,6 +59,12 @@ impl<K: Clone + Eq + Hash + Ord> Kept<K> {
         self.entries.contains_key(key)
     }
 
+    /// Call when nothing is left of an entry.
+    pub fn forget(&mut self, key: &K) {
+        self.dropped.remove(key);
+        self.started_over.remove(key);
+    }
+
     /// Drops up to `count` entries, the lowest age first, then the lowest key.
     pub fn drop_oldest(&mut self, count: usize) -> Vec<K> {
         let oldest = std::iter::from_fn(|| self.droppable.pop_first()).take(count);

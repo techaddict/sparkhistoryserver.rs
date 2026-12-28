@@ -7,6 +7,7 @@ pub mod events;
 pub mod follow;
 pub mod limits;
 pub mod log;
+pub mod memory;
 pub mod metrics;
 pub mod properties;
 pub mod reason;

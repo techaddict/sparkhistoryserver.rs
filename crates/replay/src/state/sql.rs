@@ -1,18 +1,19 @@
 //! SQL queries, after `SQLAppStatusListener` in Spark. A query's metrics come from accumulators,
 //! which are matched with the query's plan by their ID.
+use super::ended::Ended;
 use super::kept::Kept;
 use super::plan::Graph;
 use super::shared::Shared;
+use super::stages::IndexSet;
 use crate::events::*;
 use crate::scala_order::small_set_order;
 use anyhow::Result;
 use prost::Message;
-use shs_format::container::{BlockKind, Writer, pack};
+use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{MetricIds, SqlDetail, SqlExecution, SqlExecutions, SqlJob};
 use shs_format::text;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const RUNNING: &str = "RUNNING";
 const SUCCEEDED: &str = "SUCCEEDED";
@@ -26,7 +27,7 @@ pub struct Sql {
     jobs: HashMap<i32, Vec<i64>>,
     /// The stages of live queries.
     stages: HashMap<i32, Stage>,
-    ended: BTreeMap<i64, SqlExecution>,
+    ended: Ended<i64, SqlExecution>,
     details: Shared,
     kept: Kept<i64>,
     limit: i32,
@@ -34,6 +35,16 @@ pub struct Sql {
 
 /// The type of each metric, by accumulator ID.
 type Types = BTreeMap<i64, String>;
+
+/// Shared by a query and its stages. A copy for a save has the same.
+#[derive(Default, Clone)]
+struct SharedTypes(Arc<Mutex<Types>>);
+
+impl SharedTypes {
+    fn get(&self) -> MutexGuard<'_, Types> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// A Scala map with number keys, or a set if the values are `()`.
 #[derive(Default, Clone)]
@@ -77,7 +88,7 @@ struct Execution {
     /// The plan as it is now. Before the query's first event, there is none.
     graph: Option<Graph>,
     /// Of all metrics that the query ever had. Its stages use them even after it ended.
-    types: Rc<RefCell<Types>>,
+    types: SharedTypes,
     driver_updates: Vec<(i64, i64)>,
     has_metrics: bool,
     saved: bool,
@@ -94,7 +105,7 @@ impl Execution {
 
     fn set_plan(&mut self, graph: Graph) {
         for (id, kind) in graph.types() {
-            let mut types = self.types.borrow_mut();
+            let mut types = self.types.get();
             if types.get(&id).is_none_or(|known| known != kind) {
                 types.insert(id, kind.to_owned());
             }
@@ -121,50 +132,122 @@ struct StageMetrics {
     attempt: i32,
     tasks: usize,
     /// Those of the query that started the stage last.
-    types: Rc<RefCell<Types>>,
-    /// Task index by task ID.
-    indexes: HashMap<i64, usize>,
-    done: HashSet<usize>,
-    /// The value of each task index that has one, for each accumulator. The others count as 0, but
-    /// there is no list of all: a log can name any number of tasks.
-    values: HashMap<i64, HashMap<usize, i64>>,
+    types: SharedTypes,
+    /// Task index by task ID, of tasks whose index is not done.
+    indexes: HashMap<i64, u32>,
+    done: IndexSet,
+    /// The accumulators and values of each task index that is not done and has some.
+    open: HashMap<u32, Vec<(i64, i64)>>,
+    /// The values of those that are done, for each accumulator that a task had. Other tasks count as
+    /// 0, but there is no list of all: a log can name any number of tasks.
+    values: HashMap<i64, Values>,
     /// The highest value of each accumulator, and the task that had it.
     highest: HashMap<i64, (i64, i64)>,
 }
 
+/// How many values `Values` keeps as they are.
+const NEW_VALUES: usize = 4096;
+
+/// Any number of values, in no order.
+#[derive(Default, Clone)]
+struct Values {
+    /// The differences of sorted values, compressed.
+    old: Vec<Arc<Vec<u8>>>,
+    new: Vec<i64>,
+}
+
+impl Values {
+    fn push(&mut self, value: i64) -> Result<()> {
+        self.new.push(value);
+        if self.new.len() == NEW_VALUES {
+            self.new.sort_unstable();
+            let mut last = 0;
+            for value in &mut self.new {
+                (*value, last) = (value.wrapping_sub(last), *value);
+            }
+            let accumulator_ids = std::mem::take(&mut self.new);
+            let mut old = pack(&MetricIds { accumulator_ids })?; // a list of numbers
+            old.shrink_to_fit();
+            self.old.push(Arc::new(old));
+        }
+        Ok(())
+    }
+
+    fn add_to(&self, all: &mut Vec<i64>) -> Result<()> {
+        for old in &self.old {
+            let mut last = 0_i64;
+            all.extend(unpack::<MetricIds>(old)?.accumulator_ids.into_iter().map(|difference| {
+                last = last.wrapping_add(difference);
+                last
+            }));
+        }
+        all.extend(&self.new);
+        Ok(())
+    }
+}
+
 impl StageMetrics {
-    fn new(attempt: i32, tasks: usize, types: Rc<RefCell<Types>>) -> Self {
+    fn new(attempt: i32, tasks: usize, types: SharedTypes) -> Self {
         Self {
             attempt,
             tasks,
             types,
             indexes: HashMap::new(),
-            done: HashSet::new(),
+            done: IndexSet::default(),
+            open: HashMap::new(),
             values: HashMap::new(),
             highest: HashMap::new(),
         }
     }
 
-    /// Stops at the first value that is not a number, as Spark does.
     fn update(
         &mut self,
         task: i64,
-        index: usize,
+        index: u32,
         ended_well: bool,
         updates: &[(i64, Option<i64>)],
-    ) -> Option<()> {
-        if self.done.contains(&index) {
-            return Some(());
+    ) -> Result<()> {
+        if self.done.contains(index) {
+            self.indexes.remove(&task);
+            return Ok(());
         }
-        let types = self.types.borrow();
+        let mut new = Vec::new();
+        let all_good = self.read(task, index, updates, &mut new).is_some();
+        // The last value of each accumulator counts.
+        let mut values = self.open.remove(&index).unwrap_or_default();
+        values.append(&mut new);
+        values.reverse();
+        values.sort_by_key(|(id, _)| *id);
+        values.dedup_by_key(|(id, _)| *id);
+        if all_good && ended_well {
+            self.done.insert(index);
+            self.indexes.remove(&task);
+            for (id, value) in values {
+                self.values.entry(id).or_default().push(value)?;
+            }
+        } else if !values.is_empty() {
+            self.open.insert(index, values);
+        }
+        Ok(())
+    }
+
+    /// Stops at the first value that is not a number, as Spark does.
+    fn read(
+        &mut self,
+        task: i64,
+        index: u32,
+        updates: &[(i64, Option<i64>)],
+        new: &mut Vec<(i64, i64)>,
+    ) -> Option<()> {
+        let types = self.types.get();
         for (id, value) in updates {
             let Some(kind) = types.get(id) else { continue };
             let value = (*value)?;
-            let values = self.values.entry(*id).or_default();
-            if index >= self.tasks {
+            self.values.entry(*id).or_default();
+            if index as usize >= self.tasks {
                 return None;
             }
-            values.insert(index, value);
+            new.push((*id, value));
             if kind != "sum" {
                 let highest = self.highest.entry(*id).or_insert((value, task));
                 if value > highest.0 {
@@ -172,20 +255,17 @@ impl StageMetrics {
                 }
             }
         }
-        if ended_well {
-            self.done.insert(index);
-        }
         Some(())
     }
 }
 
 impl Sql {
-    pub fn new(limit: i32) -> Self {
+    pub fn new(limit: i32, compress: bool) -> Self {
         Self {
             live: BTreeMap::new(),
             jobs: HashMap::new(),
             stages: HashMap::new(),
-            ended: BTreeMap::new(),
+            ended: Ended::new(compress),
             details: Shared::new(BlockKind::SqlDetail),
             kept: Kept::default(),
             limit,
@@ -232,7 +312,7 @@ impl Sql {
     pub fn metrics_added(&mut self, e: SqlMetrics, writer: &mut Writer) -> Result<()> {
         let execution = self.execution(e.id, writer)?;
         let types = e.metrics.into_iter().map(|metric| (metric.id, metric.kind));
-        execution.types.borrow_mut().extend(types);
+        execution.types.get().extend(types);
         Ok(())
     }
 
@@ -247,7 +327,7 @@ impl Sql {
         execution.data.completion_time = Some(e.time);
         execution.data.error_message = e.error;
         self.remove_if_over(e.id, writer)?;
-        self.set_metrics(e.id);
+        self.set_metrics(e.id)?;
         self.forget_metrics(e.id);
         if let Some(execution) = self.live.get_mut(&e.id) {
             execution.ends += 1;
@@ -272,7 +352,7 @@ impl Sql {
         let mut ids = small_set_order(&stages.iter().map(|stage| stage.id).collect::<Vec<_>>());
         ids.retain(|stage| execution.stages.insert(*stage, ()));
         self.link(id, is_new.then_some(e.id), ids);
-        if !types.borrow().is_empty() {
+        if !types.get().is_empty() {
             for info in stages {
                 let metrics = StageMetrics::new(0, info.tasks.max(0) as usize, types.clone());
                 self.stages.entry(info.id).or_default().metrics = Some(metrics);
@@ -298,7 +378,7 @@ impl Sql {
 
     /// A job can start after its query ended. Spark then reads back what it saved, but not all.
     fn reopen(&mut self, id: i64, writer: &mut Writer) -> Result<()> {
-        let Some(mut data) = self.ended.remove(&id) else { return Ok(()) };
+        let Some(mut data) = self.ended.remove(&id)? else { return Ok(()) };
         let mut detail = self.read_detail(id, writer)?;
         let graph = Graph::of(&detail);
         let types = graph.iter().flat_map(Graph::types);
@@ -309,7 +389,7 @@ impl Sql {
         data.error_message = None;
         let mut execution = Execution {
             graph,
-            types: Rc::new(RefCell::new(types)),
+            types: SharedTypes(Arc::new(Mutex::new(types))),
             has_metrics: detail.has_metrics,
             ends: data.jobs.len() + 1,
             detail,
@@ -356,19 +436,19 @@ impl Sql {
 
     pub fn task_started(&mut self, e: &TaskStart) {
         if let Some(stage) = self.stage(e.stage, e.attempt) {
-            stage.indexes.insert(e.info.id, e.info.index as usize);
+            stage.indexes.insert(e.info.id, e.info.index);
         }
     }
 
-    pub fn task_ended(&mut self, e: &TaskEnd) {
+    pub fn task_ended(&mut self, e: &TaskEnd) -> Result<()> {
         let (info, updates) = (&e.info, &e.info.accumulables.updates);
         let ended_well = info.status() == "SUCCESS";
-        self.update(e.stage, e.attempt, info.id, Some(info.index as usize), ended_well, updates);
+        self.update(e.stage, e.attempt, info.id, Some(info.index), ended_well, updates)
     }
 
     /// Values of a task that is still running. Only a driver that runs tasks itself logs them.
-    pub fn task_updated(&mut self, e: &TaskUpdate) {
-        self.update(e.stage, e.attempt, e.task, None, false, &e.accumulables.updates);
+    pub fn task_updated(&mut self, e: &TaskUpdate) -> Result<()> {
+        self.update(e.stage, e.attempt, e.task, None, false, &e.accumulables.updates)
     }
 
     fn update(
@@ -376,34 +456,31 @@ impl Sql {
         stage: i32,
         attempt: i32,
         task: i64,
-        index: Option<usize>,
+        index: Option<u32>,
         ended_well: bool,
         updates: &[(i64, Option<i64>)],
-    ) {
-        let Some(stage) = self.stage(stage, attempt) else { return };
+    ) -> Result<()> {
+        let Some(stage) = self.stage(stage, attempt) else { return Ok(()) };
         if let Some(index) = index {
             stage.indexes.insert(task, index);
         }
-        if let Some(index) = stage.indexes.get(&task).copied() {
-            stage.update(task, index, ended_well, updates);
+        match stage.indexes.get(&task).copied() {
+            Some(index) => stage.update(task, index, ended_well, updates),
+            None => Ok(()),
         }
     }
 
     /// Adds up the metrics of a query, unless that was done before.
-    fn set_metrics(&mut self, id: i64) {
-        let Some(execution) = self.live.get_mut(&id).filter(|e| !e.has_metrics) else { return };
-        // The values that tasks reported, and how many tasks reported none.
-        let mut values: BTreeMap<i64, (Vec<i64>, usize)> = BTreeMap::new();
+    fn set_metrics(&mut self, id: i64) -> Result<()> {
+        let execution = self.live.get_mut(&id).filter(|e| !e.has_metrics);
+        let Some(execution) = execution else { return Ok(()) };
+        let mut stages = Vec::new();
         // The highest value of each metric, then its stage, attempt and task.
         let mut highest: HashMap<i64, [i64; 4]> = HashMap::new();
         for (stage_id, ()) in execution.stages.in_order() {
             let stage = self.stages.get(&stage_id).and_then(|stage| stage.metrics.as_ref());
             let Some(stage) = stage else { continue };
-            for (metric, tasks) in &stage.values {
-                let (reported, missing) = values.entry(*metric).or_default();
-                reported.extend(tasks.values());
-                *missing += stage.tasks - tasks.len();
-            }
+            stages.push(stage);
             for (metric, (value, task)) in &stage.highest {
                 let new = [*value, i64::from(stage_id), i64::from(stage.attempt), *task];
                 let old = highest.entry(*metric).or_insert(new);
@@ -412,27 +489,35 @@ impl Sql {
                 }
             }
         }
-        let types = execution.types.borrow();
+        let mut updates: HashMap<i64, Vec<i64>> = HashMap::new();
         for (metric, value) in &execution.driver_updates {
-            if !types.contains_key(metric) {
-                continue;
-            }
-            if let Some((values, _)) = values.get_mut(metric) {
-                // The text then names the driver, not a task.
-                if highest.get(metric).is_some_and(|highest| *value > highest[0]) {
-                    highest.remove(metric);
-                }
-                values.push(*value);
-            } else {
-                values.insert(*metric, (vec![*value], 0));
-            }
+            updates.entry(*metric).or_default().push(*value);
         }
-        let values = values.into_iter().filter_map(|(metric, (values, missing))| {
-            let kind = types.get(&metric)?;
-            Some((metric, metric_text(kind, values, missing, highest.get(&metric))))
-        });
-        execution.detail.metric_values = values.collect();
+        let metrics = stages.iter().flat_map(|stage| stage.values.keys()).chain(updates.keys());
+        let metrics: BTreeSet<i64> = metrics.copied().collect();
+        // One after another, as each can have a value for each of millions of tasks.
+        for metric in metrics {
+            let Some(kind) = execution.types.get().get(&metric).cloned() else { continue };
+            // The values that tasks reported, and how many tasks reported none.
+            let (mut values, mut missing) = (Vec::new(), 0);
+            for stage in stages.iter().filter(|stage| stage.values.contains_key(&metric)) {
+                let before = values.len();
+                stage.values[&metric].add_to(&mut values)?;
+                let open = stage.open.values().flatten().filter(|(id, _)| *id == metric);
+                values.extend(open.map(|(_, value)| value));
+                missing += stage.tasks - (values.len() - before);
+            }
+            let updates = updates.remove(&metric).unwrap_or_default();
+            // If the driver has the highest value, the text names it and not a task.
+            let highest = highest.get(&metric);
+            let highest =
+                highest.filter(|highest| updates.iter().all(|value| *value <= highest[0]));
+            values.extend(updates);
+            let text = metric_text(&kind, values, missing, highest);
+            execution.detail.metric_values.insert(metric, text);
+        }
         execution.has_metrics = true;
+        Ok(())
     }
 
     /// Spark saves the query with its current state, for the last time if it is over.
@@ -505,7 +590,7 @@ impl Sql {
         execution.data.stages = execution.stages.in_order().map(|(id, ())| id).collect();
         let mut other_metrics: BTreeMap<String, MetricIds> = BTreeMap::new();
         let in_graph: HashMap<_, _> = execution.graph.iter().flat_map(Graph::types).collect();
-        for (id, kind) in execution.types.borrow().iter() {
+        for (id, kind) in execution.types.get().iter() {
             if in_graph.get(id) != Some(&kind.as_str()) {
                 other_metrics.entry(kind.clone()).or_default().accumulator_ids.push(*id);
             }
@@ -519,23 +604,30 @@ impl Sql {
         let Graph { nodes, edges } = execution.graph.unwrap_or_default();
         (detail.nodes, detail.edges) = (nodes, edges);
         self.details.add(id, detail.encode_to_vec(), writer)?;
-        self.ended.insert(id, execution.data);
-        Ok(())
+        self.ended.insert(id, execution.data, |id| self.kept.contains(id))
+    }
+
+    /// Forgets the oldest queries that Spark dropped. Returns whether there were any.
+    pub fn forget_dropped(&mut self, writer: &mut Writer) -> bool {
+        let gone = self.ended.drop_oldest(|id| self.live.contains_key(id));
+        for &id in gone.iter().flatten() {
+            self.kept.forget(&id);
+            self.details.remove(id, writer);
+        }
+        gone.is_some()
     }
 
     pub fn finish(mut self, writer: &mut Writer) -> Result<()> {
         for id in self.live.keys().copied().collect::<Vec<_>>() {
-            self.set_metrics(id);
+            self.set_metrics(id)?;
             let completed = self.live[&id].data.completion_time;
             self.kept.save(&id, completed);
             self.write(id, writer)?;
         }
         self.details.write(writer)?;
-        let kept = &self.kept;
-        let executions = self.ended.into_values();
-        let executions = executions.map(|e| SqlExecution { dropped: !kept.contains(&e.id), ..e });
-        let executions = SqlExecutions { executions: executions.collect() };
-        writer.add(BlockKind::SqlExecutions, 0, 0, &pack(&executions)?)
+        let is_kept = |id: &i64| self.kept.contains(id);
+        let all = |executions| SqlExecutions { executions };
+        self.ended.write(BlockKind::SqlExecutions, is_kept, all, writer)
     }
 
     fn read_detail(&self, id: i64, writer: &mut Writer) -> Result<SqlDetail> {

@@ -49,12 +49,15 @@ fn says_what_is_wrong() {
         ("spark.ui.retainedJobs=many", "spark.ui.retainedJobs is \"many\""),
         ("spark.sql.connect.ui.retainedSessions=5000000000", "retainedSessions is \"5000000000\""),
         ("spark.fasthistory.saveSeconds=5s", "spark.fasthistory.saveSeconds is \"5s\""),
+        ("spark.fasthistory.memory=lots", "spark.fasthistory.memory is \"lots\""),
+        ("spark.fasthistory.memory=1k", "spark.fasthistory.memory is \"1k\""),
     ];
     // Nothing is wrong with these, and they don't change the others.
     let good = [
         r"spark.x.retainedFoo=C:\users",
         r"spark.x.retainedBar=\",
         "spark.ui.retainedStages= 7 ",
+        "spark.fasthistory.memory=1g",
         "spark.x=a\nspark.ui.retainedTasks=3",
         "nothing",
     ];

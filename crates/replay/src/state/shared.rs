@@ -42,6 +42,13 @@ impl Shared {
         Ok(block.messages.get(&id).map(|message| M::decode(&message[..])).transpose()?)
     }
 
+    pub fn remove(&mut self, id: i64, writer: &mut Writer) {
+        if let Some(old) = self.waiting.messages.remove(&id) {
+            self.waiting_bytes -= old.len();
+        }
+        writer.forget(self.kind, id as u64, 0..=0);
+    }
+
     /// Writes the messages that wait.
     pub fn write(&mut self, writer: &mut Writer) -> Result<()> {
         let block = std::mem::take(&mut self.waiting);

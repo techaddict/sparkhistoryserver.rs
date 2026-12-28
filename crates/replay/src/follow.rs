@@ -2,85 +2,203 @@
 use crate::convert::{Chunk, Kind, parse_chunk};
 use crate::events::{Event, parse};
 use crate::limits::Limits;
+use crate::memory;
 use crate::state::State;
 use anyhow::{Context, Result};
-use shs_format::container::Writer;
+use shs_format::container::{INDEX_NAME, Writer};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const READ_BYTES: usize = 1 << 20;
-/// How many reads may wait. When the disk is slow, Spark's queue of events fills up behind them.
-const WAITING: usize = 16;
 /// Saving takes at most this part of the time, so that a large application is saved less often.
 const SAVE_SHARE: u32 = 20;
+/// Of what a save replaces, at most this much is written in a second.
+const SAVE_BYTES: u64 = 1 << 20;
 const ENDS: [&str; 2] =
     ["{\"Event\":\"SparkListenerApplicationEnd\"", "{\"Event\":\"SparkFastHistoryEnd\""];
+
+/// What the thread with the state waits for.
+enum Message {
+    Lines(Vec<u8>),
+    /// A line that was too long.
+    Skipped,
+    /// Nothing more comes, or it can't be read.
+    End(Result<()>),
+    /// A save ended. Has the size of what the next one replaces.
+    Saved(Result<u64>),
+}
 
 /// Reads events until the end of `input`, and writes the history file in `dir`. Until then, what
 /// came in is saved every `interval`, so that a server can show the application, and so that not
 /// much is lost when this program is killed. `report` is told what went wrong but didn't end it.
+///
+/// Stays below `memory` bytes, if the program counts them: what Spark would have dropped is then
+/// left out. If that is not enough, the file ends early.
 pub fn follow(
     input: impl Read + Send + 'static,
     dir: &Path,
     limits: &Limits,
     interval: Duration,
+    memory: usize,
     mut report: impl FnMut(&str),
 ) -> Result<()> {
     let mut writer = Writer::create(dir)?;
     let mut state = State::live(limits.clone());
-    let (send, lines) = sync_channel(WAITING);
-    std::thread::spawn(move || read_lines(input, &send));
+    let (send, messages) = channel();
+    // When the disk is slow or many events come at once, they wait here. Spark's own queue drops
+    // what it has no room for.
+    let waiting = Arc::new(Waiting { bytes: Mutex::default(), changed: Condvar::new() });
+    let (room, sender, most) = (waiting.clone(), send.clone(), memory / 8);
+    std::thread::spawn(move || read_lines(input, most, &room, &sender));
 
+    // The rest is for what the count lacks, and for what a save and the end need.
+    let (enough, most) = (memory / 2, memory / 4 * 3);
+    let megabytes = memory >> 20;
     let path = Arc::new(PathBuf::from("the events"));
     let mut save_at = Instant::now() + interval;
+    let mut saving: Option<JoinHandle<()>> = None;
     let (mut changed, mut stopped) = (false, false);
-    // Without an application there is nothing to save yet.
-    while let Some(text) = next(&lines, (changed && state.has_app()).then_some(save_at)) {
-        let text = text?;
-        if !text.is_empty() {
-            changed = true;
-            if stopped {
-                read_end(&text, &mut state);
-            } else {
-                let cut_off = !text.ends_with(b"\n");
-                let chunk = Chunk { path: path.clone(), text };
-                let parsed = parse_chunk(&chunk);
-                for event in parsed.events {
-                    state.apply(event, &mut writer)?;
-                }
-                if let Some(problem) = parsed.problem {
-                    // As the last line is when Spark was killed.
-                    if !(cut_off && matches!(problem.kind, Kind::BrokenEnd)) {
-                        report(&format!("the other events are ignored: {:#}", problem.error));
-                    }
-                    stopped = true;
-                    read_end(&chunk.text, &mut state); // it can be in the same lines
-                }
-            }
-        }
-        if changed && Instant::now() >= save_at && state.has_app() {
-            let start = Instant::now();
-            changed = false;
-            if let Err(error) = writer.save().and_then(|save| state.clone().finish(save)) {
-                report(&format!("could not save, will try again: {error:#}"));
+    let (mut forgot, mut unsaved) = (false, false);
+    loop {
+        // Without an application there is nothing to save yet.
+        let can_save = changed && saving.is_none() && state.has_app();
+        match next(&messages, can_save.then_some(save_at)) {
+            Some(Message::Lines(text)) if !text.is_empty() => {
+                waiting.remove(text.len());
                 changed = true;
+                if stopped {
+                    read_end(&text, &mut state);
+                } else {
+                    let cut_off = !text.ends_with(b"\n");
+                    let chunk = Chunk { path: path.clone(), text };
+                    let parsed = parse_chunk(&chunk);
+                    for event in parsed.events {
+                        state.apply(event, &mut writer)?;
+                    }
+                    if let Some(problem) = parsed.problem {
+                        // As the last line is when Spark was killed.
+                        if !(cut_off && matches!(problem.kind, Kind::BrokenEnd)) {
+                            report(&format!("the other events are ignored: {:#}", problem.error));
+                        }
+                        stopped = true;
+                        read_end(&chunk.text, &mut state); // it can be in the same lines
+                    }
+                }
             }
-            save_at = Instant::now() + interval.max(start.elapsed() * SAVE_SHARE);
+            Some(Message::Lines(_)) | None => {}
+            Some(Message::Skipped) => report("left out an event that is too long"),
+            Some(Message::End(result)) => {
+                result?;
+                break;
+            }
+            Some(Message::Saved(result)) => {
+                saving = None;
+                let bytes = result.unwrap_or_else(|error| {
+                    report(&format!("could not save, will try again: {error:#}"));
+                    changed = true;
+                    0
+                });
+                save_at = save_at.max(Instant::now() + Duration::from_secs(bytes / SAVE_BYTES));
+            }
         }
+        if memory::used() > enough {
+            // What a save still needs is only free after it.
+            if memory::used() > most
+                && let Some(save) = saving.take()
+            {
+                let _ = save.join();
+            }
+            if saving.is_none() {
+                let got = state.forget_dropped(&mut writer, || memory::used() < enough / 8 * 7)?;
+                if got && !std::mem::replace(&mut forgot, true) {
+                    report(&format!(
+                        "the history needs more than {megabytes} MB of memory, so what Spark's own \
+                         UI drops is left out from now on"
+                    ));
+                }
+            }
+            if memory::used() > most {
+                report(&format!(
+                    "the history needs more than {megabytes} MB of memory also without what Spark's \
+                     own UI drops, so it ends here"
+                ));
+                break;
+            }
+        }
+        if can_save && changed && saving.is_none() && Instant::now() >= save_at {
+            // A copy could then need more than there is.
+            if memory::used() > most / 8 * 7 {
+                if !std::mem::replace(&mut unsaved, true) {
+                    report(&format!(
+                        "the history needs most of its {megabytes} MB of memory, so it is saved \
+                         less often while the application runs"
+                    ));
+                }
+                save_at = Instant::now() + interval;
+                continue;
+            }
+            changed = false;
+            save_at = Instant::now() + interval;
+            match save(&state, &mut writer, dir, &send) {
+                Ok(thread) => saving = Some(thread),
+                Err(error) => drop(send.send(Message::Saved(Err(error)))),
+            }
+        }
+    }
+    if let Some(save) = saving {
+        let _ = save.join();
     }
     state.finish(writer).map(drop)
 }
 
-/// The next lines, or none of them when it is time to save. `None` at the end.
-fn next(lines: &Receiver<Result<Vec<u8>>>, save_at: Option<Instant>) -> Option<Result<Vec<u8>>> {
-    let Some(save_at) = save_at else { return lines.recv().ok() };
-    match lines.recv_timeout(save_at.saturating_duration_since(Instant::now())) {
-        Ok(text) => Some(text),
-        Err(RecvTimeoutError::Timeout) => Some(Ok(Vec::new())),
-        Err(RecvTimeoutError::Disconnected) => None,
+/// Saves in a thread of its own, so that events don't wait for the disk.
+fn save(
+    state: &State,
+    writer: &mut Writer,
+    dir: &Path,
+    send: &Sender<Message>,
+) -> Result<JoinHandle<()>> {
+    let start = Instant::now();
+    let (copy, save) = state.save(writer)?;
+    let (index, send) = (dir.join(INDEX_NAME), send.clone());
+    let work = move || {
+        let result = copy.finish(save).and_then(|_| Ok(index.metadata()?.len()));
+        // As if the file was larger.
+        let slow = u64::from(SAVE_SHARE) * start.elapsed().as_millis() as u64 * SAVE_BYTES / 1000;
+        let _ = send.send(Message::Saved(result.map(|bytes| bytes.max(slow))));
+    };
+    Ok(std::thread::Builder::new().spawn(work)?)
+}
+
+/// `None` when it is time to save.
+fn next(messages: &Receiver<Message>, save_at: Option<Instant>) -> Option<Message> {
+    match save_at {
+        Some(at) => messages.recv_timeout(at.saturating_duration_since(Instant::now())).ok(),
+        None => messages.recv().ok(), // we have a sender too, so there is always one
+    }
+}
+
+/// How many bytes were read and wait.
+struct Waiting {
+    bytes: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Waiting {
+    /// Waits until there is room, but takes any number when nothing else waits.
+    fn add(&self, new: usize, most: usize) {
+        let bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = |bytes: &mut usize| *bytes > 0 && *bytes + new > most;
+        *self.changed.wait_while(bytes, full).unwrap_or_else(PoisonError::into_inner) += new;
+    }
+
+    fn remove(&self, old: usize) {
+        *self.bytes.lock().unwrap_or_else(PoisonError::into_inner) -= old;
+        self.changed.notify_one();
     }
 }
 
@@ -97,32 +215,73 @@ fn read_end(text: &[u8], state: &mut State) {
     }
 }
 
-/// Sends whole lines as soon as they are there.
-fn read_lines(mut input: impl Read, send: &SyncSender<Result<Vec<u8>>>) {
+/// Sends whole lines as soon as they are there. No more than `most` bytes of them wait, and a line
+/// that is longer is left out.
+fn read_lines(mut input: impl Read, most: usize, waiting: &Waiting, send: &Sender<Message>) {
     let mut text = Vec::new();
     let mut buffer = vec![0; READ_BYTES];
+    let mut skipping = false;
+    let lines = |text: Vec<u8>| {
+        waiting.add(text.len(), most);
+        send.send(Message::Lines(text)).is_ok()
+    };
     loop {
         let read = match input.read(&mut buffer) {
             Ok(read) => read,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
-                let _ = send.send(Err(error).context("read the events"));
+                let _ = send.send(Message::End(Err(error).context("read the events")));
                 return;
             }
         };
         if read == 0 {
-            let _ = send.send(Ok(text)); // a last line that was cut off
+            lines(text); // a last line that was cut off
+            let _ = send.send(Message::End(Ok(())));
             return;
         }
-        let end = buffer[..read].iter().rposition(|&byte| byte == b'\n');
-        let Some(end) = end else {
-            text.extend_from_slice(&buffer[..read]);
+        let mut new = &buffer[..read];
+        if skipping {
+            let Some(end) = new.iter().position(|&byte| byte == b'\n') else { continue };
+            (new, skipping) = (&new[end + 1..], false);
+        }
+        let Some(end) = new.iter().rposition(|&byte| byte == b'\n') else {
+            text.extend_from_slice(new);
+            if text.len() > most {
+                (text, skipping) = (Vec::new(), true);
+                let _ = send.send(Message::Skipped);
+            }
             continue;
         };
-        text.extend_from_slice(&buffer[..=end]);
-        let rest = buffer[end + 1..read].to_vec();
-        if send.send(Ok(std::mem::replace(&mut text, rest))).is_err() {
+        text.extend_from_slice(&new[..=end]);
+        let rest = new[end + 1..].to_vec();
+        if !lines(std::mem::replace(&mut text, rest)) {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn only_so_many_bytes_wait() {
+        let (input, mut output) = std::io::pipe().unwrap();
+        std::thread::spawn(move || while output.write_all(&[b'\n'; 10_000]).is_ok() {});
+        let (send, messages) = channel();
+        let waiting = Arc::new(Waiting { bytes: Mutex::default(), changed: Condvar::new() });
+        let (room, most) = (waiting.clone(), READ_BYTES);
+        std::thread::spawn(move || read_lines(input, most, &room, &send));
+
+        for _ in 0..2 {
+            let mut bytes = 0;
+            while let Ok(message) = messages.recv_timeout(Duration::from_millis(500)) {
+                let Message::Lines(text) = message else { panic!("not lines") };
+                bytes += text.len();
+            }
+            assert!(bytes <= most && bytes > most / 2, "{bytes}");
+            waiting.remove(bytes);
         }
     }
 }

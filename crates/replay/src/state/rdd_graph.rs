@@ -37,6 +37,14 @@ impl Graphs {
         Ok(())
     }
 
+    /// Forgets the graph of a stage if Spark would not have it.
+    pub fn forget(&mut self, stage: i32, writer: &mut Writer) {
+        if self.dropped.remove(&stage) {
+            self.checksums.remove(&stage);
+            self.blocks.remove(stage.into(), writer);
+        }
+    }
+
     /// Writes the graphs that wait.
     pub fn write(&mut self, writer: &mut Writer) -> Result<()> {
         self.blocks.write(writer)

@@ -270,6 +270,27 @@ impl ServerState {
         self.operation_saved(key, None, true);
     }
 
+    /// Forgets what Spark dropped. Returns whether there was something.
+    pub fn forget_dropped(&mut self, writer: &mut Writer) -> bool {
+        let before = self.sessions.len() + self.operations.len();
+        self.sessions.retain(|key, session| {
+            let keep = session.open || self.kept_sessions.contains(key);
+            if !keep {
+                self.kept_sessions.forget(key);
+            }
+            keep
+        });
+        self.operations.retain(|key, operation| {
+            let keep = operation.open || self.kept_operations.contains(key);
+            if !keep {
+                self.kept_operations.forget(key);
+                self.texts.remove(operation.data.texts, writer);
+            }
+            keep
+        });
+        self.sessions.len() + self.operations.len() < before
+    }
+
     pub fn finish(mut self, writer: &mut Writer) -> Result<()> {
         if self.sessions.is_empty() && self.operations.is_empty() {
             return Ok(());

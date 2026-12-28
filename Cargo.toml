@@ -18,8 +18,12 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 include_dir = "0.7"
 jiff = "0.2"
+libc = "0.2"
+# The same version as in mimalloc. Its options are numbers that can change with it.
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
 maud = "0.27"
+mimalloc = { version = "0.1", default-features = false }
 percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"

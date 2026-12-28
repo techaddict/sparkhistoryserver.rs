@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 /// Reports per message. The page shows the newest ones, so it needs few messages.
 const REPORTS: usize = 200;
+/// Fewer reports of this size are written when memory is short.
+const REPORT_BYTES: usize = 256 << 10;
 
 #[derive(Clone)]
 pub struct Streaming {
@@ -19,6 +21,7 @@ pub struct Streaming {
     written: Shared,
     kept: Kept<String>,
     ended: i64,
+    next_number: u32,
     limit: i32,
 }
 
@@ -29,6 +32,7 @@ impl Streaming {
             written: Shared::new(BlockKind::StreamingProgress),
             kept: Kept::default(),
             ended: 0,
+            next_number: 0,
             limit,
         }
     }
@@ -36,11 +40,11 @@ impl Streaming {
     pub fn started(&mut self, e: QueryStarted) {
         let Some(start_time) = e.timestamp.as_deref().and_then(streaming_time) else { return };
         self.kept.save(&e.run_id, None);
-        let number = self.queries.len() as u32;
-        let (query, _) = self
-            .queries
-            .entry(e.run_id.clone())
-            .or_insert_with(|| (StreamingQuery { number, ..Default::default() }, Vec::new()));
+        let (query, _) = self.queries.entry(e.run_id.clone()).or_insert_with(|| {
+            let number = self.next_number;
+            self.next_number += 1;
+            (StreamingQuery { number, ..Default::default() }, Vec::new())
+        });
         // A query can start again with the same run ID. It keeps its number and its reports.
         *query = StreamingQuery {
             run_id: e.run_id,
@@ -83,6 +87,24 @@ impl Streaming {
             }
         }
         Ok(())
+    }
+
+    /// Forgets the queries that Spark dropped, and writes the reports that wait. Returns whether it
+    /// forgot any.
+    pub fn forget_dropped(&mut self, writer: &mut Writer) -> Result<bool> {
+        let before = self.queries.len();
+        for (query, reports) in self.queries.values_mut() {
+            if query.dropped {
+                for block in 0..query.report_blocks {
+                    self.written.remove(progress_id(query.number, block), writer);
+                }
+                self.kept.forget(&query.run_id);
+            } else if reports.iter().map(String::len).sum::<usize>() >= REPORT_BYTES {
+                write(query, reports, &mut self.written, writer)?;
+            }
+        }
+        self.queries.retain(|_, (query, _)| !query.dropped);
+        Ok(self.queries.len() < before)
     }
 
     pub fn finish(mut self, writer: &mut Writer) -> Result<()> {

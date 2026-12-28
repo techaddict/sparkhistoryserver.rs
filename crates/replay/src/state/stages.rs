@@ -18,14 +18,18 @@ pub const SKIPPED: &str = "SKIPPED";
 
 /// Counts distinct task indexes with one bit each.
 #[derive(Default, Clone)]
-struct IndexSet {
+pub struct IndexSet {
     /// By a 64th of the index. Not a list, as a log can have any index.
     bits: BTreeMap<u32, u64>,
     len: i32,
 }
 
 impl IndexSet {
-    fn insert(&mut self, index: u32) {
+    pub fn contains(&self, index: u32) -> bool {
+        self.bits.get(&(index / 64)).is_some_and(|bits| bits & (1 << (index % 64)) != 0)
+    }
+
+    pub fn insert(&mut self, index: u32) {
         let (bits, bit) = (self.bits.entry(index / 64).or_default(), 1 << (index % 64));
         if *bits & bit == 0 {
             *bits |= bit;

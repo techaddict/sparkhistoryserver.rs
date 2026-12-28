@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
+libmimalloc-sys.workspace = true
+mimalloc.workspace = true
 shs-replay = { path = "../replay" }
 signal-hook.workspace = true
 

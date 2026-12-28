@@ -1,13 +1,17 @@
-//! Task rows. They are kept only until their stage ends, then written as one block.
+//! Task rows. They are kept only until their stage ends, then written as one block. While an
+//! application runs, the tasks of a large stage are written in parts before that.
 use super::{StageKey, block_key};
 use crate::columns;
 use crate::events::{TaskEnd, TaskInfo, TaskStart};
 use crate::metrics::Metrics;
 use anyhow::Result;
 use shs_format::columns::{DROPPED, TASK_ID};
-use shs_format::container::{BlockKind, Writer};
-use shs_format::tasks::{TaskBlock, encode, merge};
+use shs_format::container::{BlockKind, Writer, task_part};
+use shs_format::tasks::{Column, TaskBlock, encode, encode_last, merge};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// How many tasks a part has.
+const PART_ROWS: usize = 8192;
 
 #[derive(Clone)]
 pub struct TaskRow {
@@ -26,17 +30,29 @@ pub struct Tasks {
     /// Stages whose tasks were dropped after they were written.
     dropped: BTreeSet<StageKey>,
     count: u64,
+    /// Whether large stages are written in parts.
+    in_parts: bool,
+    /// How many ended tasks are in `stages`.
+    waiting: usize,
 }
 
 #[derive(Default, Clone)]
 struct StageTasks {
     running: HashMap<i64, TaskInfo>,
+    /// Those that are not in a part.
     ended: Vec<TaskRow>,
-    /// Finish time, ID and position in `ended` of the tasks that are not dropped.
+    parts: u32,
+    /// For each task of the parts, whether it is dropped.
+    part_dropped: Vec<bool>,
+    /// Finish time, ID and position of the tasks that are not dropped. Those of the parts come first.
     kept: Vec<(i64, i64, usize)>,
 }
 
 impl Tasks {
+    pub fn new(in_parts: bool) -> Self {
+        Self { in_parts, ..Default::default() }
+    }
+
     pub fn start(&mut self, event: TaskStart) {
         let stage = self.stages.entry((event.stage, event.attempt)).or_default();
         stage.running.insert(event.info.id, event.info);
@@ -46,13 +62,60 @@ impl Tasks {
         self.stages.get(&stage).is_some_and(|stage| stage.running.contains_key(&task))
     }
 
-    pub fn end(&mut self, event: TaskEnd) {
-        let stage = self.stages.entry((event.stage, event.attempt)).or_default();
+    pub fn end(&mut self, mut event: TaskEnd, writer: &mut Writer) -> Result<()> {
+        let key = (event.stage, event.attempt);
+        let stage = self.stages.entry(key).or_default();
         stage.running.remove(&event.info.id);
         let error = event.reason.error();
-        stage.kept.push((event.info.finish, event.info.id, stage.ended.len()));
+        let position = stage.part_dropped.len() + stage.ended.len();
+        stage.kept.push((event.info.finish, event.info.id, position));
+        event.info.accumulables.updates = Vec::new(); // only SQL queries need them
         let metrics = Some(event.metrics);
         stage.ended.push(TaskRow { info: event.info, error, metrics, dropped: false });
+        self.waiting += 1;
+        if !self.in_parts {
+            return Ok(());
+        }
+        if stage.ended.len() >= PART_ROWS {
+            return self.write_part(key, writer);
+        }
+        if self.waiting >= 2 * PART_ROWS {
+            let stages = self.stages.iter().filter(|(key, _)| !self.written.contains(*key));
+            if let Some((key, _)) = stages.max_by_key(|(key, stage)| (stage.ended.len(), **key)) {
+                return self.write_part(*key, writer);
+            }
+        }
+        Ok(())
+    }
+
+    /// Not for a stage that started over, as its old block has a last part already.
+    fn write_part(&mut self, key: StageKey, writer: &mut Writer) -> Result<()> {
+        let stage = self.stages.get_mut(&key).filter(|_| !self.written.contains(&key));
+        let Some(stage) = stage else { return Ok(()) };
+        let rows = std::mem::take(&mut stage.ended);
+        self.waiting -= rows.len();
+        self.count += rows.len() as u64;
+        stage.part_dropped.extend(rows.iter().map(|row| row.dropped));
+        let mut columns = columns::build(&rows);
+        columns.retain(|(id, _)| *id != DROPPED);
+        let (a, b) = block_key(key);
+        let part = task_part(b, stage.parts);
+        stage.parts += 1;
+        writer.replace(BlockKind::TaskPart, a, part, &encode(rows.len(), &columns)?)
+    }
+
+    /// The blocks that `write` and `finish` can need.
+    pub fn stages(&self) -> impl Iterator<Item = StageKey> {
+        self.stages.keys().copied()
+    }
+
+    /// Forgets a stage that Spark dropped, unless it has tasks again.
+    pub fn forget(&mut self, key: StageKey, writer: &mut Writer) {
+        self.written.remove(&key);
+        self.dropped.remove(&key);
+        let (a, b) = block_key(key);
+        writer.forget(BlockKind::Tasks, a, b..=b);
+        writer.forget(BlockKind::TaskPart, a, task_part(b, 0)..=task_part(b, u32::MAX));
     }
 
     /// Drops the `count` tasks of a stage that ended first.
@@ -62,7 +125,10 @@ impl Tasks {
             stage.kept.select_nth_unstable(count);
         }
         for (_, _, position) in stage.kept.drain(..count.min(stage.kept.len())) {
-            stage.ended[position].dropped = true;
+            match stage.part_dropped.get_mut(position) {
+                Some(dropped) => *dropped = true,
+                None => stage.ended[position - stage.part_dropped.len()].dropped = true,
+            }
         }
     }
 
@@ -87,7 +153,8 @@ impl Tasks {
             return Ok(());
         }
         let stage = self.stages.remove(&key).unwrap_or_default();
-        self.add(key, stage.ended, writer)
+        self.waiting -= stage.ended.len();
+        self.add(key, stage, writer)
     }
 
     /// Writes the tasks that are left, with those still running. Returns the number of all tasks.
@@ -95,22 +162,28 @@ impl Tasks {
         let mut stages: Vec<_> = std::mem::take(&mut self.stages).into_iter().collect();
         stages.sort_unstable_by_key(|(key, _)| *key);
         for (key, mut stage) in stages {
-            let running = stage.running.into_values();
+            let running = std::mem::take(&mut stage.running).into_values();
             stage.ended.extend(running.map(|info| TaskRow {
                 info,
                 error: None,
                 metrics: None,
                 dropped: false,
             }));
-            self.add(key, stage.ended, writer)?;
+            self.add(key, stage, writer)?;
         }
         Ok(self.count)
     }
 
-    fn add(&mut self, key: StageKey, mut rows: Vec<TaskRow>, writer: &mut Writer) -> Result<()> {
+    fn add(&mut self, key: StageKey, stage: StageTasks, writer: &mut Writer) -> Result<()> {
+        let StageTasks { ended: mut rows, parts, part_dropped, .. } = stage;
         self.count += rows.len() as u64;
         rows.sort_unstable_by_key(|row| row.info.id);
-        let columns = columns::build(&rows);
+        let mut columns = columns::build(&rows);
+        if parts > 0
+            && let Some((_, Column::Int(own))) = columns.iter_mut().find(|(id, _)| *id == DROPPED)
+        {
+            own.splice(..0, part_dropped.iter().map(|dropped| i64::from(*dropped)));
+        }
         let (a, b) = block_key(key);
         let block = match writer.read(BlockKind::Tasks, a, b)? {
             Some(old) => {
@@ -118,7 +191,7 @@ impl Tasks {
                 let mark = self.dropped.remove(&key).then_some((DROPPED, 1));
                 merge(&old, columns, TASK_ID, mark)?
             }
-            None => encode(rows.len(), &columns)?,
+            None => encode_last(rows.len(), &columns, parts, part_dropped.len())?,
         };
         writer.replace(BlockKind::Tasks, a, b, &block)
     }

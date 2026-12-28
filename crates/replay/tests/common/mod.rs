@@ -35,9 +35,12 @@ impl History {
     }
 
     pub fn tasks(&self, stage: u64, attempt: u64) -> TaskBlock {
-        let bytes = self.reader.read(BlockKind::Tasks, stage, attempt).unwrap().unwrap();
-        TaskBlock::parse(bytes).unwrap()
+        tasks(&self.reader, stage, attempt)
     }
+}
+
+pub fn tasks(reader: &Reader, stage: u64, attempt: u64) -> TaskBlock {
+    TaskBlock::read(|kind, a, b| reader.read(kind, a, b), stage, attempt).unwrap().unwrap()
 }
 
 pub fn text(block: &TaskBlock, column: u32) -> Vec<String> {
