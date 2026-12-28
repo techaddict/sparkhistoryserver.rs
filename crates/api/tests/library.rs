@@ -473,3 +473,92 @@ fn a_log_that_grew_is_converted_again_when_its_time_is_the_same() {
     assert_eq!(write(START.into()), 404);
     assert_eq!(write([START, ENVIRONMENT].concat()), 200);
 }
+
+fn no_answer(what: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer to {what}"))
+}
+
+/// The server would lack them until the next start otherwise.
+#[test]
+fn logs_and_files_are_tried_again_when_the_storage_answers() {
+    let (fake, base) = Fake::new();
+    let (logs, store, plugin) = (base.join("logs"), base.join("store"), base.join("plugin"));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    for id in ["a", "b", "c"] {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(&file, [&start, ENVIRONMENT, END].concat()).unwrap();
+        logs.join(id).put(&file).unwrap();
+    }
+    fs::write(&file, "{").unwrap();
+    logs.join("damaged").put(&file).unwrap();
+    put(&plugin, "d", true);
+    put(&plugin, "e", true);
+
+    // Each fails in another way: when it is found, read, or its history file is written.
+    let away = ["entry /logs/a", "open /logs/b", "put /store/c/app.shs", "list /plugin/d"];
+    fake.fail(move |asked| away.contains(&asked).then(|| no_answer(asked)));
+    let mut problems = Vec::new();
+    let mut report = |text: &str| problems.push(text.to_owned());
+    let library = Library::open(&logs, &store, &Limits::default(), &mut report).unwrap();
+    let mut library = library.with_written(&plugin);
+    assert!(library.is_empty());
+    for _ in 0..3 {
+        library.refresh(&mut report).unwrap();
+        assert_eq!(library.len(), 1);
+    }
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].starts_with("skipped damaged: "), "{problems:?}");
+    let again = "This is tried again until the storage answers";
+    assert!(problems[1].contains("no answer to ") && problems[1].ends_with(again), "{problems:?}");
+
+    fake.fail(|asked| (asked == "folders /plugin").then(|| no_answer(asked)));
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 4);
+    fake.fail(|_| None);
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 5);
+    fake.fail(|asked| Some(no_answer(asked)));
+    let mut problems = 0;
+    library.refresh(|_| problems += 1).unwrap();
+    assert_eq!((library.len(), problems), (5, 1));
+}
+
+/// Each would hold a thread for half a minute.
+#[test]
+fn not_all_files_are_tried_while_the_storage_is_away() {
+    let (fake, plugin) = Fake::new();
+    for id in 0..100 {
+        fs::create_dir(fake.dir.path().join(id.to_string())).unwrap();
+        fs::write(fake.dir.path().join(format!("{id}/app.shs")), "").unwrap();
+    }
+    fake.fail(|asked| asked.starts_with("list ").then(|| no_answer(asked)));
+    let mut library = library_of(&plugin);
+    let mut problems = 0;
+    library.refresh(|_| problems += 1).unwrap();
+    assert_eq!(problems, 1);
+    let asked = fake.asked.lock().unwrap().len();
+    assert!(asked < 70, "{asked}");
+}
+
+/// The first job with the plugin makes it, on a disk and elsewhere.
+#[test]
+fn the_folder_of_the_plugin_can_come_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, base) = Fake::new();
+    for (plugin, real) in [
+        (Place::from(&dir.path().join("plugin")), dir.path().join("plugin")),
+        (base.join("plugin"), fake.dir.path().join("plugin")),
+    ] {
+        let mut library = library_of(&plugin);
+        let mut problems = Vec::new();
+        for _ in 0..2 {
+            library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        }
+        let expected = format!("{plugin} is not there yet. The first job with the plugin makes it");
+        assert_eq!(problems, [expected]);
+        written(&real, "app", &[START, END], true);
+        library.refresh(|text| panic!("{text}")).unwrap();
+        assert_eq!(library.len(), 1);
+    }
+}

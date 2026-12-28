@@ -121,11 +121,11 @@ fn run_serve(
     }
     let start = Instant::now();
     let mut library = Library::open(logs, store, limits, report)?.with_settings(api);
-    let watched = written.is_some();
     if let Some(dir) = written {
         library = library.with_written(&dir);
         library.refresh(report)?;
     }
+    let watched = library.can_change();
     let seconds = start.elapsed().as_secs_f64();
     say(&format!("{} applications ready in {seconds:.1} s", library.len()));
     let site = Current::new(Site { library, settings: web, clock: Clock::system() });
@@ -151,7 +151,7 @@ fn refresh(site: &Current) {
     loop {
         std::thread::sleep(REFRESH);
         let problem = look(site, |library| library.refresh(report)).err();
-        // The storage can be away for a while, so this says it once.
+        // A bug would show up each time, so this says it once.
         if let Some(problem) = problem.as_ref().filter(|_| problem != last) {
             report(problem);
         }
