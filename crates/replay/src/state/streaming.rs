@@ -5,7 +5,7 @@ use crate::events::{QueryProgress, QueryStarted, QueryTerminated};
 use anyhow::Result;
 use prost::Message;
 use shs_format::container::{BlockKind, Writer, pack, progress_id};
-use shs_format::json::days;
+use shs_format::json::streaming_time;
 use shs_format::proto::{StreamingProgress, StreamingQueries, StreamingQuery};
 use std::collections::BTreeMap;
 
@@ -33,7 +33,7 @@ impl Streaming {
     }
 
     pub fn started(&mut self, e: QueryStarted) {
-        let Some(start_time) = e.timestamp.as_deref().and_then(time) else { return };
+        let Some(start_time) = e.timestamp.as_deref().and_then(streaming_time) else { return };
         self.kept.save(&e.run_id, None);
         let number = self.queries.len() as u32;
         let (query, _) = self
@@ -112,12 +112,4 @@ fn write(
     let id = progress_id(query.number, query.report_blocks);
     query.report_blocks += 1;
     written.add(id, progress.encode_to_vec(), writer)
-}
-
-/// Reads `2026-12-24T19:56:34.683Z`, the only form that Spark reads here.
-fn time(text: &str) -> Option<i64> {
-    let number = |from: usize, len: usize| text.get(from..from + len)?.parse::<i64>().ok();
-    let day = days(number(0, 4)?, number(5, 2)?)? + number(8, 2)? - 1;
-    let seconds = ((day * 24 + number(11, 2)?) * 60 + number(14, 2)?) * 60 + number(17, 2)?;
-    Some(seconds * 1000 + number(20, 3)?)
 }

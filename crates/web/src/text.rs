@@ -93,6 +93,39 @@ pub fn double(value: f64) -> String {
     format!("{value:?}")
 }
 
+/// `formatDurationVerbose` in Spark, such as `5 seconds 35 ms`.
+pub fn long_duration(ms: i64) -> String {
+    const SECOND: i64 = 1000;
+    const MINUTE: i64 = 60 * SECOND;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    const WEEK: i64 = 7 * DAY;
+    const YEAR: i64 = 365 * DAY;
+    let part = |count: i64, unit: &str| match count {
+        0 => String::new(),
+        1 => format!("1 {unit}"),
+        _ => format!("{count} {unit}s"),
+    };
+    let ms_part = match ms {
+        SECOND.. if ms % SECOND == 0 => String::new(),
+        _ => format!("{} ms", ms % SECOND),
+    };
+    let seconds = part(ms % MINUTE / SECOND, "second");
+    let minutes = part(ms % HOUR / MINUTE, "minute");
+    let hours = part(ms % DAY / HOUR, "hour");
+    let days = part(ms % WEEK / DAY, "day");
+    let weeks = part(ms % YEAR / WEEK, "week");
+    match ms {
+        ..SECOND => ms_part,
+        SECOND..MINUTE => format!("{seconds} {ms_part}"),
+        MINUTE..HOUR => format!("{minutes} {seconds}"),
+        HOUR..DAY => format!("{hours} {minutes} {seconds}"),
+        DAY..WEEK => format!("{days} {hours} {minutes}"),
+        WEEK..YEAR => format!("{weeks} {days} {hours}"),
+        _ => format!("{} {weeks} {days}", part(ms / YEAR, "year")),
+    }
+}
+
 /// Dates in the time zone of this server, as in Spark.
 pub struct Clock(TimeZone);
 
@@ -161,6 +194,24 @@ mod tests {
             (-1e7, "-1.0E7"),
         ] {
             assert_eq!(double(value), text);
+        }
+    }
+
+    #[test]
+    fn long_durations_have_up_to_three_units() {
+        for (ms, text) in [
+            (-5, "-5 ms"),
+            (0, "0 ms"),
+            (999, "999 ms"),
+            (1000, "1 second "),
+            (62_003, "1 minute 2 seconds"),
+            (7_325_004, "2 hours 2 minutes 5 seconds"),
+            (86_400_000, "1 day  "),
+            (694_800_000, "1 week 1 day 1 hour"),
+            // The weeks are those of the year, and the days those of all weeks.
+            (34_300_800_000, "1 year 4 weeks 5 days"),
+        ] {
+            assert_eq!(long_duration(ms), text);
         }
     }
 

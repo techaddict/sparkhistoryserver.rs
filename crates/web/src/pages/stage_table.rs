@@ -2,16 +2,14 @@
 use super::jobs::submitted;
 use crate::app::AppPage;
 use crate::description;
-use crate::layout::{Progress, details, progress_bar};
+use crate::layout::{Progress, details, error_cell, progress_bar};
 use crate::request::Result;
-use crate::table::{Column, Table, or_message, page_number};
+use crate::table::{Column, Table, UNKNOWN, or_message, page_number};
 use crate::text::{java_order, text};
 use maud::{Markup, html};
-use regex::Regex;
 use shs_format::proto::{RddStorageInfo, StageData};
 use shs_format::text::{bytes, short_duration};
 use std::cmp::Ordering;
-use std::sync::LazyLock;
 
 pub struct StageTable<'a> {
     /// Of the heading above.
@@ -102,6 +100,8 @@ impl StageTable<'_> {
             class: "table table-bordered table-sm table-striped table-head-clickable \
                     table-cell-width-limited",
             columns,
+            default_sort: "Stage Id",
+            complaints: UNKNOWN,
             path: format!("{}?{}", page.link(self.path), page.request.other_tables(self.tag)),
             anchor: self.id,
             header_anchor: self.id,
@@ -164,24 +164,6 @@ impl StageTable<'_> {
                     }
                     pre { (text(&stage.details)) }
                 }))
-            }
-        }
-    }
-}
-
-/// The short form of an error, with the rest behind "+details".
-pub fn error_cell(error: &str) -> Markup {
-    static CLASS: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\[([A-Z][A-Z_.]+[A-Z])\]").expect("a valid pattern"));
-    let class = CLASS.captures(error).and_then(|found| found.get(1)).map(|class| class.as_str());
-    let short = class
-        .or_else(|| error.split_once('\n').map(|(line, _)| line))
-        .or_else(|| error.split_once(':').map(|(start, _)| start));
-    html! {
-        td {
-            (text(short.unwrap_or(error)))
-            @if short.is_some() {
-                (details("stacktrace-details", html! { pre { (text(error)) } }))
             }
         }
     }

@@ -10,3 +10,4 @@ pub mod stage;
 pub mod stage_table;
 pub mod stages;
 pub mod storage;
+pub mod streaming;

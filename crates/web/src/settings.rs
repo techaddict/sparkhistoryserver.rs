@@ -14,6 +14,8 @@ pub struct Settings {
     pub timeline_executors: i32,
     /// Whether the table of SQL queries puts those that another query started below that one.
     pub group_queries: bool,
+    /// How many reports of a streaming query count.
+    pub streaming_reports: i32,
     /// The path under which a proxy shows this server, whatever a request says.
     pub proxy_base: Option<String>,
 }
@@ -29,6 +31,7 @@ impl Default for Settings {
             timeline_tasks: 1000,
             timeline_executors: 250,
             group_queries: true,
+            streaming_reports: 100,
             proxy_base: None,
         }
     }
@@ -54,6 +57,10 @@ impl Settings {
             timeline_executors: most("executors", default.timeline_executors)?,
             group_queries: properties
                 .flag("spark.ui.groupSQLSubExecutionEnabled", default.group_queries)?,
+            streaming_reports: properties.number(
+                "spark.sql.streaming.ui.retainedProgressUpdates",
+                default.streaming_reports,
+            )?,
             proxy_base: properties.text("spark.ui.proxyBase").map(str::to_owned),
         })
     }
@@ -75,8 +82,9 @@ mod tests {
                    spark.history.ui.maxApplications -1\n";
         let odd = Settings::from_properties(odd).unwrap();
         assert_eq!((odd.timeline, odd.timeline_tasks, odd.max_applications), (true, -1, -1));
-        let queries = "spark.ui.groupSQLSubExecutionEnabled false";
+        let queries = "spark.ui.groupSQLSubExecutionEnabled false\n\
+                       spark.sql.streaming.ui.retainedProgressUpdates 5\n";
         let queries = Settings::from_properties(queries).unwrap();
-        assert!(!queries.group_queries);
+        assert_eq!((queries.group_queries, queries.streaming_reports), (false, 5));
     }
 }

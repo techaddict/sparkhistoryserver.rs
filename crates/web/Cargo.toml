@@ -17,6 +17,7 @@ maud.workspace = true
 percent-encoding.workspace = true
 regex.workspace = true
 roxmltree.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 shs-api = { path = "../api" }
 shs-format = { path = "../format" }

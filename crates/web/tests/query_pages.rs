@@ -1,14 +1,17 @@
-//! The pages about SQL queries.
+//! The pages about SQL queries and streaming queries.
 mod common;
 
 use common::{check, get, site};
+use std::fs;
 
 #[test]
 fn pages_of_small_real_applications() {
     let (site, _store) = site("api/tests/live/logs", "");
-    for (name, page) in
-        [("sql", "local-1798141814918/SQL/"), ("query", "local-1798141814918/SQL/execution/?id=3")]
-    {
+    for (name, page) in [
+        ("sql", "local-1798141814918/SQL/"),
+        ("query", "local-1798141814918/SQL/execution/?id=3"),
+        ("streaming", "local-1798142190548/StreamingQuery/"),
+    ] {
         check(&site, name, &format!("/history/{page}"));
     }
 }
@@ -16,9 +19,11 @@ fn pages_of_small_real_applications() {
 #[test]
 fn pages_of_an_application_with_odd_names_and_numbers() {
     let (site, _store) = site("web/tests/pages/logs", "");
-    for (name, page) in
-        [("odd-query", "SQL/execution/?id=3"), ("odd-query-with-parent", "SQL/execution/?id=12")]
-    {
+    for (name, page) in [
+        ("odd-query", "SQL/execution/?id=3"),
+        ("odd-query-with-parent", "SQL/execution/?id=12"),
+        ("odd-streaming", "StreamingQuery/?completed.sort=Avg+Input+%2Fsec&completed.pageSize=3"),
+    ] {
         check(&site, name, &format!("/history/app-odd/{page}"));
     }
 }
@@ -43,8 +48,13 @@ fn wrong_parameters_get_sparks_answers() {
     ] {
         assert_eq!(get(&site, &format!("/history/app-odd/{page}")), answer, "{page}");
     }
-    let page = get(&site, "/history/app-odd/SQL/execution/?id=99999");
-    assert!(page.contains("No information to display for query 99999"), "{page}");
+    for (page, note) in [
+        ("SQL/execution/?id=99999", "No information to display for query 99999"),
+        ("StreamingQuery/?completed.sort=x", "Unknown Column: x"),
+    ] {
+        let page = get(&site, &format!("/history/app-odd/{page}"));
+        assert!(page.contains(note), "{page}");
+    }
 }
 
 #[test]
@@ -56,4 +66,42 @@ fn every_script_and_style_that_these_pages_name_is_there() {
             assert!(!get(&site, link).starts_with("404"), "{link}");
         }
     }
+}
+
+/// The IDs of runs in a page, in order, without those of the links.
+fn runs(page: &str) -> Vec<&str> {
+    let runs = page.split("statistics/?id=").skip(1);
+    runs.map(|part| part.split(['"', '<']).next().unwrap()).collect()
+}
+
+#[test]
+fn queries_of_the_same_time_come_by_their_keys() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = folder.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    let listener = "org.apache.spark.sql.streaming.StreamingQueryListener$";
+    let mut log = vec![
+        r#"{"Event":"SparkListenerApplicationStart","App Name":"n","App ID":"a","Timestamp":1,"User":"u"}"#.to_owned(),
+    ];
+    for (run, batches) in [("r3", vec![]), ("r1", vec![9, 10]), ("r4", vec![0]), ("r2", vec![])] {
+        log.push(format!(
+            r#"{{"Event":"{listener}QueryStartedEvent","id":"q","runId":"{run}","name":"n","timestamp":"2026-12-24T00:00:00.000Z"}}"#
+        ));
+        for batch in batches {
+            log.push(format!(
+                r#"{{"Event":"{listener}QueryProgressEvent","progress":{{"id":"q","runId":"{run}","name":"n","timestamp":"2026-12-24T00:00:01.000Z","batchId":{batch},"batchDuration":1,"durationMs":{{}},"eventTime":{{}},"stateOperators":[],"sources":[{{"numInputRows":1,"inputRowsPerSecond":2.5,"processedRowsPerSecond":"Infinity"}}]}}}}"#
+            ));
+        }
+        log.push(format!(
+            r#"{{"Event":"{listener}QueryTerminatedEvent","id":"q","runId":"{run}","exception":null}}"#
+        ));
+    }
+    fs::write(logs.join("a"), log.join("\n")).unwrap();
+    let (site, _store) = site(logs.to_str().unwrap(), "");
+    let list =
+        |sort: &str| get(&site, &format!("/history/a/StreamingQuery/?completed.sort={sort}"));
+    assert_eq!(runs(&list("Name")), ["r1", "r2", "r3", "r4"]);
+    // Those without a report have no rate, which comes after all numbers.
+    assert_eq!(runs(&list("Avg+Input+%2Fsec")), ["r1", "r4", "r2", "r3"]);
+    assert_eq!(runs(&list("Avg+Input+%2Fsec&completed.desc=true")), ["r2", "r3", "r1", "r4"]);
 }

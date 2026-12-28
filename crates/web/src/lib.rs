@@ -6,6 +6,7 @@ mod graph;
 mod layout;
 mod pages;
 mod plan_graph;
+mod reports;
 mod request;
 pub mod server;
 pub mod settings;
@@ -16,7 +17,9 @@ mod timeline;
 use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
 use maud::{Markup, html};
-use pages::{environment, executors, home, job, jobs, query, sql, stage, stages, storage};
+use pages::{
+    environment, executors, home, job, jobs, query, sql, stage, stages, storage, streaming,
+};
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
 pub use request::{Site, Visit};
@@ -159,6 +162,7 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
         (Tab::Executors, "") => Ok(executors::show(page)),
         (Tab::Sql, "execution") => query::show(page),
         (Tab::Sql, "") => Ok(sql::show(page)),
+        (Tab::Streaming, "") => streaming::show(page),
         _ => {
             let content = html! { p { "This server does not have this page yet." } };
             Ok(layout::app_page(page, tab.name(), layout::Needs::default(), content))

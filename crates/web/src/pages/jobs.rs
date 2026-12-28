@@ -3,7 +3,7 @@ use crate::app::{AppPage, end_time};
 use crate::description;
 use crate::layout::{Needs, Progress, app_page_with_help, fact, folding, progress_bar};
 use crate::request::Result;
-use crate::table::{Column, Table, or_message, page_number};
+use crate::table::{Column, Table, UNKNOWN, or_message, page_number};
 use crate::text::{java_order, text};
 use crate::timeline::{self, Event};
 use maud::{Markup, html};
@@ -143,17 +143,14 @@ fn summary(page: &AppPage) -> Result<Markup> {
 
 fn table(page: &AppPage, id: &str, tag: &str, number: i32, rows: Vec<Row>) -> Result<Markup> {
     let has_group = rows.iter().any(|row| row.job.job_group.is_some());
+    let id_column = if has_group { "Job Id (Job Group)" } else { "Job Id" };
     let table = Table::<Row> {
         tag,
         id: &format!("{tag}-table"),
         class: "table table-bordered table-sm table-striped table-head-clickable \
                 table-cell-width-limited",
         columns: vec![
-            Column::new(
-                if has_group { "Job Id (Job Group)" } else { "Job Id" },
-                "",
-                Some(|a, b| a.job.job_id.cmp(&b.job.job_id)),
-            ),
+            Column::new(id_column, "", Some(|a, b| a.job.job_id.cmp(&b.job.job_id))),
             Column::new(
                 "Description",
                 "",
@@ -179,6 +176,8 @@ fn table(page: &AppPage, id: &str, tag: &str, number: i32, rows: Vec<Row>) -> Re
             Column::new("Stages: Succeeded/Total", "", None),
             Column::new("Tasks (for all stages): Succeeded/Total", "", None),
         ],
+        default_sort: id_column,
+        complaints: UNKNOWN,
         path: format!("{}?{}", page.link("/jobs/"), page.request.other_tables(tag)),
         anchor: id,
         header_anchor: id,

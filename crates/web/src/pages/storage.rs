@@ -2,7 +2,7 @@
 use crate::app::AppPage;
 use crate::layout::{Header, Needs, app_page, fact, folding, listing_table};
 use crate::request::{Problem, Result};
-use crate::table::{Column, Table, page_number, required_number};
+use crate::table::{Column, Table, UNKNOWN, page_number, required_number};
 use crate::text::{java_order, text};
 use maud::{Markup, PreEscaped, html};
 use shs_format::proto::{RddDataDistribution, RddStorageInfo, StreamBlock};
@@ -232,6 +232,8 @@ fn block_table(page: &AppPage, number: i32, rdd: &RddStorageInfo) -> Result<Mark
             Column::new("Size on Disk", "", Some(|a, b| a.disk.cmp(&b.disk))),
             Column::new("Executors", "", Some(|a, b| java_order(&a.executors, &b.executors))),
         ],
+        default_sort: "Block Name",
+        complaints: UNKNOWN,
         path: page.link(&format!("/storage/rdd/?id={}", rdd.id)),
         anchor: "",
         header_anchor: "block",

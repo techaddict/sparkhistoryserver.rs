@@ -3,8 +3,14 @@ use crate::app::AppPage;
 use crate::request::Request;
 use crate::text::{double, text};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
+use regex::Regex;
 use shs_api::SPARK_VERSION;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+/// The name of an error at the start of its message, such as `[DIVIDE_BY_ZERO]`.
+static ERROR_KIND: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([A-Z][A-Z_.]+[A-Z])]").expect("the pattern is valid"));
 
 /// Which scripts and styles a page needs besides the common ones.
 #[derive(Clone, Copy, Default)]
@@ -260,6 +266,21 @@ pub fn foldable(
             (heading)
         }
         ."collapsible-table collapse".show[open] id=(target) { (content) }
+    }
+}
+
+/// The table cell of an error: its kind or its first line, and the rest folded away.
+pub fn error_cell(message: &str) -> Markup {
+    let kind = ERROR_KIND.captures(message).map(|found| found.extract::<1>().1[0]);
+    let first_part = |end: char| message.split_once(end).map(|(start, _)| start);
+    let brief = kind.or_else(|| first_part('\n')).or_else(|| first_part(':'));
+    html! {
+        td {
+            (text(brief.unwrap_or(message)))
+            @if brief.is_some() {
+                (details("stacktrace-details", html! { pre { (text(message)) } }))
+            }
+        }
     }
 }
 

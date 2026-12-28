@@ -24,8 +24,11 @@ pub struct Table<'a, T> {
     pub tag: &'a str,
     pub id: &'a str,
     pub class: &'a str,
-    /// The first one is the order at the start, which is the other way round then.
     pub columns: Vec<Column<'a, T>>,
+    /// The column that gives the order at the start, which is the other way round then.
+    pub default_sort: &'a str,
+    /// What Spark says about a column that is not there, and about one that can't be sorted.
+    pub complaints: [&'a str; 2],
     /// The address of the page, with the parameters that aren't about this table.
     pub path: String,
     /// The part after `#` in the links of the pages, if any.
@@ -33,6 +36,9 @@ pub struct Table<'a, T> {
     /// The part after `#` in the links of the column names.
     pub header_anchor: &'a str,
 }
+
+/// The complaints of most tables.
+pub const UNKNOWN: [&str; 2] = ["Unknown column", "Unsortable column"];
 
 /// The part of a table that a request asks for.
 struct Choice {
@@ -66,11 +72,11 @@ impl<T> Table<'_, T> {
         mut rows: Vec<T>,
         row: impl Fn(&T) -> Markup,
     ) -> Result<Markup> {
-        let choice = Choice::read(request, self.tag, self.columns[0].name)?;
+        let choice = Choice::read(request, self.tag, self.default_sort)?;
         let column = self.columns.iter().find(|column| column.name == choice.sort);
-        let column = column.ok_or_else(|| bad(format!("Unknown column: {}", choice.sort)))?;
-        let order =
-            column.order.ok_or_else(|| bad(format!("Unsortable column: {}", choice.sort)))?;
+        let [unknown, unsortable] = self.complaints;
+        let wrong = |complaint: &str| bad(format!("{complaint}: {}", choice.sort));
+        let order = column.ok_or_else(|| wrong(unknown))?.order.ok_or_else(|| wrong(unsortable))?;
         match choice.descending {
             true => rows.sort_by(|a, b| order(b, a)),
             false => rows.sort_by(order),

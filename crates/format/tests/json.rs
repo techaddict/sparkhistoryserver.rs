@@ -56,3 +56,12 @@ const NAMES: [&str; 23] = [
 fn a_time_that_is_not_known_yet_is_just_before_1970() {
     assert_eq!(shs_format::json::format_date(-1), "1969-12-31T23:59:59.999GMT");
 }
+
+#[test]
+fn reports_have_one_form_of_a_date() {
+    use shs_format::json::streaming_time;
+    assert_eq!(streaming_time("2026-12-24T19:56:34.683Z"), Some(1_798_142_194_683));
+    for text in ["", "now", "2026-12-24T19:56:34Z", "é026-12-24T19:56:34.683Z"] {
+        assert_eq!(streaming_time(text), None, "{text}");
+    }
+}

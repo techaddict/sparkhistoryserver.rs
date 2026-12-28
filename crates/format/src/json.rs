@@ -30,6 +30,14 @@ pub fn resource_map<S: Serializer>(
     serializer.collect_map(entries.iter().map(|entry| (&entry.key, &entry.value)))
 }
 
+/// Reads `2026-12-24T19:56:34.683Z`, the only form of a date in reports about streaming queries.
+pub fn streaming_time(text: &str) -> Option<i64> {
+    let number = |from: usize, len: usize| text.get(from..from + len)?.parse::<i64>().ok();
+    let day = days(number(0, 4)?, number(5, 2)?)? + number(8, 2)? - 1;
+    let seconds = ((day * 24 + number(11, 2)?) * 60 + number(14, 2)?) * 60 + number(17, 2)?;
+    Some(seconds * 1000 + number(20, 3)?)
+}
+
 /// Days since 1970 to a date, after Howard Hinnant's `civil_from_days`.
 pub fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
