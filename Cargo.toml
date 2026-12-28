@@ -17,7 +17,6 @@ crc32c = "0.6"
 fancy-regex = "0.22"
 form_urlencoded = "1"
 futures-util = "0.3"
-hadoop-native = "0.2"
 hdfs-native = "0.16"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }

@@ -2397,13 +2397,14 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
- "hadoop-native",
  "hdfs-native",
  "object_store",
  "regex",
+ "roxmltree",
  "shs-format",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

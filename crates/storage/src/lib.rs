@@ -3,19 +3,27 @@ mod cache;
 mod hdfs;
 mod listing;
 mod s3;
+mod settings;
 mod stream;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use cache::Cached;
-use hadoop_native::config::Configuration;
+use settings::Settings;
 use shs_format::place::{Place, Remote};
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::{Error, ErrorKind};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 use tokio::runtime::Runtime;
+use tokio::time::timeout;
 
 /// How much of the files that were read stays in memory.
 const CACHE_BYTES: usize = 256 << 20;
+
+/// How long anyone waits for an answer, with all tries. A page holds one of the server's threads until
+/// then.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Opens places by their address.
 pub struct Storage {
@@ -29,6 +37,12 @@ impl Storage {
     /// Uses these settings of Hadoop, such as `fs.s3a.endpoint`, and those in the files of
     /// `HADOOP_CONF_DIR`. As in Spark, a key for S3 in the environment comes before those files.
     pub fn new(mut settings: HashMap<String, String>) -> Self {
+        // A token only goes with the key from the same place, which may have none.
+        let keys = settings.keys().filter_map(|name| name.strip_suffix(".access.key"));
+        let tokens: Vec<_> = keys.map(|start| format!("{start}.session.token")).collect();
+        for token in tokens {
+            settings.entry(token).or_default();
+        }
         let names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"];
         if let [Ok(key), Ok(secret), token] = names.map(std::env::var)
             && !settings.contains_key("fs.s3a.access.key")
@@ -48,21 +62,23 @@ impl Storage {
         if scheme == "file" {
             return Ok(Place::from(&format!("/{}", rest.trim_start_matches('/'))));
         }
-        let rest =
-            rest.strip_prefix('/').with_context(|| format!("{address} is not an address"))?;
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let (host, path) = match rest.strip_prefix('/') {
+            Some(rest) => rest.split_once('/').unwrap_or((rest, "")),
+            // Hadoop takes this too.
+            None if scheme == "hdfs" => ("", rest),
+            None => bail!("{address} is not an address"),
+        };
         // The same place always gets the same address.
         let scheme = if ["s3", "s3n"].contains(&scheme) { "s3a" } else { scheme };
         let mut url = format!("{scheme}://{host}");
-        let settings = || {
-            let settings = Configuration::new(None, Some(self.settings.clone()));
-            settings.context("read the files of HADOOP_CONF_DIR")
-        };
-        if url == "hdfs://"
-            && let Some(default) = settings()?.get("fs.defaultFS")
-            && let Some(rest) = default.strip_prefix(&url)
-        {
-            url.push_str(rest.split('/').next().unwrap_or_default());
+        let settings =
+            || Settings::read(&self.settings).context("read the files of HADOOP_CONF_DIR");
+        if url == "hdfs://" {
+            let settings = settings()?;
+            let default = settings.get("fs.defaultFS")?.and_then(|url| url.strip_prefix("hdfs://"));
+            let host = default.and_then(|rest| rest.split('/').next()).unwrap_or_default();
+            ensure!(!host.is_empty(), "{address} has no server, and neither has fs.defaultFS");
+            url.push_str(host);
         }
         let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(remote) = opened.get(&url) {
@@ -88,8 +104,15 @@ impl Storage {
 
 /// The clients are asynchronous, and the rest of the server's work is not. This must not be called
 /// from asynchronous code.
-fn wait<T>(work: impl Future<Output = T>) -> T {
-    runtime().block_on(work)
+fn wait<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    runtime().block_on(answer(work))
+}
+
+async fn answer<T>(work: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+    timeout(PATIENCE, work).await.unwrap_or_else(|_| {
+        let seconds = PATIENCE.as_secs();
+        Err(Error::new(ErrorKind::TimedOut, format!("no answer within {seconds} s")))
+    })
 }
 
 fn runtime() -> &'static Runtime {
@@ -116,9 +139,11 @@ mod tests {
         assert_ne!(place("s3a://bucket/a"), place("s3a://other/a"));
         assert_eq!(place("hdfs:///a"), place("hdfs://127.0.0.1:1/a"));
         assert_eq!(place("hdfs:///a").to_string(), "hdfs://127.0.0.1:1/a");
+        assert_eq!(place("hdfs:/a/b"), place("hdfs:///a/b"));
         assert_eq!(place("file:///a/b"), Place::from("/a/b"));
         // Names on a disk can have anything.
         assert_eq!(place("/a:/b"), Place::from("/a:/b"));
         assert!(storage.place("ftp://host/a").is_err() && storage.place("s3a:///a").is_err());
+        assert!(storage.place("s3a:/a").is_err());
     }
 }

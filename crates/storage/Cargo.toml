@@ -9,12 +9,13 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
-hadoop-native.workspace = true
 hdfs-native.workspace = true
 object_store.workspace = true
 regex.workspace = true
+roxmltree.workspace = true
 shs-format = { path = "../format" }
 tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

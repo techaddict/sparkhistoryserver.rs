@@ -1,27 +1,32 @@
 //! S3 and storage with the same interface, with the settings of Hadoop's S3A.
 use crate::listing::Connector;
-use crate::{runtime, stream, wait};
+use crate::settings::Settings;
+use crate::{answer, runtime, stream, wait};
 use anyhow::{Result, ensure};
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream as streams};
-use hadoop_native::config::Configuration;
-use object_store::aws::{AmazonS3, AmazonS3Builder, resolve_bucket_region};
+use futures_util::{StreamExt, TryFutureExt, TryStreamExt, stream as streams};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AwsCredential, resolve_bucket_region};
+use object_store::client::HttpError;
+use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as Key;
 use object_store::{
-    ClientOptions, Error, GetOptions, GetResult, ObjectMeta, ObjectStore, ObjectStoreExt,
-    RetryConfig, WriteMultipart,
+    BackoffConfig, ClientOptions, Error, GetOptions, GetResult, ObjectMeta, ObjectStore,
+    ObjectStoreExt, RetryConfig, RetryError, StaticCredentialProvider, WriteMultipart,
 };
 use regex::Regex;
 use shs_format::place::{Entry, Listed, Remote};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read};
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::LazyLock;
+use std::sync::Arc;
 use std::time::Duration;
 
-/// Someone may be waiting for a page.
-const RETRY: Duration = Duration::from_secs(30);
+/// How long a request is tried again, and the longest time between two tries. This ends before
+/// `PATIENCE`, so that the error says what is wrong.
+const RETRY: Duration = Duration::from_secs(25);
+const PAUSE: Duration = Duration::from_secs(3);
 /// Above this, a file is sent in several requests.
 const PART: usize = 16 << 20;
 /// A file is read from its start in requests of this size, and so many at once. In a single one, the
@@ -36,52 +41,66 @@ pub struct S3 {
 }
 
 impl S3 {
-    pub fn new(url: &str, bucket: &str, settings: &Configuration) -> Result<Self> {
+    pub fn new(url: &str, bucket: &str, settings: &Settings) -> Result<Self> {
         ensure!(!bucket.is_empty(), "the address has no bucket");
-        let get = |name: &str| {
-            let own = settings.get(&format!("fs.s3a.bucket.{bucket}.{name}"));
-            let value = own.or_else(|| settings.get(&format!("fs.s3a.{name}")));
-            value.map(str::trim).filter(|value| !value.is_empty())
+        let own = format!("fs.s3a.bucket.{bucket}");
+        let get = |name: &str| match settings.get(&format!("{own}.{name}")) {
+            Ok(None) => settings.get(&format!("fs.s3a.{name}")),
+            found => found,
         };
+        let is_set = |name: &str, default: bool| -> Result<bool> {
+            let value = get(name)?.unwrap_or_default().to_lowercase();
+            Ok(value.parse().unwrap_or(default))
+        };
+        let mut retry = RetryConfig { retry_timeout: RETRY, ..Default::default() };
+        // The time is the limit.
+        retry.max_retries = usize::MAX;
+        retry.backoff = BackoffConfig { max_backoff: PAUSE, ..Default::default() };
         // Without a key in the settings, this finds one in the environment, or asks the machine.
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .with_http_connector(Connector::default())
-            .with_retry(RetryConfig { retry_timeout: RETRY, ..Default::default() });
-        if let (Some(key), Some(secret)) = (get("access.key"), get("secret.key")) {
-            builder = builder.with_access_key_id(key).with_secret_access_key(secret);
-            if let Some(token) = get("session.token") {
-                builder = builder.with_token(token);
+            .with_retry(retry);
+        // All parts of a key are from the same place, as a token only fits to its key.
+        for start in [own.as_str(), "fs.s3a"] {
+            let part = |name: &str| settings.get(&format!("{start}.{name}"));
+            if let (Some(key), Some(secret)) = (part("access.key")?, part("secret.key")?) {
+                let credential = AwsCredential {
+                    key_id: key.to_owned(),
+                    secret_key: secret.to_owned(),
+                    token: part("session.token")?.map(str::to_owned),
+                };
+                let provider = StaticCredentialProvider::new(credential);
+                builder = builder.with_credentials(Arc::new(provider));
+                break;
             }
         }
-        let providers = get("aws.credentials.provider").unwrap_or_default();
+        let providers = get("aws.credentials.provider")?.unwrap_or_default();
         if providers.ends_with("AnonymousAWSCredentialsProvider") {
             builder = builder.with_skip_signature(true);
         }
-        let endpoint = get("endpoint").filter(|endpoint| *endpoint != "s3.amazonaws.com");
-        if let Some(endpoint) = endpoint {
-            let plain = get("connection.ssl.enabled").is_some_and(|value| value == "false");
-            let endpoint = match endpoint.contains("://") {
-                true => endpoint.to_owned(),
-                false => format!("{}://{endpoint}", if plain { "http" } else { "https" }),
-            };
-            let by_path = get("path.style.access").is_some_and(|value| value == "true");
-            let (scheme, host) = endpoint.split_once("://").unwrap_or_default();
+        let mut region = get("endpoint.region")?.map(str::to_owned);
+        let secure = is_set("connection.ssl.enabled", true)?;
+        let endpoint = get("endpoint")?.unwrap_or_default();
+        let (scheme, host) =
+            endpoint.split_once("://").unwrap_or((if secure { "https" } else { "http" }, endpoint));
+        let host = host.trim_end_matches('/');
+        if !["", "s3.amazonaws.com"].contains(&host) {
+            let by_path = is_set("path.style.access", false)? || is_ip_address(host);
             builder = builder.with_allow_http(scheme == "http");
             builder = builder.with_virtual_hosted_style_request(!by_path);
             builder = builder.with_endpoint(match by_path {
-                true => endpoint,
+                true => format!("{scheme}://{host}"),
                 false => format!("{scheme}://{bucket}.{host}"),
             });
-        }
-        let region = get("endpoint.region").map(str::to_owned).or_else(|| {
-            let known = ["AWS_REGION", "AWS_DEFAULT_REGION"].map(std::env::var);
-            if endpoint.is_some() || known.iter().any(Result::is_ok) {
-                return None;
-            }
+            region = region.or_else(|| region_of(host));
+        } else if region.is_none()
+            && ["AWS_REGION", "AWS_DEFAULT_REGION"].iter().all(|name| std::env::var(name).is_err())
+        {
             // S3 tells it to anyone. If that fails, the first request says what is wrong.
-            wait(resolve_bucket_region(bucket, &ClientOptions::default())).ok()
-        });
+            let options = ClientOptions::default();
+            region = wait(resolve_bucket_region(bucket, &options).map_err(failed)).ok();
+        }
         if let Some(region) = region {
             builder = builder.with_region(region);
         }
@@ -100,31 +119,70 @@ impl S3 {
     }
 }
 
-/// Another file can take the place of one that is being read. Then the old one is not there any more.
-fn failed(error: Error) -> std::io::Error {
-    let kind = match error {
-        Error::NotFound { .. } | Error::Precondition { .. } => ErrorKind::NotFound,
-        _ => ErrorKind::Other,
-    };
-    let mut text = error.to_string();
-    // The first cause, such as a refused connection, is not always in it.
-    let causes = std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
-    if let Some(cause) = causes.last().map(|cause| cause.to_string())
-        && !text.contains(&cause)
-    {
-        text += &format!(": {cause}");
+fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
     }
-    std::io::Error::new(kind, same_text(&text))
 }
 
-/// Without what is different each time, so that the server can say once that S3 is away.
-fn same_text(error: &str) -> String {
-    static DIFFERENT: LazyLock<Regex> = LazyLock::new(|| {
-        let took = r" in [\d.]+(ns|µs|ms|s)(, after \d+ retries)?";
-        let request = r"(?s)<(RequestId|HostId)>.*?</(RequestId|HostId)>";
-        Regex::new(&format!("{took}|{request}")).expect("the pattern is valid")
-    });
-    DIFFERENT.replace_all(error, "").into_owned()
+/// There can't be a name of a bucket before one.
+fn is_ip_address(host: &str) -> bool {
+    without_port(host).trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+}
+
+/// The region in the name of a server, found as in Hadoop's `DefaultS3ClientFactory`.
+fn region_of(host: &str) -> Option<String> {
+    let host = without_port(host);
+    let find = |pattern: &str| {
+        let found = Regex::new(pattern).expect("the pattern is valid").captures(host)?;
+        Some(found[1].to_owned())
+    };
+    find(r"^(?:.+\.)?([a-z0-9-]+)\.vpce\.amazonaws\.com(?:\.cn)?$")
+        .or_else(|| find(r"^(?:.+\.)?s3[.-]([a-z0-9-]+)\.amazonaws\.com$"))
+        .or_else(|| find(r"^(?:.+\.)?([a-z0-9-]+)\.amazonaws\.com$"))
+        .or_else(|| find(r"^(?:.+\.)?s3[.-]([a-z0-9-]+)\."))
+}
+
+/// Another file can take the place of one that is being read. Then the old one is not there any more.
+fn failed(error: Error) -> std::io::Error {
+    let causes =
+        || std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
+    let answer = causes().find_map(|cause| cause.downcast_ref::<RetryError>());
+    let status = answer.and_then(|answer| answer.status());
+    let is_away = match status {
+        Some(status) => status.is_server_error() || status.as_u16() == 429,
+        None => answer.is_some() || causes().any(|cause| cause.is::<HttpError>()),
+    };
+    let kind = match error {
+        Error::NotFound { .. } | Error::Precondition { .. } => ErrorKind::NotFound,
+        _ if is_away => ErrorKind::TimedOut,
+        _ => ErrorKind::Other,
+    };
+    let text = match status {
+        Some(status) => {
+            let reason = answer.and_then(|answer| answer.body()).map(reason).unwrap_or_default();
+            format!("the storage answered {status}{reason}")
+        }
+        // The first cause, such as a refused connection. What comes before it has the time.
+        None if is_away => {
+            let cause = causes().last().map(|cause| cause.to_string()).unwrap_or_default();
+            format!("no answer: {cause}")
+        }
+        None => error.to_string(),
+    };
+    std::io::Error::new(kind, text)
+}
+
+/// What an answer of S3 says about an error. The rest of it is different each time, and can have the
+/// token of the request.
+fn reason(answer: &str) -> String {
+    let text = |name: &str| {
+        let (_, rest) = answer.split_once(&format!("<{name}>"))?;
+        Some(rest.split_once(&format!("</{name}>"))?.0)
+    };
+    let found: Vec<_> = ["Code", "Message"].into_iter().filter_map(text).collect();
+    if found.is_empty() { String::new() } else { format!(" ({})", found.join(": ")) }
 }
 
 fn key(path: &str) -> Result<Key> {
@@ -148,29 +206,50 @@ impl Remote for S3 {
     fn entry(&self, path: &str) -> Result<Option<Entry>> {
         let key = key(path)?;
         let Some(name) = key.filename() else { return Ok(Some(folder(""))) };
-        match wait(self.store.head(&key)) {
+        match wait(self.store.head(&key).map_err(failed)) {
             Ok(meta) => return Ok(Some(file(name, &meta))),
-            Err(Error::NotFound { .. }) => {}
-            Err(error) => return Err(failed(error).into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
-        let first = wait(self.store.list(Some(&key)).try_next()).map_err(failed)?;
+        let first = wait(self.store.list(Some(&key)).try_next().map_err(failed))?;
         Ok(first.map(|_| folder(name)))
     }
 
     fn list(&self, path: &str) -> Result<Vec<Entry>> {
         let base = key(path)?;
-        let found = wait(self.store.list_with_delimiter(Some(&base))).map_err(failed)?;
-        let folders = found.common_prefixes.iter().filter_map(|key| key.filename()).map(folder);
-        // Hadoop makes an empty file for a folder, which has the folder's name here.
-        let files = found.objects.iter().filter(|meta| meta.location != base);
-        let files = files.filter_map(|meta| Some(file(meta.location.filename()?, meta)));
-        Ok(folders.chain(files).collect())
+        let prefix = Some(format!("{base}/")).filter(|prefix| prefix != "/");
+        let (mut found, mut next) = (Vec::new(), None);
+        // Each request has its time, as a large folder takes many.
+        loop {
+            let options = PaginatedListOptions {
+                delimiter: Some("/".into()),
+                page_token: next,
+                ..Default::default()
+            };
+            let page = wait(self.store.list_paginated(prefix.as_deref(), options).map_err(failed))?;
+            let folders = page.result.common_prefixes.iter();
+            found.extend(folders.filter_map(|key| key.filename()).map(folder));
+            // Hadoop makes an empty file for a folder, which has the folder's name here.
+            let files = page.result.objects.iter().filter(|meta| meta.location != base);
+            found.extend(files.filter_map(|meta| Some(file(meta.location.filename()?, meta))));
+            next = page.page_token;
+            if next.is_none() {
+                return Ok(found);
+            }
+        }
     }
 
     /// A request gives 1,000 files whichever folder they are in, so this asks for all of them.
     fn folders(&self, path: &str, _: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
         let base = key(path)?;
-        let all: Vec<_> = wait(self.store.list(Some(&base)).try_collect()).map_err(failed)?;
+        let mut left = self.store.list(Some(&base)).map_err(failed);
+        let all: Vec<_> = runtime().block_on(async {
+            let mut all = Vec::new();
+            while let Some(meta) = answer(left.try_next()).await? {
+                all.push(meta);
+            }
+            Ok::<_, std::io::Error>(all)
+        })?;
         let mut folders: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
         for meta in &all {
             let Some(names) = meta.location.prefix_match(&base) else { continue };
@@ -185,13 +264,13 @@ impl Remote for S3 {
 
     fn read(&self, path: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
         let key = key(path)?;
-        let bytes = wait(self.store.get_range(&key, offset..offset + len as u64));
-        Ok(bytes.map_err(failed)?.into())
+        let bytes = self.store.get_range(&key, offset..offset + len as u64);
+        Ok(wait(bytes.map_err(failed))?.into())
     }
 
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         let (key, this) = (key(path)?, self.clone());
-        let (first, size, tag) = wait(async {
+        let first = async {
             let first = match self.piece(&key, 0..PIECE, None).await {
                 Ok(first) => first,
                 // An empty file has no first piece.
@@ -202,8 +281,8 @@ impl Remote for S3 {
             };
             let (size, tag) = (first.meta.size, first.meta.e_tag.clone());
             Ok((first.bytes().await?, size, tag))
-        })
-        .map_err(failed)?;
+        };
+        let (first, size, tag) = wait(first.map_err(failed))?;
         let rest = streams::iter((PIECE..size).step_by(PIECE as usize)).map(move |start| {
             let (store, key, tag) = (this.clone(), key.clone(), tag.clone());
             // On its own, so that it doesn't run out of time while the reader is busy.
@@ -217,14 +296,17 @@ impl Remote for S3 {
         Ok(stream::read(Box::pin(all.map_err(failed)), 1))
     }
 
+    /// The client has a limit for each request, and nobody waits for a page meanwhile.
     fn put(&self, path: &str, from: &Path) -> Result<()> {
         let key = key(path)?;
         let mut input = std::fs::File::open(from)?;
         if input.metadata()?.len() <= PART as u64 {
-            wait(self.store.put(&key, std::fs::read(from)?.into())).map_err(failed)?;
+            runtime()
+                .block_on(self.store.put(&key, std::fs::read(from)?.into()))
+                .map_err(failed)?;
             return Ok(());
         }
-        wait(async {
+        runtime().block_on(async {
             let upload = self.store.put_multipart(&key).await.map_err(failed)?;
             let mut upload = WriteMultipart::new_with_chunk_size(upload, PART);
             let mut piece = vec![0; PART];
@@ -250,7 +332,7 @@ impl Remote for S3 {
     }
 
     fn remove(&self, path: &str) -> Result<()> {
-        Ok(wait(self.store.delete(&key(path)?)).map_err(failed)?)
+        Ok(wait(self.store.delete(&key(path)?).map_err(failed))?)
     }
 }
 
@@ -259,13 +341,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_same_problem_has_the_same_text() {
-        let away = |time| {
-            same_text(&format!("Error performing GET http://a/b{time}, max_retries: 10 - refused"))
+    fn an_error_has_nothing_of_the_request() {
+        let answer = |time| {
+            format!(
+                "<?xml version=\"1.0\"?><Error><Code>ExpiredToken</Code><Message>The token has \
+                 expired.</Message><Token-0>secret</Token-0><ServerTime>{time}</ServerTime></Error>"
+            )
         };
-        assert_eq!(away(" in 2.500820034s, after 10 retries"), away(" in 13.1ms"));
-        let denied = |id| format!("403 Forbidden: <Code>No</Code><RequestId>{id}</RequestId>");
-        assert_eq!(same_text(&denied("1A")), same_text(&denied("2B")));
-        assert!(same_text(&denied("1A")).contains("<Code>No</Code>"));
+        assert_eq!(reason(&answer("1")), " (ExpiredToken: The token has expired.)");
+        assert_eq!(reason(&answer("1")), reason(&answer("2")));
+        assert_eq!(reason("<html>secret</html>"), "");
+    }
+
+    #[test]
+    fn a_server_can_have_its_region_in_its_name() {
+        for (host, region) in [
+            ("s3.eu-west-1.amazonaws.com", "eu-west-1"),
+            ("s3-eu-west-1.amazonaws.com:443", "eu-west-1"),
+            ("s3.dualstack.eu-west-1.amazonaws.com", "eu-west-1"),
+            ("s3-fips.us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+            ("bucket.vpce-1a-2b.s3.us-west-2.vpce.amazonaws.com", "us-west-2"),
+            ("s3.cn-north-1.amazonaws.com.cn", "cn-north-1"),
+        ] {
+            assert_eq!(region_of(host).as_deref(), Some(region), "{host}");
+        }
+        for host in ["127.0.0.1:9000", "minio.example.com", "localhost:9000"] {
+            assert_eq!(region_of(host), None);
+        }
+        for (host, is) in [("127.0.0.1:9000", true), ("[::1]:9000", true), ("a.b:1", false)] {
+            assert_eq!(is_ip_address(host), is, "{host}");
+        }
     }
 }
