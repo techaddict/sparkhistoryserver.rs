@@ -5,6 +5,7 @@ use crate::response::{Failure, Reply, bad_request, json, not_found};
 use anyhow::Result;
 use base64::Engine;
 use base64::alphabet::URL_SAFE;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::Serialize;
 use shs_format::container::BlockKind;
@@ -51,8 +52,15 @@ struct OperationView {
     only_statement: bool,
 }
 
-fn clients(app: &OpenApp) -> Result<Clients> {
-    let clients: Option<Clients> = app.reader.message(BlockKind::Clients, 0, 0)?;
+/// The two servers whose clients a log can have.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Server {
+    Connect = 0,
+    Thrift = 1,
+}
+
+pub fn clients(app: &OpenApp, server: Server) -> Result<Clients> {
+    let clients: Option<Clients> = app.reader.message(BlockKind::Clients, server as u64, 0)?;
     let mut clients = clients.unwrap_or_default();
     clients.sessions.retain(|session| !session.dropped);
     clients.operations.retain(|operation| !operation.dropped);
@@ -60,32 +68,44 @@ fn clients(app: &OpenApp) -> Result<Clients> {
 }
 
 pub fn sessions(app: &OpenApp, query: &Query) -> Reply {
-    let sessions = page(clients(app)?.sessions, query)?;
+    let sessions = page(clients(app, Server::Connect)?.sessions, query)?;
     json(&sessions.into_iter().map(session_view).collect::<Vec<_>>())
 }
 
 /// Two users can have a session with the same ID, so the request must name the user.
 pub fn session(app: &OpenApp, id: &str, query: &Query) -> Reply {
     let user = query.first("userId").ok_or_else(|| bad_request("userId is required."))?;
-    // There may be none at the end, but not too few or too many.
-    let padded = !user.contains('=') || user.len() % 4 == 0;
-    let user = BASE64.decode(user).ok().filter(|_| padded);
-    let user = user.ok_or_else(|| bad_request("userId must be a base64url-encoded string."))?;
-    let user = String::from_utf8_lossy(&user);
-    let mut sessions = clients(app)?.sessions.into_iter();
+    let user = decode_user(user)
+        .ok_or_else(|| bad_request("userId must be a base64url-encoded string."))?;
+    let mut sessions = clients(app, Server::Connect)?.sessions.into_iter();
     let session = sessions.find(|session| session.id == id && session.user == user);
     json(&session_view(session.ok_or_else(|| not_found(format!("unknown session id: {id}")))?))
 }
 
 pub fn operations(app: &OpenApp, query: &Query) -> Reply {
-    json(&operation_views(app, page(clients(app)?.operations, query)?)?)
+    json(&operation_views(app, page(clients(app, Server::Connect)?.operations, query)?)?)
 }
 
 pub fn operation(app: &OpenApp, query: &Query) -> Reply {
     let tag = query.given("jobTag").ok_or_else(|| bad_request("jobTag is required."))?;
-    let operation = clients(app)?.operations.into_iter().find(|operation| operation.key == tag);
+    let operation = clients(app, Server::Connect)?
+        .operations
+        .into_iter()
+        .find(|operation| operation.key == tag);
     let operation = operation.ok_or_else(|| not_found(format!("unknown jobTag: {tag}")))?;
     json(&operation_views(app, vec![operation])?.pop())
+}
+
+/// A user's name as it is in addresses.
+pub fn encode_user(user: &str) -> String {
+    URL_SAFE_NO_PAD.encode(user)
+}
+
+pub fn decode_user(text: &str) -> Option<String> {
+    // There may be no `=` at the end, but not too few or too many.
+    let padded = !text.contains('=') || text.len().is_multiple_of(4);
+    let user = BASE64.decode(text).ok().filter(|_| padded)?;
+    Some(String::from_utf8_lossy(&user).into_owned())
 }
 
 fn page<T>(all: Vec<T>, query: &Query) -> Result<Vec<T>, Failure> {
@@ -97,7 +117,7 @@ fn page<T>(all: Vec<T>, query: &Query) -> Result<Vec<T>, Failure> {
 }
 
 /// Until now for something that has not ended.
-fn time_between(start: i64, end: i64) -> i64 {
+pub fn time_between(start: i64, end: i64) -> i64 {
     (if end == 0 { crate::now() } else { end }) - start
 }
 
@@ -115,7 +135,7 @@ fn session_view(session: ClientSession) -> SessionView {
 fn operation_views(app: &OpenApp, operations: Vec<ClientOperation>) -> Result<Vec<OperationView>> {
     let ids: Vec<_> = operations.iter().map(|operation| operation.texts).collect();
     let mut views: Vec<_> = operations.into_iter().map(operation_view).collect();
-    app.reader.shared(BlockKind::ClientTexts, &ids, |at, texts: ClientTexts| {
+    texts(app, &ids, |at, texts| {
         let view = &mut views[at];
         view.statement = texts.statement;
         if !view.only_statement {
@@ -124,6 +144,15 @@ fn operation_views(app: &OpenApp, operations: Vec<ClientOperation>) -> Result<Ve
         Ok(())
     })?;
     Ok(views)
+}
+
+/// Calls `each` with the position of the ID and its texts.
+pub fn texts(
+    app: &OpenApp,
+    ids: &[i64],
+    mut each: impl FnMut(usize, ClientTexts) -> Result<()>,
+) -> Result<()> {
+    app.reader.shared(BlockKind::ClientTexts, ids, &mut each)
 }
 
 /// Without its texts.

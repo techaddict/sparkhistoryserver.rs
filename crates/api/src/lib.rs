@@ -1,7 +1,7 @@
 //! Spark's REST API over history files. `get` answers a request without any network, so tests can
 //! call it directly.
 pub mod app;
-mod connect;
+pub mod connect;
 mod dates;
 pub mod download;
 mod java_pattern;

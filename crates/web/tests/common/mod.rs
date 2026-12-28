@@ -48,7 +48,11 @@ pub fn check(site: &Site, name: &str, address: &str) {
     let page = get(site, address);
     assert!(page.starts_with("<!DOCTYPE html>"), "{address}: {page}");
     // One tag per line, so that `git diff` shows what changed.
-    let page = page.replace("><", ">\n<");
+    let mut page = page.replace("><", ">\n<");
+    if let Some((before, after)) = page.split_once("Time since start: </strong>") {
+        let (_, after) = after.split_once("</li>").unwrap();
+        page = format!("{before}Time since start: </strong>LONG</li>{after}");
+    }
     if std::env::var_os("SAVE_PAGES").is_some() {
         fs::write(&file, &page).unwrap();
     }

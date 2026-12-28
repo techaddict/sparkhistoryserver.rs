@@ -18,10 +18,10 @@ mod timeline;
 
 use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
-use maud::{Markup, html};
+use maud::Markup;
 use pages::{
-    environment, executors, home, job, jobs, query, sql, stage, stages, statistics, storage,
-    streaming,
+    clients, environment, executors, home, job, jobs, query, sql, stage, stages, statistics,
+    storage, streaming,
 };
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
@@ -167,10 +167,10 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
         (Tab::Sql, "") => Ok(sql::show(page)),
         (Tab::Streaming, "statistics") => statistics::show(page),
         (Tab::Streaming, "") => streaming::show(page),
-        _ => {
-            let content = html! { p { "This server does not have this page yet." } };
-            Ok(layout::app_page(page, tab.name(), layout::Needs::default(), content))
-        }
+        (Tab::Connect | Tab::Thrift, "session") => clients::session(page),
+        (Tab::Connect | Tab::Thrift, "") => clients::show(page),
+        // `Tab::pages` has no other names.
+        _ => Err(request::bad(format!("Unknown page: {name}"))),
     }
 }
 

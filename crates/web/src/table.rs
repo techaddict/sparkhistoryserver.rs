@@ -49,14 +49,16 @@ struct Choice {
 
 impl Choice {
     fn read(request: &Request, tag: &str, default_sort: &str) -> Result<Self> {
-        let sort = match request.param(&format!("{tag}.sort")) {
-            Some(sort) => decode(sort)?,
-            None => default_sort.to_owned(),
-        };
+        let sort = sort_column(request, tag)?.unwrap_or_else(|| default_sort.to_owned());
         let descending = request.flag(&format!("{tag}.desc"))?.unwrap_or(sort == default_sort);
         let page_size = request.number(&format!("{tag}.pageSize"), 100)?;
         Ok(Self { sort, descending, page_size })
     }
+}
+
+/// The column that the request sorts by.
+pub fn sort_column(request: &Request, tag: &str) -> Result<Option<String>> {
+    request.param(&format!("{tag}.sort")).map(decode).transpose()
 }
 
 /// The page to show. Spark reads it before anything else, even for a table without rows.
@@ -69,8 +71,21 @@ impl<T> Table<'_, T> {
         &self,
         request: &Request,
         page: i32,
-        mut rows: Vec<T>,
+        rows: Vec<T>,
         row: impl Fn(&T) -> Markup,
+    ) -> Result<Markup> {
+        self.show_some(request, page, rows, |shown| {
+            Ok(html! { @for item in shown { (row(item)) } })
+        })
+    }
+
+    /// `body` gets only the rows of the page, for rows that take work to show.
+    pub fn show_some(
+        &self,
+        request: &Request,
+        page: i32,
+        mut rows: Vec<T>,
+        body: impl FnOnce(&mut [T]) -> Result<Markup>,
     ) -> Result<Markup> {
         let choice = Choice::read(request, self.tag, self.default_sort)?;
         let column = self.columns.iter().find(|column| column.name == choice.sort);
@@ -88,7 +103,8 @@ impl<T> Table<'_, T> {
         let page = if page <= 0 { 1 } else { page.min(pages) };
         let start = page.wrapping_sub(1).wrapping_mul(size).max(0) as usize;
         let end = count.min(page.wrapping_mul(size)).max(0) as usize;
-        let shown = rows.get(start..end).unwrap_or_default();
+        let shown = rows.get_mut(start..end).unwrap_or_default();
+        let body = body(shown)?;
 
         let desc = choice.descending;
         let sort = format!("{0}.sort={1}&{0}.desc={desc}", self.tag, encode_url(&choice.sort));
@@ -117,7 +133,7 @@ impl<T> Table<'_, T> {
                 (navigation.show(&format!("{}-top", self.id), &hidden))
                 table #(self.id) class=(self.class) {
                     thead { tr { @for column in &self.columns { (self.header(column, &choice)) } } }
-                    tbody { @for item in shown { (row(item)) } }
+                    tbody { (body) }
                 }
                 (navigation.show(&format!("{}-bottom", self.id), &hidden))
             }

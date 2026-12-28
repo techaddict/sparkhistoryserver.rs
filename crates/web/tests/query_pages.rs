@@ -1,4 +1,4 @@
-//! The pages about SQL queries and streaming queries.
+//! The pages about SQL queries, streaming queries, and the clients of Connect and Thrift servers.
 mod common;
 
 use common::{check, get, site};
@@ -18,6 +18,13 @@ fn pages_of_small_real_applications() {
             "statistics",
             "local-1798142190548/StreamingQuery/statistics/?id=adca2117-8ed2-46af-9d29-8ded8fcad743",
         ),
+        ("connect", "local-1798142229696/connect/"),
+        (
+            "connect-session",
+            "local-1798142229696/connect/session/?id=2fb2af1e-9267-4aba-8032-d5cdaccf05ac&userId=",
+        ),
+        ("thrift", "local-thrift/sqlserver/"),
+        ("thrift-session", "local-thrift/sqlserver/session/?id=s5"),
     ] {
         check(&site, name, &format!("/history/{page}"));
     }
@@ -31,6 +38,9 @@ fn pages_of_an_application_with_odd_names_and_numbers() {
         ("odd-query-with-parent", "SQL/execution/?id=12"),
         ("odd-streaming", "StreamingQuery/?completed.sort=Avg+Input+%2Fsec&completed.pageSize=3"),
         ("odd-statistics", "StreamingQuery/statistics/?id=13f38870-4fec-0f40-9efa-c2922f65ab4e"),
+        ("odd-connect", "connect/?sqlstat.sort=Duration&sqlstat.desc=true&sqlstat.pageSize=7"),
+        ("odd-connect-session", "connect/session/?id=s0&userId=YTti"),
+        ("odd-thrift", "sqlserver/?sessionstat.sort=User"),
     ] {
         check(&site, name, &format!("/history/app-odd/{page}"));
     }
@@ -67,12 +77,20 @@ fn wrong_parameters_get_sparks_answers() {
         ("SQL/execution/?id=x", "400 For input string: \"x\""),
         ("StreamingQuery/statistics/", "400 requirement failed: Missing id parameter"),
         ("StreamingQuery/statistics/?id=x", "400 Failed to find streaming query x"),
+        ("connect/session/", "400 requirement failed: Missing id parameter"),
+        ("connect/session/?id=s0", "400 requirement failed: Missing userId parameter"),
+        ("connect/session/?id=s0&userId=YTtix", "400 userId must be a base64url-encoded string."),
+        ("sqlserver/session/", "400 requirement failed: Missing id parameter"),
+        ("sqlserver/session/?id=x", "400 requirement failed: Invalid sessionID[x]"),
     ] {
         assert_eq!(get(&site, &format!("/history/app-odd/{page}")), answer, "{page}");
     }
     for (page, note) in [
         ("SQL/execution/?id=99999", "No information to display for query 99999"),
+        ("connect/session/?id=x&userId=YTti", "No information to display for session x"),
         ("StreamingQuery/?completed.sort=x", "Unknown Column: x"),
+        ("connect/?sqlstat.sort=x", "Unknown column: x"),
+        ("sqlserver/?sessionstat.sort=x", "Unknown column: x"),
     ] {
         let page = get(&site, &format!("/history/app-odd/{page}"));
         assert!(page.contains(note), "{page}");
@@ -86,6 +104,7 @@ fn every_script_and_style_that_these_pages_name_is_there() {
         "SQL/",
         "SQL/execution/?id=3",
         "StreamingQuery/statistics/?id=13f38870-4fec-0f40-9efa-c2922f65ab4e",
+        "connect/",
     ] {
         let page = get(&site, &format!("/history/app-odd/{page}"));
         for link in page.split('"').filter(|text| text.starts_with("/static/")) {
