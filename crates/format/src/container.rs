@@ -1,15 +1,18 @@
 //! File layout: MAGIC, version, blocks, index, index length, index checksum, MAGIC.
+use crate::place::{Entry, Place, open_file};
 use crate::proto::{BlockRef, Index, SharedBlock};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{File, Permissions};
 use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
 use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
@@ -21,6 +24,9 @@ pub const FILE_NAME: &str = "app.shs";
 pub const PART_NAME: &str = "app.shs.tmp";
 /// What `app.shs.tmp` lacks to be read while the application runs, or after it was killed.
 pub const INDEX_NAME: &str = "index.shs";
+/// Other storage than a disk has `app.shs.tmp` in parts, as most of it can't add to a file. The name
+/// of a part has the position at which it starts. It can grow, and then replaces those after it.
+const PART_START: &str = "part-";
 const INDEX_TEMP_NAME: &str = "index.shs.tmp";
 const ZSTD_LEVEL: i32 = 3;
 /// The most that a message may take unpacked: this much, or so many times its packed size. The
@@ -29,6 +35,8 @@ const MOST_UNPACKED: u64 = 256 << 20;
 const MOST_RATIO: u64 = 1000;
 /// Protobuf messages can't be larger, and packed ones are far smaller.
 const MOST_PACKED: u64 = 2 << 30;
+/// For `index.shs` on other storage, which has to be read as a whole.
+const MOST_INDEX: u64 = 1 << 30;
 /// `App` has little more than names, and a server keeps those of all applications.
 const MOST_APP: u64 = 16 << 20;
 
@@ -85,7 +93,7 @@ pub struct Writer {
     dir: PathBuf,
     offset: u64,
     /// A long application has millions, and this grows without copying all of them.
-    blocks: BTreeMap<(u32, u64, u64), Place>,
+    blocks: BTreeMap<(u32, u64, u64), Position>,
     /// For a save: the index of the blocks before those in `out`, and what they are read from.
     before: Vec<u8>,
     part: Option<File>,
@@ -93,7 +101,7 @@ pub struct Writer {
 }
 
 #[derive(Clone, Copy)]
-struct Place {
+struct Position {
     file: u32,
     crc32c: u32,
     offset: u64,
@@ -101,8 +109,8 @@ struct Place {
 }
 
 /// Several of these after another are one index.
-fn add_to_index(index: &mut Vec<u8>, (kind, key_a, key_b): (u32, u64, u64), place: &Place) {
-    let Place { file, crc32c, offset, len } = *place;
+fn add_to_index(index: &mut Vec<u8>, (kind, key_a, key_b): (u32, u64, u64), place: &Position) {
+    let Position { file, crc32c, offset, len } = *place;
     let block = BlockRef { kind, key_a, key_b, file, offset, len, crc32c };
     let one = Index { files: Vec::new(), blocks: vec![block] };
     one.encode(index).expect("a vector grows");
@@ -220,7 +228,7 @@ impl Writer {
     }
 
     fn write(&mut self, kind: BlockKind, keys: &[(u64, u64)], pieces: &[&[u8]]) -> Result<()> {
-        let mut place = Place { file: self.file, crc32c: 0, offset: self.offset, len: 0 };
+        let mut place = Position { file: self.file, crc32c: 0, offset: self.offset, len: 0 };
         for bytes in pieces {
             self.out.write_all(bytes)?;
             place.crc32c = crc32c::crc32c_append(place.crc32c, bytes);
@@ -303,17 +311,31 @@ enum Files {
     /// The folder of an application that was saved while it ran. The blocks of `index.shs` are in
     /// memory, because the writer replaces that file.
     Saved(PathBuf, Vec<u8>),
+    /// A folder on other storage. `index` is as in `Saved`, or empty when there was an `app.shs`.
+    Remote { dir: Place, parts: RwLock<Vec<Part>>, index: Vec<u8> },
+}
+
+/// A file on other storage that has a part of `app.shs` or all of it.
+#[derive(Clone, PartialEq)]
+struct Part {
+    start: u64,
+    entry: Entry,
 }
 
 impl Reader {
     /// Opens `app.shs`, or what was saved while the application ran.
-    pub fn open(dir: &Path) -> Result<Self> {
-        let first = match Self::open_once(dir) {
+    pub fn open(dir: impl Into<Place>) -> Result<Self> {
+        let place = dir.into();
+        let open_once = || match place.local() {
+            Some(dir) => Self::open_once(dir),
+            None => Self::open_remote(&place),
+        };
+        let first = match open_once() {
             Err(error) if is_not_found(&error) => error,
             found => return found,
         };
         // If the application ended just now, there is an `app.shs` this time, and it stays.
-        match Self::open_once(dir) {
+        match open_once() {
             Err(error) if is_not_found(&error) => Err(first),
             found => found,
         }
@@ -344,11 +366,29 @@ impl Reader {
         let part = open_file(&part).with_context(|| format!("open {}", part.display()))?;
         let sizes = [part.metadata()?.len(), index.metadata()?.len()];
         let blocks = read_index(&path.display(), &sizes, |at, len| read(&index, at, len))?;
-        // What comes after them is in `blocks` now.
-        let ends = blocks.values().filter(|block| block.file == 1);
-        let end = ends.map(|block| block.offset + block.len).max().unwrap_or(0);
-        let index = read(&index, 0, end as usize)?;
+        let index = read(&index, 0, end_in_index(&blocks))?;
         Ok(Self { files: Files::Saved(dir.to_owned(), index), blocks, advice: "" })
+    }
+
+    fn open_remote(dir: &Place) -> Result<Self> {
+        let mut parts = parts(dir)?;
+        let (blocks, mut index);
+        if let Some(done) = done(&parts) {
+            let path = dir.join(FILE_NAME);
+            index = Vec::new();
+            blocks = read_index(&path, &[done.size], |at, len| path.read(done, at, len))?;
+        } else {
+            let path = dir.join(INDEX_NAME);
+            index = read_whole(&path)?;
+            // After the index, as the blocks that an index needs are there before it.
+            parts = self::parts(dir)?;
+            let sizes = [end(&parts), index.len() as u64];
+            blocks = read_index(&path, &sizes, |at, len| Ok(index[at as usize..][..len].to_vec()))?;
+            index.truncate(end_in_index(&blocks));
+            index.shrink_to_fit();
+        }
+        let files = Files::Remote { dir: dir.clone(), parts: RwLock::new(parts), index };
+        Ok(Self { files, blocks, advice: "" })
     }
 
     /// Returns `None` when the job has no such block.
@@ -360,7 +400,7 @@ impl Reader {
                 let file = open_file(path).with_context(|| format!("open {}", path.display()))?;
                 read(&file, block.offset, len)?
             }
-            Files::Saved(_, index) if block.file == 1 => {
+            Files::Saved(_, index) | Files::Remote { index, .. } if block.file == 1 => {
                 index[block.offset as usize..][..len].to_vec()
             }
             Files::Saved(dir, _) => {
@@ -368,20 +408,23 @@ impl Reader {
                     format!("read {kind:?} block {key_a}/{key_b} of {}", dir.display())
                 });
             }
+            Files::Remote { dir, parts, .. } => read_remote(dir, parts, block)?,
         };
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
             "{kind:?} block {key_a}/{key_b} of {} is damaged{}",
-            self.path().display(),
+            self.path(),
             self.advice
         );
         Ok(Some(bytes))
     }
 
-    fn path(&self) -> PathBuf {
+    fn path(&self) -> Place {
         match &self.files {
-            Files::Done(path) => path.clone(),
-            Files::Saved(dir, _) => dir.join(INDEX_NAME),
+            Files::Done(path) => path.into(),
+            Files::Saved(dir, _) => (&dir.join(INDEX_NAME)).into(),
+            Files::Remote { dir, index, .. } if index.is_empty() => dir.join(FILE_NAME),
+            Files::Remote { dir, .. } => dir.join(INDEX_NAME),
         }
     }
 
@@ -398,7 +441,6 @@ impl Reader {
         };
         let fits = |len, most| {
             let (path, megabytes) = (self.path(), most >> 20);
-            let path = path.display();
             ensure!(
                 len <= most,
                 "{kind:?} block {key_a}/{key_b} of {path} would take over {megabytes} MB"
@@ -459,14 +501,78 @@ fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
     bail!("the file is gone or damaged, or was written again")
 }
 
-/// Opens nothing but a file, because others can write to the folder. A pipe would keep us waiting,
-/// and a device can have no end.
-fn open_file(path: &Path) -> std::io::Result<File> {
-    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
-    match file.metadata()?.is_file() {
-        true => Ok(file),
-        false => Err(std::io::Error::other("not a file")),
+/// The files that have what the writer has in `app.shs.tmp` or `app.shs`, in their order.
+fn parts(dir: &Place) -> Result<Vec<Part>> {
+    let found = dir.list()?;
+    if let Some(entry) = found.iter().find(|entry| entry.name == FILE_NAME) {
+        return Ok(vec![Part { start: 0, entry: entry.clone() }]);
     }
+    let start = |name: &OsStr| {
+        name.to_str()?.strip_prefix(PART_START)?.strip_suffix(".shs")?.parse::<u64>().ok()
+    };
+    let part = |entry: Entry| Some(Part { start: start(&entry.name)?, entry });
+    let mut parts: Vec<_> = found.into_iter().filter_map(part).collect();
+    parts.sort_by_key(|part| part.start);
+    Ok(parts)
+}
+
+/// `app.shs`, if there is one.
+fn done(parts: &[Part]) -> Option<&Entry> {
+    parts.first().map(|part| &part.entry).filter(|entry| entry.name == FILE_NAME)
+}
+
+/// Up to where there is no gap between the parts.
+fn end(parts: &[Part]) -> u64 {
+    parts.iter().fold(0, |end, part| match part.start <= end {
+        true => end.max(part.start.saturating_add(part.entry.size)),
+        false => end,
+    })
+}
+
+/// Reads all of `index.shs`. Another one can take its place at any time, so it can't be read in
+/// pieces.
+fn read_whole(path: &Place) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let read = path.open()?.take(MOST_INDEX + 1).read_to_end(&mut bytes);
+    read.with_context(|| format!("read {path}"))?;
+    ensure!(bytes.len() as u64 <= MOST_INDEX, "{path} is over {} MB", MOST_INDEX >> 20);
+    Ok(bytes)
+}
+
+/// Reads a block of what was `app.shs.tmp` or `app.shs` when the reader was opened. The parts can have
+/// been replaced since by a longer one, or by `app.shs`. Another writer in this folder starts its
+/// own, so only the checksum tells whose files they are.
+fn read_remote(dir: &Place, parts: &RwLock<Vec<Part>>, block: &BlockRef) -> Result<Vec<u8>> {
+    let mut known = parts.read().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut tries = 0;
+    loop {
+        let bytes = read_parts(dir, &known, block.offset, block.len as usize);
+        if bytes.as_ref().is_ok_and(|bytes| crc32c::crc32c(bytes) == block.crc32c) {
+            if tries > 0 {
+                *parts.write().unwrap_or_else(PoisonError::into_inner) = known;
+            }
+            return bytes;
+        }
+        let now = self::parts(dir)?;
+        if now == known || tries == 3 {
+            return bytes;
+        }
+        (known, tries) = (now, tries + 1);
+    }
+}
+
+/// A block can be in several parts, and several parts can have it.
+fn read_parts(dir: &Place, parts: &[Part], offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    while bytes.len() < len {
+        let at = offset + bytes.len() as u64;
+        let has = |part: &&Part| at.checked_sub(part.start).is_some_and(|at| at < part.entry.size);
+        let part = parts.iter().find(has).with_context(|| format!("{dir} lacks a part"))?;
+        let at = at - part.start;
+        let most = (part.entry.size - at).min((len - bytes.len()) as u64);
+        bytes.extend(dir.join(&part.entry.name).read(&part.entry, at, most as usize)?);
+    }
+    Ok(bytes)
 }
 
 fn read(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -480,6 +586,12 @@ fn is_not_found(error: &anyhow::Error) -> bool {
     error.is_some_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
+/// How much of `index.shs` has blocks. What comes after them is in `blocks` too.
+fn end_in_index(blocks: &HashMap<(u32, u64, u64), BlockRef>) -> usize {
+    let ends = blocks.values().filter(|block| block.file == 1);
+    ends.map(|block| block.offset + block.len).max().unwrap_or(0) as usize
+}
+
 /// Reads the index at the end of the last of the files that it is for.
 fn read_index(
     path: &dyn Display,
@@ -489,6 +601,8 @@ fn read_index(
     let size = sizes[sizes.len() - 1];
     ensure!(size >= HEADER_LEN + TRAILER_LEN, "{path} is too short");
 
+    // The end first, because other storage reads some more before it, and keeps that.
+    let trailer = read(size - TRAILER_LEN, TRAILER_LEN as usize)?;
     let header = read(0, HEADER_LEN as usize)?;
     ensure!(&header[..4] == MAGIC, "{path} is not a history file");
     let version = u16::from_le_bytes([header[4], header[5]]);
@@ -496,7 +610,6 @@ fn read_index(
         bail!("{path} has format version {version}, this server reads {VERSION}");
     }
 
-    let trailer = read(size - TRAILER_LEN, TRAILER_LEN as usize)?;
     ensure!(&trailer[8..] == MAGIC, "{path} is incomplete");
     let len = u32::from_le_bytes(trailer[..4].try_into()?) as u64;
     let crc = u32::from_le_bytes(trailer[4..8].try_into()?);

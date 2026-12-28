@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
+use shs_format::place::Place;
 use shs_format::proto::{
     App, Clients, Environment, ExecutorSummary, Executors, JobData, Jobs, RddGraph, RddStorageInfo,
     Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, SqlExecutions, StageData,
@@ -15,7 +16,6 @@ use shs_format::proto::{
 };
 use shs_format::tasks::TaskBlock;
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 const JOB_STATUSES: [&str; 4] = ["RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"];
@@ -42,7 +42,7 @@ pub struct Sections {
 }
 
 impl OpenApp {
-    pub fn open(dir: &Path) -> Result<Self> {
+    pub fn open(dir: impl Into<Place>) -> Result<Self> {
         let reader = Reader::open(dir)?;
         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
         let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();

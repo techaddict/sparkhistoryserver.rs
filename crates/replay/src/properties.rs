@@ -1,6 +1,6 @@
 //! The settings in a properties file, such as `spark-defaults.conf`, as Spark reads them.
 use anyhow::{Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub struct Properties(BTreeMap<String, String>);
 
@@ -11,6 +11,14 @@ impl Properties {
 
     pub fn text(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(String::as_str)
+    }
+
+    /// The settings whose names start with `prefix`, without it.
+    pub fn under(&self, prefix: &str) -> HashMap<String, String> {
+        let own = self.0.iter().filter_map(|(name, value)| {
+            Some((name.strip_prefix(prefix)?.to_owned(), value.clone()))
+        });
+        own.collect()
     }
 
     pub fn number(&self, name: &str, default: i32) -> Result<i32> {

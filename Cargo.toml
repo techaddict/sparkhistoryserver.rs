@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/format", "crates/replay", "crates/api", "crates/web", "crates/writer", "crates/cli"]
+members = ["crates/format", "crates/storage", "crates/replay", "crates/api", "crates/web", "crates/writer", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,11 +9,16 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 anyhow = "1"
+async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
+bytes = "1"
 crc32c = "0.6"
 fancy-regex = "0.22"
 form_urlencoded = "1"
+futures-util = "0.3"
+hadoop-native = "0.2"
+hdfs-native = "0.16"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 include_dir = "0.7"
@@ -24,6 +29,7 @@ libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
 maud = "0.27"
 mimalloc = { version = "0.1", default-features = false }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 percent-encoding = "2"
 prost = "0.14"
 prost-build = "0.14"

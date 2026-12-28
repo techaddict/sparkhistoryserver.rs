@@ -6,22 +6,23 @@ use crate::download::Download;
 use crate::query::Query;
 use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
 use crate::settings::Settings;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Serialize;
 use shs_format::container::{FILE_NAME, INDEX_NAME};
 use shs_format::json::date;
+use shs_format::place::{Entry, Place};
 use shs_format::proto::App;
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, PoisonError};
 
+/// How many files are opened at once. On S3 and HDFS this is mostly waiting.
+const AT_ONCE: usize = 32;
 /// For the files of logs only. What our Spark plugin wrote is the only copy.
 const ADVICE: &str = ". Delete this file and restart the server to convert the event log again";
 
@@ -42,23 +43,22 @@ struct Attempt {
 /// The folder in which our Spark plugin writes, with a folder for each application attempt.
 #[derive(Clone)]
 struct Written {
-    dir: PathBuf,
+    dir: Place,
     /// By the name of the folder.
     found: BTreeMap<OsString, Found>,
 }
 
 #[derive(Clone, Default)]
 struct Found {
-    version: Option<Version>,
+    /// When the folder last changed.
+    modified: i64,
+    /// The one that `app` was opened from.
+    file: Option<Entry>,
     /// The last one that could be read.
     app: Option<Arc<OpenApp>>,
     /// Why it could not be read the last time.
     problem: Option<String>,
 }
-
-/// Which file a folder has, with its size and when it last changed.
-#[derive(Clone, PartialEq)]
-struct Version(&'static str, u64, SystemTime);
 
 #[derive(Clone)]
 pub struct Library {
@@ -78,26 +78,27 @@ impl Library {
     /// Converts the logs that are new or changed since the last time, then opens all of them.
     /// A log that can't be read is skipped, and `report` is told why.
     pub fn open(
-        logs: &Path,
-        store: &Path,
+        logs: impl Into<Place>,
+        store: impl Into<Place>,
         limits: &Limits,
         mut report: impl FnMut(&str),
     ) -> Result<Self> {
+        let (logs, store) = (logs.into(), store.into());
         let scanned = crate::now();
         let mut apps: BTreeMap<String, Application> = BTreeMap::new();
-        let entries =
-            std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
+        let mut there: HashSet<OsString> = HashSet::new();
+        for entry in logs.list()? {
+            let name = entry.name.to_string_lossy();
+            // Spark skips hidden files too.
+            if !name.starts_with(['.', '_']) && (!entry.folder || name.starts_with("eventlog_v2_"))
+            {
+                there.insert(entry.name);
+            }
+        }
+        let names = there.iter().cloned().collect();
         let mut found = Vec::new();
-        for entry in entries {
-            let name = entry?.file_name();
-            if name.to_string_lossy().starts_with(['.', '_']) {
-                continue; // Spark skips hidden files too
-            }
-            let path = logs.join(&name);
-            if path.is_dir() && !name.to_string_lossy().starts_with("eventlog_v2_") {
-                continue;
-            }
-            match EventLog::find(&path) {
+        for (name, log) in at_once(names, |name| EventLog::find(logs.join(name))) {
+            match log {
                 Ok(log) => found.push((Reverse(log.modified), name, log)),
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
@@ -105,12 +106,21 @@ impl Library {
         // Spark starts with the newest log. When two have the same attempt, the last one stays, and
         // the last one also gives the application its name.
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (_, name, log) in found {
-            match open_one(&log, &store.join(&name), limits) {
+        let stored = store.entry()?.map(|_| store.list()).transpose()?.unwrap_or_default();
+        let stored: HashSet<_> = stored.into_iter().map(|entry| entry.name).collect();
+        let found = at_once(found, |(_, name, log)| {
+            stored.contains(name).then(|| open_stored(log, &store.join(name))).flatten()
+        });
+        for ((_, name, log), app) in found {
+            let opened = match app {
+                Some(app) => Ok((app, None)),
+                None => convert_one(&log, &store.join(&name), limits),
+            };
+            match opened {
                 Ok((app, stopped)) => {
                     let mut old = name.clone();
                     old.push(IN_PROGRESS);
-                    if matches!(logs.join(&old).try_exists(), Ok(false)) {
+                    if stored.contains(&old) && !there.contains(&old) {
                         remove_old(&store.join(&old), &app);
                     }
                     if let Some(stopped) = stopped {
@@ -121,7 +131,10 @@ impl Library {
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
         }
-        let log_dir = std::fs::canonicalize(logs)?.display().to_string();
+        let log_dir = match logs.local() {
+            Some(path) => std::fs::canonicalize(path)?.display().to_string(),
+            None => logs.to_string(),
+        };
         let settings = Arc::default();
         Ok(Self { converted: apps.clone(), apps, written: None, settings, log_dir, scanned })
     }
@@ -140,8 +153,8 @@ impl Library {
     }
 
     /// Also shows what our Spark plugin writes in `dir`, from the next `refresh` on.
-    pub fn with_written(mut self, dir: &Path) -> Self {
-        self.written = Some(Written { dir: dir.to_owned(), found: BTreeMap::new() });
+    pub fn with_written(mut self, dir: impl Into<Place>) -> Self {
+        self.written = Some(Written { dir: dir.into(), found: BTreeMap::new() });
         self
     }
 
@@ -149,31 +162,60 @@ impl Library {
     /// told why, but not again when the next try fails in the same way.
     pub fn refresh(&mut self, mut report: impl FnMut(&str)) -> Result<()> {
         let Some(written) = &mut self.written else { return Ok(()) };
-        self.scanned = crate::now();
-        let context = || format!("open {}", written.dir.display());
-        let mut found = BTreeMap::new();
-        for entry in std::fs::read_dir(&written.dir).with_context(context)? {
-            let name = entry?.file_name();
-            let dir = written.dir.join(&name);
-            let version = version(&dir);
-            if matches!(version, Ok(None)) {
-                continue; // another file, or an application that has not started yet
+        let scanned = crate::now();
+        let folders = written.dir.folders(&|folder| {
+            let old = written.found.get(&folder.name);
+            old.is_some_and(|old| old.file.is_some() && old.modified == folder.modified)
+        })?;
+        self.scanned = scanned;
+        let mut left = std::mem::take(&mut written.found);
+        let mut looks = Vec::new();
+        for (folder, files) in folders {
+            let old = left.remove(&folder.name).unwrap_or_default();
+            let file = files.map(|files| match files {
+                Some(files) => history_file(files),
+                None => old.file.clone(),
+            });
+            looks.push((folder.name, folder.modified, file, old));
+        }
+        // They are gone, or were missed as below.
+        looks.extend(left.into_iter().map(|(name, old)| (name, 0, Ok(None), old)));
+
+        let (mut found, mut changed) = (BTreeMap::new(), Vec::new());
+        for (name, modified, file, old) in looks {
+            match &file {
+                // Another folder, or an application that has not started yet.
+                Ok(None) if old.app.is_none() => {}
+                // After an error it is tried again, as the storage can have been away.
+                Ok(Some(_)) if old.problem.is_none() && file.as_ref().ok() == Some(&old.file) => {
+                    found.insert(name, Found { modified, ..old });
+                }
+                _ => changed.push((name, modified, file, old)),
             }
-            let old = written.found.remove(&name).unwrap_or_default();
-            // After an error it is tried again, as the storage can have been away.
-            if old.problem.is_none() && version.as_ref().is_ok_and(|new| *new == old.version) {
-                found.insert(name, old);
-                continue;
-            }
-            let opened = version.and_then(|version| Ok((version, caught(|| OpenApp::open(&dir))?)));
+        }
+        let opened = at_once(changed, |(name, _, file, _)| {
+            caught(|| {
+                let dir = written.dir.join(name);
+                let file = match file {
+                    Ok(Some(file)) => Some(file.clone()),
+                    Ok(None) => look_again(&dir)?,
+                    Err(error) => bail!("{error:#}"),
+                };
+                let app = file.is_some().then(|| OpenApp::open(&dir)).transpose()?;
+                Ok(file.zip(app))
+            })
+        });
+        for ((name, modified, _, old), opened) in opened {
             let new = match opened {
-                Ok((version, mut app)) => {
+                Ok(None) => continue,
+                Ok(Some((file, mut app))) => {
                     app.settings = self.settings.clone();
                     if app.info.completed && app.info.dropped_events > 0 {
                         let (id, dropped) = (&app.info.id, app.info.dropped_events);
                         report(&format!("{id} lacks {dropped} events that Spark dropped"));
                     }
-                    Found { version, app: Some(Arc::new(app)), problem: None }
+                    let app = Some(Arc::new(app));
+                    Found { modified, file: Some(file), app, problem: None }
                 }
                 Err(error) => {
                     let problem = Some(format!("skipped {}: {error:#}", name.to_string_lossy()));
@@ -325,12 +367,15 @@ impl Library {
 /// Fails when the history files of logs would go into the folder of our Spark plugin, where they
 /// would replace files with the same name. One folder in the other is fine: we only write
 /// `<store>/<log>/app.shs`, and the plugin `<written>/<application>/app.shs`.
-pub fn keep_apart(store: &Path, written: &Path) -> Result<()> {
+pub fn keep_apart(store: &Place, written: &Place) -> Result<()> {
+    let same = match (store.local(), written.local()) {
+        (Some(store), Some(written)) => real(store)? == real(written)?,
+        _ => store == written,
+    };
     ensure!(
-        real(store)? != real(written)?,
-        "{} is both the folder for the history files of event logs and spark.fasthistory.dir. Use \
-         another folder for one of them",
-        store.display()
+        !same,
+        "{store} is both the folder for the history files of event logs and spark.fasthistory.dir. Use \
+         another folder for one of them"
     );
     Ok(())
 }
@@ -359,47 +404,83 @@ fn add(apps: &mut BTreeMap<String, Application>, attempt: Attempt) {
     entry.attempts.sort_by_key(|attempt| Reverse(attempt.app.info.start_time));
 }
 
-/// `None` when there is no history file.
-fn version(dir: &Path) -> Result<Option<Version>> {
-    // The first one again, for an application that ends between the two looks.
+/// The file that tells when the history of an application changed.
+fn history_file(files: Vec<Entry>) -> Option<Entry> {
+    let find = |name| files.iter().find(|file: &&Entry| file.name == name);
+    find(FILE_NAME).or_else(|| find(INDEX_NAME)).cloned()
+}
+
+/// For an application that was there the last time. One that ended during the look can have been
+/// missed: what it had before was gone, and `app.shs` was not there yet.
+fn look_again(dir: &Place) -> Result<Option<Entry>> {
     for name in [FILE_NAME, INDEX_NAME, FILE_NAME] {
-        let path = dir.join(name);
-        match std::fs::metadata(&path) {
-            Ok(meta) if !meta.is_file() => bail!("open {}: not a file", path.display()),
-            Ok(meta) => return Ok(Some(Version(name, meta.len(), meta.modified()?))),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-            Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+        if let Some(file) = dir.join(name).entry()? {
+            return Ok(Some(file));
         }
     }
     Ok(None)
 }
 
+/// Does the same with each item, for many of them at once, and gives them back in their order.
+fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(&T) -> R + Sync) -> Vec<(T, R)> {
+    let workers = items.len().min(AT_ONCE);
+    let (left, done) = (Mutex::new(items.into_iter().enumerate()), Mutex::new(Vec::new()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let next = left.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some((at, item)) = next else { return };
+                    let result = work(&item);
+                    let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+                    done.push((at, (item, result)));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
+    done.sort_unstable_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, both)| both).collect()
+}
+
+/// `None` when the log has to be converted again.
+fn open_stored(log: &EventLog, dir: &Place) -> Option<OpenApp> {
+    let app = open_converted(dir).ok()?;
+    let same = (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed);
+    // Older files don't have the size.
+    let same = same && [0, log.size as i64].contains(&app.info.log_size);
+    same.then_some(app)
+}
+
+fn open_converted(dir: &Place) -> Result<OpenApp> {
+    let mut app = caught(|| OpenApp::open(dir))?;
+    app.reader.advice = ADVICE;
+    Ok(app)
+}
+
 /// Also returns why the conversion stopped early, if it did.
-fn open_one(log: &EventLog, dir: &Path, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
-    let open = || -> Result<OpenApp> {
-        let mut app = OpenApp::open(dir)?;
-        app.reader.advice = ADVICE;
-        Ok(app)
+fn convert_one(log: &EventLog, dir: &Place, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
+    let stats = match dir.local() {
+        Some(dir) => convert(log, dir, limits)?,
+        None => {
+            let temp = tempfile::tempdir()?;
+            let stats = convert(log, temp.path(), limits)?;
+            dir.join(FILE_NAME).put(&temp.path().join(FILE_NAME))?;
+            stats
+        }
     };
-    if let Ok(app) = open()
-        && (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed)
-    {
-        return Ok((app, None));
-    }
-    let stats = convert(log, dir, limits)?;
-    Ok((open()?, stats.stopped))
+    Ok((open_converted(dir)?, stats.stopped))
 }
 
 /// Spark takes the end off a log's name when the application ends. Removes the history file that
 /// was made before that, if there is one. A file that is not of the same application attempt is not
 /// ours, so it stays, and so does a folder with other files.
-fn remove_old(dir: &Path, app: &OpenApp) {
+fn remove_old(dir: &Place, app: &OpenApp) {
     if let Ok(old) = OpenApp::open(dir)
         && (&old.info.id, old.attempt()) == (&app.info.id, app.attempt())
-        && std::fs::remove_file(dir.join(FILE_NAME)).is_ok()
+        && dir.join(FILE_NAME).remove().is_ok()
     {
-        let _ = std::fs::remove_dir(dir);
+        let _ = dir.remove();
     }
 }
 

@@ -74,6 +74,8 @@ message App {
   int64 log_modified = 12;
   // Whether the event log was completed then. A folder's files need not change when it is.
   bool log_completed = 18;
+  // The size of the event log then. On HDFS the time stays the same while a log grows.
+  int64 log_size = 20;
   // The limits by which entries are marked as dropped, by the name of Spark's setting.
   map<string, int32> limits = 13;
   // With the dropped ones.

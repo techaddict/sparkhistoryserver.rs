@@ -1,0 +1,86 @@
+//! Storage that is not a disk, for tests.
+use anyhow::{Context, Result};
+use shs_format::place::{Entry, Listed, Place, Remote};
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Keeps its files in a folder, and notes what it was asked for.
+pub struct Fake {
+    pub dir: tempfile::TempDir,
+    pub asked: Mutex<Vec<String>>,
+    before: Mutex<Option<Before>>,
+}
+
+/// Gets the folder and what was asked for.
+type Before = Box<dyn FnMut(&Path, &str) -> bool + Send>;
+
+impl Fake {
+    pub fn new() -> (Arc<Self>, Place) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Self { dir, asked: Mutex::default(), before: Mutex::default() });
+        (fake.clone(), Place::remote(fake, ""))
+    }
+
+    /// Calls this before each answer, until it returns true.
+    #[allow(dead_code)]
+    pub fn before(&self, call: impl FnMut(&Path, &str) -> bool + Send + 'static) {
+        *self.before.lock().unwrap() = Some(Box::new(call));
+    }
+
+    fn at(&self, what: &str, path: &str) -> Place {
+        assert!(path.starts_with('/'), "{path}");
+        let asked = format!("{what} {path}");
+        let mut before = self.before.lock().unwrap();
+        if before.as_mut().is_some_and(|call| call(self.dir.path(), &asked)) {
+            *before = None;
+        }
+        self.asked.lock().unwrap().push(asked);
+        Place::from(&self.dir.path().join(&path[1..]))
+    }
+}
+
+impl Remote for Fake {
+    fn url(&self) -> &str {
+        "fake://host"
+    }
+
+    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+        self.at("entry", path).entry()
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        self.at("list", path).list()
+    }
+
+    fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        let mut folders = self.at("folders", path).folders(known)?;
+        for (folder, files) in &mut folders {
+            if known(folder) {
+                *files = Ok(None);
+            }
+        }
+        Ok(folders)
+    }
+
+    fn read(&self, path: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.at("read", path).open()?.read_to_end(&mut bytes)?;
+        let part = bytes.get(offset as usize..offset as usize + len);
+        Ok(part.context("this is past the end of the file")?.to_vec())
+    }
+
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        self.at("open", path).open()
+    }
+
+    fn put(&self, path: &str, from: &Path) -> Result<()> {
+        let place = self.at("put", path);
+        std::fs::create_dir_all(place.local().unwrap().parent().unwrap())?;
+        place.put(from)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        self.at("remove", path).remove()
+    }
+}

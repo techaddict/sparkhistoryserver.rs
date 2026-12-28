@@ -1,10 +1,8 @@
 //! Finds an event log's files and opens each as a stream of lines.
 use crate::codecs::Blocks;
 use anyhow::{Context, Result, bail, ensure};
-use std::fs::File;
+use shs_format::place::{Entry, Place};
 use std::io::{BufReader, ErrorKind, Read};
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 const COMPACTED: &str = ".compact";
 /// The end of the name of a log that the application still writes.
@@ -14,99 +12,96 @@ pub const IN_PROGRESS: &str = ".inprogress";
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventLog {
     /// The file or folder.
-    pub path: PathBuf,
+    pub path: Place,
     /// The folder's name. `None` for a single file.
     pub folder: Option<String>,
     /// The files to read, in write order.
-    pub files: Vec<PathBuf>,
+    pub files: Vec<Place>,
     /// False while the application writes the log, and for good if it was killed. Then the end of
     /// a file can be missing.
     pub completed: bool,
     /// When the log last changed, in milliseconds since 1970.
     pub modified: i64,
+    /// Of all files to read.
+    pub size: u64,
 }
 
 impl EventLog {
-    pub fn find(path: &Path) -> Result<Self> {
-        if !path.is_dir() {
-            let files = vec![path.to_owned()];
-            let completed = !name(path).trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
-            let modified = modified(path)?;
-            return Ok(Self { path: path.to_owned(), folder: None, files, completed, modified });
+    pub fn find(path: impl Into<Place>) -> Result<Self> {
+        let path = path.into();
+        let entry = path.entry()?.with_context(|| format!("{path} is not there"))?;
+        if !entry.folder {
+            let completed = !path.name().trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
+            let (files, modified, size) = (vec![path.clone()], entry.modified, entry.size);
+            return Ok(Self { path, folder: None, files, completed, modified, size });
         }
-        let all_files = list(path)?;
-        let status = all_files.iter().find(|path| name(path).starts_with("appstatus_"));
-        let status = status.with_context(|| format!("{} has no appstatus file", path.display()))?;
-        let completed = !name(status).ends_with(IN_PROGRESS);
+        let all_files = list(&path)?;
+        let status = all_files.iter().map(name).find(|name| name.starts_with("appstatus_"));
+        let status = status.with_context(|| format!("{path} has no appstatus file"))?;
+        let completed = !status.ends_with(IN_PROGRESS);
 
         let mut parts = Vec::new();
-        for path in &all_files {
-            let name = name(path);
+        for entry in &all_files {
+            let name = name(entry);
             if let Some(rest) = name.strip_prefix("events_") {
                 let number = rest.split('_').next().unwrap_or_default();
                 let number: u64 =
                     number.parse().with_context(|| format!("bad log file name {name}"))?;
-                parts.push((number, name.ends_with(COMPACTED), path.clone()));
+                parts.push((number, name.ends_with(COMPACTED), entry));
             }
         }
-        parts.sort();
+        parts.sort_by(|a, b| (a.0, a.1, &a.2.name).cmp(&(b.0, b.1, &b.2.name)));
         // A compacted file holds what still matters of all files up to its number.
         if let Some(last) = parts.iter().rposition(|(_, compacted, _)| *compacted) {
             parts.drain(..last);
         }
         for pair in parts.windows(2) {
             let (last, next) = (pair[0].0, pair[1].0);
-            ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
+            ensure!(next == last + 1, "{path}: events_{next} follows events_{last}");
         }
-        let files: Vec<_> = parts.into_iter().map(|(_, _, path)| path).collect();
-        let last =
-            files.last().with_context(|| format!("{} has no event files", path.display()))?;
-        let modified = modified(last)?;
-        let folder = Some(name(path).into_owned());
-        Ok(Self { path: path.to_owned(), folder, files, completed, modified })
+        let last = parts.last().with_context(|| format!("{path} has no event files"))?;
+        let modified = last.2.modified;
+        let size = parts.iter().map(|(_, _, entry)| entry.size).sum();
+        let files = parts.iter().map(|(_, _, entry)| path.join(&entry.name)).collect();
+        let folder = Some(path.name().into_owned());
+        Ok(Self { path, folder, files, completed, modified, size })
     }
 
-    /// All files that are there now, for a download. While the application runs, files are added
-    /// and renamed.
-    pub fn all_files(&self) -> Result<Vec<PathBuf>> {
+    /// All files that are there now and their sizes, for a download. While the application runs,
+    /// files are added and renamed.
+    pub fn all_files(&self) -> Result<Vec<(Place, u64)>> {
         if self.folder.is_none() {
-            return Ok(vec![self.path.clone()]);
+            let entry = self.path.entry()?.with_context(|| format!("{} is gone", self.path))?;
+            return Ok(vec![(self.path.clone(), entry.size)]);
         }
         let files = list(&self.path)?;
         for start in ["appstatus_", "events_"] {
-            let found = files.iter().any(|path| name(path).starts_with(start));
-            ensure!(found, "{} has no {start} file", self.path.display());
+            let found = files.iter().any(|entry| name(entry).starts_with(start));
+            ensure!(found, "{} has no {start} file", self.path);
         }
-        Ok(files)
+        Ok(files.into_iter().map(|entry| (self.path.join(entry.name), entry.size)).collect())
     }
 }
 
-fn list(folder: &Path) -> Result<Vec<PathBuf>> {
-    let entries =
-        std::fs::read_dir(folder).with_context(|| format!("open {}", folder.display()))?;
-    let mut files = entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
+fn list(folder: &Place) -> Result<Vec<Entry>> {
+    let mut files = folder.list()?;
     // Hadoop's checksums of local files, which Spark doesn't see.
-    files.retain(|path| !(name(path).starts_with('.') && name(path).ends_with(".crc")));
-    files.sort();
+    files.retain(|entry| !(name(entry).starts_with('.') && name(entry).ends_with(".crc")));
+    files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(files)
 }
 
-fn name(path: &Path) -> std::borrow::Cow<'_, str> {
-    path.file_name().unwrap_or_default().to_string_lossy()
-}
-
-fn modified(path: &Path) -> Result<i64> {
-    let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
-    Ok(meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64)
+fn name(entry: &Entry) -> std::borrow::Cow<'_, str> {
+    entry.name.to_string_lossy()
 }
 
 /// With `cut_off_is_end`, a compressed file without its end is read as far as it goes.
-pub fn open(path: &Path, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let name = name(path);
+pub fn open(path: &Place, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
+    let file = path.open()?;
+    let name = path.name();
     let name = name.trim_end_matches(COMPACTED).trim_end_matches(IN_PROGRESS);
     let input: Box<dyn Read + Send> = match name.rsplit_once('.') {
-        None => return Ok(Box::new(file)),
+        None => return Ok(file),
         Some((_, "zstd")) => Box::new(zstd::Decoder::new(file)?),
         Some((_, codec)) => match Blocks::new(codec, BufReader::new(file)) {
             Some(blocks) => Box::new(blocks),

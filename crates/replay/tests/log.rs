@@ -1,8 +1,9 @@
 use lz4_flex::block::compress;
+use shs_format::place::Place;
 use shs_replay::log::{self, EventLog};
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn folder(names: &[&str]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -12,8 +13,8 @@ fn folder(names: &[&str]) -> tempfile::TempDir {
     dir
 }
 
-fn names(files: &[PathBuf]) -> Vec<&str> {
-    files.iter().map(|path| path.file_name().unwrap().to_str().unwrap()).collect()
+fn names(files: &[Place]) -> Vec<String> {
+    files.iter().map(|path| path.name().into_owned()).collect()
 }
 
 #[test]
@@ -62,7 +63,7 @@ fn rejects_folders_with_missing_files() {
 
 fn read(path: &Path, cut_off_is_end: bool) -> std::io::Result<Vec<u8>> {
     let mut text = Vec::new();
-    log::open(path, cut_off_is_end).unwrap().read_to_end(&mut text)?;
+    log::open(&path.into(), cut_off_is_end).unwrap().read_to_end(&mut text)?;
     Ok(text)
 }
 
@@ -114,7 +115,8 @@ fn unpacks_every_codec_of_spark() {
         assert!(start.len() >= 18 && text.starts_with(&start), "{codec}: {start:?}");
     }
     fs::write(dir.path().join("app.br"), "").unwrap();
-    let error = log::open(&dir.path().join("app.br"), false).err().unwrap().to_string();
+    let error =
+        log::open(&Place::from(&dir.path().join("app.br")), false).err().unwrap().to_string();
     assert!(error.contains("unknown event log codec br"), "{error}");
 }
 

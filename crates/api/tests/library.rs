@@ -1,8 +1,13 @@
 //! Which logs are converted again when the server starts, and what is left of old ones.
+#[path = "../../format/tests/common/mod.rs"]
+mod common;
+
+use common::Fake;
 use serde_json::Value;
 use shs_api::get;
 use shs_api::library::{Library, keep_apart};
-use shs_format::container::{PART_NAME, Writer};
+use shs_format::container::{BlockKind, PART_NAME, Writer};
+use shs_format::place::Place;
 use shs_replay::events::parse;
 use shs_replay::limits::Limits;
 use shs_replay::state::State;
@@ -298,7 +303,165 @@ fn the_plugin_and_the_converted_logs_have_their_own_folders() {
         ("one", "one/plugin", true),
         ("one/store", "one", true),
     ] {
-        let found = keep_apart(&base.join(store), &base.join(written));
+        let found = keep_apart(&(&base.join(store)).into(), &(&base.join(written)).into());
         assert_eq!(found.is_ok(), fine, "{store} {written}");
     }
+    let (_, remote) = Fake::new();
+    assert!(keep_apart(&remote.join("a"), &remote.join("a")).is_err());
+    assert!(keep_apart(&remote.join("a"), &remote.join("b")).is_ok());
+    assert!(keep_apart(&remote.join("a"), &"/a".into()).is_ok());
+}
+
+#[test]
+fn logs_and_history_files_can_be_on_other_storage() {
+    let (fake, base) = Fake::new();
+    let (logs, store, plugin) = (base.join("logs"), base.join("store"), base.join("plugin"));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    let open =
+        || Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}")).unwrap();
+
+    fs::write(&file, [START, ENVIRONMENT].concat()).unwrap();
+    logs.join("app.inprogress").put(&file).unwrap();
+    assert!(open().has_any(false));
+    logs.join("app.inprogress").remove().unwrap();
+    fs::write(&file, [START, ENVIRONMENT, END].concat()).unwrap();
+    logs.join("app").put(&file).unwrap();
+    let library = open();
+    assert!(library.has_any(true) && !library.has_any(false));
+    assert_eq!(library.log_dir, "fake://host/logs");
+    assert_eq!(get(&library, "/api/v1/applications/app/jobs", "").status, 200);
+    let download = get(&library, "/api/v1/applications/app/logs", "").download.unwrap();
+    assert!(download.parts().all(|part| part.is_ok()));
+    let stored = store.list().unwrap();
+    assert_eq!(stored.iter().map(|entry| &entry.name).collect::<Vec<_>>(), ["app"]);
+
+    // The next time, the log is not read, and a folder of the plugin is not looked at twice.
+    fake.asked.lock().unwrap().clear();
+    written(dir.path(), "other", &[&START.replace("\"app\"", "\"other\""), END], true);
+    plugin.join("other/app.shs").put(&dir.path().join("other/app.shs")).unwrap();
+    let mut library = open().with_written(&plugin);
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 2);
+    let asked = std::mem::take(&mut *fake.asked.lock().unwrap());
+    assert!(!asked.iter().any(|asked| asked.starts_with("open ")), "{asked:?}");
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 2);
+    assert_eq!(*fake.asked.lock().unwrap(), ["folders /plugin"]);
+}
+
+/// Writes what our Spark plugin does on other storage, for an application with this ID.
+fn put(plugin: &Place, id: &str, ended: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let start = START.replace("\"app\"", &format!("\"{id}\""));
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 99, 0, b"as if a stage had ended").unwrap();
+    let mut state = State::live(Limits::default());
+    let mut apply = |state: &mut State, line: &str| {
+        state.apply(parse(line).unwrap().unwrap(), &mut writer).unwrap();
+    };
+    apply(&mut state, &start);
+    let files = if ended {
+        apply(&mut state, END);
+        state.finish(writer).unwrap();
+        vec![("app.shs", "app.shs".to_owned())]
+    } else {
+        state.finish(writer.save().unwrap()).unwrap();
+        drop(writer);
+        vec![(PART_NAME, format!("part-{:016}.shs", 0)), ("index.shs", "index.shs".to_owned())]
+    };
+    for (from, to) in files {
+        plugin.join(id).join(to).put(&dir.path().join(from)).unwrap();
+    }
+}
+
+fn library_of(plugin: &Place) -> Library {
+    let dir = tempfile::tempdir().unwrap();
+    let library = Library::open(dir.path(), &dir.path().join("store"), &Limits::default(), |_| {});
+    library.unwrap().with_written(plugin)
+}
+
+#[test]
+fn a_bad_folder_on_other_storage_is_tried_again_and_stops_no_other() {
+    let (fake, plugin) = Fake::new();
+    put(&plugin, "bad", false);
+    put(&plugin, "good", false);
+    let part = fake.dir.path().join("bad/part-0000000000000000.shs");
+    let away = tempfile::tempdir().unwrap();
+    fs::rename(&part, away.path().join("part")).unwrap();
+    let mut library = library_of(&plugin);
+    let mut problems = Vec::new();
+    for _ in 0..3 {
+        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        assert_eq!(library.len(), 1);
+    }
+    assert!(problems.len() == 1 && problems[0].starts_with("skipped bad: "), "{problems:?}");
+    // The time of the folder can stay the same, and then its files are not listed.
+    fs::rename(away.path().join("part"), &part).unwrap();
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 2);
+}
+
+/// A listing can be older than what it leads to, and can miss what changes meanwhile.
+#[test]
+fn an_application_that_ends_during_a_look_stays() {
+    let (fake, plugin) = Fake::new();
+    put(&plugin, "app", false);
+    let mut library = library_of(&plugin);
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert!(library.has_any(false));
+    let real = fake.dir.path().to_owned();
+    let other = tempfile::tempdir().unwrap();
+    let (app, away) = (real.join("app"), other.path().join("app"));
+    fs::rename(&app, &away).unwrap();
+    fake.before(move |_, asked| {
+        let missed = asked == "entry /app/app.shs";
+        if missed {
+            fs::rename(&away, &app).unwrap();
+        }
+        missed
+    });
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!(library.len(), 1);
+
+    // It ends between the listing and the opening.
+    put(&plugin, "app", true);
+    let done = other.path().join("done");
+    fs::rename(real.join("app/app.shs"), &done).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(real.join("app/index.shs"))
+        .unwrap()
+        .set_len(1)
+        .unwrap();
+    fake.before(move |real, asked| {
+        let now = asked == "list /app";
+        if now {
+            fs::rename(&done, real.join("app/app.shs")).unwrap();
+            fs::remove_file(real.join("app/index.shs")).unwrap();
+        }
+        now
+    });
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert!(library.has_any(true) && library.len() == 1);
+    fs::remove_dir_all(real.join("app")).unwrap();
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert!(library.is_empty());
+}
+
+/// HDFS keeps the time of a log until it is closed.
+#[test]
+fn a_log_that_grew_is_converted_again_when_its_time_is_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    let write = |text: String| {
+        fs::write(logs.join("app.inprogress"), text).unwrap();
+        let file = fs::OpenOptions::new().append(true).open(logs.join("app.inprogress")).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(9)).unwrap();
+        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
+        get(&library.unwrap(), "/api/v1/applications/app/environment", "").status
+    };
+    assert_eq!(write(START.into()), 404);
+    assert_eq!(write([START, ENVIRONMENT].concat()), 200);
 }

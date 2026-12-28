@@ -51,6 +51,7 @@ pub struct State {
     /// `None` when the events come from the application itself.
     log_modified: Option<i64>,
     log_completed: bool,
+    log_size: u64,
     pub dropped_events: i64,
     environment: Option<Environment>,
     profiles: BTreeMap<i32, ResourceProfileInfo>,
@@ -97,6 +98,7 @@ impl State {
         Self {
             log_modified: Some(log.modified),
             log_completed: log.completed,
+            log_size: log.size,
             ..Self::with(limits, false)
         }
     }
@@ -113,6 +115,7 @@ impl State {
             spark_version: String::new(),
             log_modified: None,
             log_completed: true,
+            log_size: 0,
             dropped_events: 0,
             environment: None,
             profiles: BTreeMap::new(),
@@ -849,6 +852,7 @@ impl State {
         app.log_modified = self.log_modified.unwrap_or(now);
         app.dropped_events = self.dropped_events;
         app.log_completed = self.log_completed;
+        app.log_size = self.log_size as i64;
         app.limits = self.limits.by_name();
         app.succeeded_jobs = self.succeeded_jobs;
         app.completed_stages = self.completed_stages;

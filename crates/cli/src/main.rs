@@ -4,16 +4,19 @@ use shs_api::settings::Settings as ApiSettings;
 use shs_api::{caught, report};
 use shs_format::columns::{METRICS, TASK_ID, metric};
 use shs_format::container::{BlockKind, FILE_NAME, Reader};
+use shs_format::place::Place;
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use shs_replay::properties::Properties;
+use shs_storage::Storage;
 use shs_web::Site;
 use shs_web::server::{Current, serve};
 use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -26,12 +29,14 @@ const USAGE: &str = "usage:
   shs bench <output folder>
   shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]
 Put --properties-file <file> first to use the settings of Spark's history server for its limits and
-pages, such as spark.ui.retainedJobs.";
+pages, such as spark.ui.retainedJobs, and to reach S3, such as spark.hadoop.fs.s3a.endpoint. Event
+logs and history files can be on a disk, on S3 (s3a://bucket/folder), or on HDFS. For HDFS, set
+HADOOP_CONF_DIR.";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-    let mut written = None;
+    let (mut written, mut hadoop) = (None, HashMap::new());
     let (mut limits, mut settings) =
         (Limits::default(), (ApiSettings::default(), WebSettings::default()));
     if let ["--properties-file", file, ..] = args[..] {
@@ -39,23 +44,26 @@ fn main() -> Result<()> {
         let text = String::from_utf8_lossy(&text);
         limits = Limits::from_properties(&text)?;
         settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
-        written = Properties::parse(&text)?.text("spark.fasthistory.dir").map(str::to_owned);
+        let all = Properties::parse(&text)?;
+        written = all.text("spark.fasthistory.dir").map(str::to_owned);
+        hadoop = all.under("spark.hadoop.");
         args.drain(..2);
     }
+    let storage = Storage::new(hadoop);
+    let written = written.map(|dir| storage.place(&dir)).transpose()?;
     match args[..] {
-        ["convert", log, out] => run_convert(Path::new(log), Path::new(out), &limits),
-        ["bench", dir] => run_bench(Path::new(dir)),
-        ["serve", logs, store] => {
-            run_serve(logs, store, "127.0.0.1:18080", &limits, settings, written.as_deref())
-        }
-        ["serve", logs, store, address] => {
-            run_serve(logs, store, address, &limits, settings, written.as_deref())
+        ["convert", log, out] => run_convert(&storage.place(log)?, Path::new(out), &limits),
+        ["bench", dir] => run_bench(&storage.place(dir)?),
+        ["serve", logs, store, ref address @ ..] if address.len() < 2 => {
+            let address = address.first().unwrap_or(&"127.0.0.1:18080");
+            let (logs, store) = (storage.place(logs)?, storage.place(store)?);
+            run_serve(&logs, &store, address, &limits, settings, written)
         }
         _ => bail!("{USAGE}"),
     }
 }
 
-fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
+fn run_convert(log: &Place, out: &Path, limits: &Limits) -> Result<()> {
     let start = Instant::now();
     let stats = convert(&EventLog::find(log)?, out, limits)?;
     if let Some(stopped) = &stats.stopped {
@@ -75,7 +83,7 @@ fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
 }
 
 /// Times what a page needs: opening the job, then one sorted page of its largest stage.
-fn run_bench(dir: &Path) -> Result<()> {
+fn run_bench(dir: &Place) -> Result<()> {
     let start = Instant::now();
     let reader = Reader::open(dir)?;
     let app: App = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
@@ -99,29 +107,29 @@ fn run_bench(dir: &Path) -> Result<()> {
 }
 
 fn run_serve(
-    logs: &str,
-    store: &str,
+    logs: &Place,
+    store: &Place,
     address: &str,
     limits: &Limits,
     (api, mut web): (ApiSettings, WebSettings),
-    written: Option<&str>,
+    written: Option<Place>,
 ) -> Result<()> {
     // Spark also takes this from the environment, where YARN puts it.
     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
-    if let Some(dir) = written {
-        keep_apart(Path::new(store), Path::new(dir))?;
+    if let Some(dir) = &written {
+        keep_apart(store, dir)?;
     }
     let start = Instant::now();
-    let mut library =
-        Library::open(Path::new(logs), Path::new(store), limits, report)?.with_settings(api);
+    let mut library = Library::open(logs, store, limits, report)?.with_settings(api);
+    let watched = written.is_some();
     if let Some(dir) = written {
-        library = library.with_written(Path::new(dir));
+        library = library.with_written(&dir);
         library.refresh(report)?;
     }
     let seconds = start.elapsed().as_secs_f64();
     say(&format!("{} applications ready in {seconds:.1} s", library.len()));
     let site = Current::new(Site { library, settings: web, clock: Clock::system() });
-    if written.is_some() {
+    if watched {
         let site = site.clone();
         std::thread::spawn(move || refresh(&site));
     }

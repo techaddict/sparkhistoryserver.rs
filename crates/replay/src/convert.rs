@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde_json::error::Category;
 use shs_format::container::Writer;
+use shs_format::place::Place;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -33,7 +34,7 @@ pub struct Stats {
 
 /// Whole lines from one log file.
 pub(crate) struct Chunk {
-    pub path: Arc<PathBuf>,
+    pub path: Arc<Place>,
     pub text: Vec<u8>,
 }
 
@@ -80,7 +81,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
             }
         });
         let parsed = parsed; // dropped on return, which stops the other two
-        let (mut file, mut lines_before) = (Arc::new(PathBuf::new()), 0);
+        let (mut file, mut lines_before) = (Arc::new(Place::from("")), 0);
         let mut broken_end: Option<anyhow::Error> = None;
         for batch in &parsed {
             for chunk in batch? {
@@ -97,7 +98,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
                 }
                 if let Some(problem) = chunk.problem {
                     let line = lines_before + chunk.lines + 1;
-                    let error = problem.error.context(format!("{}, line {line}", file.display()));
+                    let error = problem.error.context(format!("{file}, line {line}"));
                     match problem.kind {
                         Kind::Unexpected => {
                             stats.stopped = Some(format!("{error:#}"));
@@ -132,7 +133,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
 fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
     let mut end = None;
     if let Some(last) = log.files.last() {
-        let size = std::fs::metadata(last)?.len();
+        let size = last.entry()?.with_context(|| format!("{last} is gone"))?.size;
         last_end(last, size.saturating_sub(LIST_TAIL_BYTES), &mut end)?;
     }
     if end.is_none() {
@@ -147,9 +148,9 @@ fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
 
 /// Looks only at the events that Spark's list needs. Returns false if one of them is bad, as Spark
 /// then reads no further.
-fn last_end(path: &Path, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
+fn last_end(path: &Place, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
     let mut input = log::open(path, false)?;
-    let context = || format!("read {}", path.display());
+    let context = || format!("read {path}");
     std::io::copy(&mut (&mut input).take(skip), &mut std::io::sink()).with_context(context)?;
     let (mut carry, mut text) = (Vec::new(), Vec::new());
     while log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
@@ -170,14 +171,14 @@ fn last_end(path: &Path, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
     Ok(true)
 }
 
-fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
-    let path = Arc::new(path.to_owned());
+fn read_file(path: &Place, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
+    let path = Arc::new(path.clone());
     let mut input = log::open(&path, cut_off_is_end)?;
     let mut carry = Vec::new();
     loop {
         let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
         let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
-            .with_context(|| format!("read {}", path.display()))?;
+            .with_context(|| format!("read {path}"))?;
         if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
             return Ok(());
         }
@@ -185,7 +186,7 @@ fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>
 }
 
 pub(crate) struct Parsed {
-    path: Arc<PathBuf>,
+    path: Arc<Place>,
     bytes: u64,
     pub events: Vec<Event>,
     /// All lines, or how many come before the problem.

@@ -1,4 +1,8 @@
+mod common;
+
+use common::Fake;
 use shs_format::container::{BlockKind, Reader, Writer, pack};
+use shs_format::place::Place;
 use shs_format::proto::{App, JobData, Jobs};
 use std::fs;
 
@@ -347,4 +351,141 @@ fn a_block_that_unpacks_to_far_too_much_is_an_error() {
     }
     let jobs: Jobs = reader.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
     assert_eq!(jobs.jobs.len(), 1000);
+}
+
+/// As our plugin does it: new parts, a longer first part, and then the whole file.
+#[test]
+fn a_history_file_on_other_storage_can_be_read_while_it_grows() {
+    let (dir, (_, base)) = (tempfile::tempdir().unwrap(), Fake::new());
+    let base = base.join("app");
+    let part = |start: usize, end: usize| {
+        let bytes = std::fs::read(dir.path().join("app.shs.tmp")).unwrap();
+        let end = if end == 0 { bytes.len() } else { end };
+        std::fs::write(dir.path().join("part"), &bytes[start..end]).unwrap();
+        base.join(format!("part-{start:016}.shs")).put(&dir.path().join("part")).unwrap();
+        end
+    };
+    let index = || base.join("index.shs").put(&dir.path().join("index.shs")).unwrap();
+    let check = |reader: &Reader, tasks: u64, app: &[u8]| {
+        for stage in 0..tasks {
+            let bytes = reader.read(BlockKind::Tasks, stage, 0).unwrap().unwrap();
+            assert_eq!(bytes, vec![stage as u8; 1000]);
+        }
+        assert_eq!(reader.read(BlockKind::App, 0, 0).unwrap().unwrap(), app);
+    };
+    let mut writer = Writer::create(dir.path()).unwrap();
+    let (mut start, mut readers) = (0, Vec::new());
+    for stage in 0..4 {
+        writer.add(BlockKind::Tasks, stage, 0, &[stage as u8; 1000]).unwrap();
+        let mut save = writer.save().unwrap();
+        save.add(BlockKind::App, 0, 0, format!("save {stage}").as_bytes()).unwrap();
+        save.finish().unwrap();
+        // The end of a part can be anywhere, except in the last one.
+        start = if stage == 3 {
+            part(start, 0)
+        } else {
+            part(start, 1100 * (stage as usize + 1) - 700)
+        };
+        if stage < 3 {
+            start = part(start, 0);
+        }
+        index();
+        readers.push(Reader::open(&base).unwrap());
+    }
+    for (at, reader) in readers.iter().enumerate() {
+        check(reader, at as u64 + 1, format!("save {at}").as_bytes());
+    }
+    let unused = Reader::open(&base).unwrap();
+    part(0, 0);
+    for entry in base.list().unwrap() {
+        if entry
+            .name
+            .to_str()
+            .is_some_and(|name| name.starts_with("part-") && !name.contains("00000000."))
+        {
+            base.join(entry.name).remove().unwrap();
+        }
+    }
+    assert_eq!(base.list().unwrap().len(), 2);
+    check(&readers[3], 4, b"save 3");
+    check(&Reader::open(&base).unwrap(), 4, b"save 3");
+
+    writer.add(BlockKind::App, 0, 0, b"done").unwrap();
+    writer.finish().unwrap();
+    base.join("app.shs").put(&dir.path().join("app.shs")).unwrap();
+    check(&Reader::open(&base).unwrap(), 4, b"done");
+    for entry in base.list().unwrap() {
+        if entry.name != "app.shs" {
+            base.join(entry.name).remove().unwrap();
+        }
+    }
+    for reader in [&unused, &readers[3]] {
+        check(reader, 4, b"save 3");
+    }
+    base.join("app.shs").remove().unwrap();
+    assert!(Reader::open(&base).is_err());
+}
+
+/// Puts what a running application has on other storage.
+fn put_running(dir: &std::path::Path, base: &Place) {
+    base.join(format!("part-{:016}.shs", 0)).put(&dir.join("app.shs.tmp")).unwrap();
+    base.join("index.shs").put(&dir.join("index.shs")).unwrap();
+}
+
+/// The files change right after the reader asked for the ones that there were.
+#[test]
+fn an_application_on_other_storage_can_end_at_any_moment() {
+    for asked in ["", "list /app", "open /app/index.shs", "read /app/part-0000000000000000.shs"] {
+        for nth in 0..2 {
+            let (dir, (fake, base)) = (tempfile::tempdir().unwrap(), Fake::new());
+            let base = base.join("app");
+            let mut writer = Writer::create(dir.path()).unwrap();
+            writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+            let mut save = writer.save().unwrap();
+            save.add(BlockKind::App, 0, 0, b"running").unwrap();
+            save.finish().unwrap();
+            put_running(dir.path(), &base);
+            writer.finish().unwrap();
+            let (from, mut left) = (dir.path().join("app.shs"), nth);
+            fake.before(move |real, what| {
+                if what != asked || left > 0 {
+                    left -= i32::from(what == asked);
+                    return false;
+                }
+                fs::rename(&from, real.join("app/app.shs")).unwrap();
+                fs::remove_file(real.join("app/index.shs")).unwrap();
+                fs::remove_file(real.join("app/part-0000000000000000.shs")).unwrap();
+                true
+            });
+            let reader = Reader::open(&base).unwrap();
+            let stage = reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap();
+            assert_eq!(stage, b"stage 1", "{asked:?} {nth}");
+        }
+    }
+}
+
+#[test]
+fn odd_files_on_other_storage_are_errors() {
+    let (dir, (fake, base)) = (tempfile::tempdir().unwrap(), Fake::new());
+    let base = base.join("app");
+    let mut writer = Writer::create(dir.path()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, &[1; 100]).unwrap();
+    writer.save().unwrap().finish().unwrap();
+    put_running(dir.path(), &base);
+    let reader = Reader::open(&base).unwrap();
+    let real = fake.dir.path().join("app");
+    let part = |start: u64| real.join(format!("part-{start:016}.shs"));
+    // The other part may look as if nothing were missing, or as if it had more than there can be.
+    for start in [50, 1 << 40, u64::MAX] {
+        fs::write(part(0), "short").unwrap();
+        fs::write(part(start), [0; 100]).unwrap();
+        assert!(reader.read(BlockKind::Tasks, 1, 0).is_err());
+        let error = Reader::open(&base).err().unwrap().to_string();
+        assert!(error.contains("damaged index"), "{error}");
+        fs::remove_file(part(start)).unwrap();
+    }
+    // It is not read, because that could take all memory.
+    fs::File::create(real.join("index.shs")).unwrap().set_len(1 << 40).unwrap();
+    let error = Reader::open(&base).err().unwrap().to_string();
+    assert!(error.contains("index.shs is over 1024 MB"), "{error}");
 }

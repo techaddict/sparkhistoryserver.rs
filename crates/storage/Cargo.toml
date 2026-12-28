@@ -1,0 +1,20 @@
+[package]
+name = "shs-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hadoop-native.workspace = true
+hdfs-native.workspace = true
+object_store.workspace = true
+regex.workspace = true
+shs-format = { path = "../format" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -2,10 +2,9 @@
 use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
 use shs_format::json::civil;
+use shs_format::place::Place;
 use shs_replay::log::EventLog;
-use std::fs::File;
 use std::io::{Read, Take, Write};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter;
 use tokio::sync::Semaphore;
@@ -31,9 +30,7 @@ impl Download {
     /// `Err` when a log is gone.
     pub fn check(&self) -> Result<()> {
         for log in &self.logs {
-            for file in log.all_files()? {
-                std::fs::metadata(file)?;
-            }
+            log.all_files()?;
         }
         Ok(())
     }
@@ -94,9 +91,9 @@ struct Parts {
     zip: Option<ZipWriter<StreamWriter<Output>>>,
     output: Output,
     logs: IntoIter<EventLog>,
-    /// The files left in the current log, with their names in the zip file.
-    files: IntoIter<(String, PathBuf)>,
-    file: Option<(PathBuf, Take<File>)>,
+    /// The files left in the current log, with their names in the zip file and their sizes.
+    files: IntoIter<(String, Place, u64)>,
+    file: Option<(Place, Take<Box<dyn Read + Send>>)>,
 }
 
 impl Iterator for Parts {
@@ -125,15 +122,14 @@ impl Parts {
         let mut buffer = vec![0; PART];
         while self.output.0.lock().unwrap().len() < PART {
             if let Some((path, file)) = &mut self.file {
-                let read = file.read(&mut buffer).with_context(|| path.display().to_string())?;
+                let read = file.read(&mut buffer).with_context(|| path.to_string())?;
                 zip.write_all(&buffer[..read])?;
                 if read == 0 {
                     self.file = None;
                 }
-            } else if let Some((name, path)) = self.files.next() {
-                let file = File::open(&path).with_context(|| path.display().to_string())?;
-                // A log that is still written grows, so take what is there now.
-                let size = file.metadata()?.len();
+            } else if let Some((name, path, size)) = self.files.next() {
+                // A log that is still written grows, so take what was there before.
+                let file = path.open()?;
                 zip.start_file(name, options().large_file(is_large(size)))?;
                 self.file = Some((path, file.take(size)));
             } else if let Some(log) = self.logs.next() {
@@ -143,10 +139,10 @@ impl Parts {
                     zip.start_file(folder, options().unix_permissions(0o755))?;
                 }
                 let folder = folder.unwrap_or_default();
-                let named = log.all_files()?.into_iter().map(|path| {
-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
-                    (format!("{folder}{name}"), path)
-                });
+                let named = log
+                    .all_files()?
+                    .into_iter()
+                    .map(|(path, size)| (format!("{folder}{}", path.name()), path, size));
                 self.files = named.collect::<Vec<_>>().into_iter();
             } else {
                 return Ok(false);

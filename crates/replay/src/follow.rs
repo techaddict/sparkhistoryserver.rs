@@ -6,8 +6,9 @@ use crate::memory;
 use crate::state::State;
 use anyhow::{Context, Result};
 use shs_format::container::{INDEX_NAME, Writer};
+use shs_format::place::Place;
 use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -58,7 +59,7 @@ pub fn follow(
     // The rest is for what the count lacks, and for what a save and the end need.
     let (enough, most) = (memory / 2, memory / 4 * 3);
     let megabytes = memory >> 20;
-    let path = Arc::new(PathBuf::from("the events"));
+    let path = Arc::new(Place::from("the events"));
     let mut save_at = Instant::now() + interval;
     let mut saving: Option<JoinHandle<()>> = None;
     let (mut changed, mut stopped) = (false, false);
