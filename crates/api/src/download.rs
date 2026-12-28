@@ -7,11 +7,9 @@ use std::fs::File;
 use std::io::{Read, Take, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 use std::vec::IntoIter;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc::channel;
-use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio_stream::wrappers::ReceiverStream;
 use zip::write::{SimpleFileOptions, StreamWriter};
 use zip::{DateTime, ZipWriter};
@@ -19,11 +17,6 @@ use zip::{DateTime, ZipWriter};
 /// Making a part of a zip file holds one of tokio's 512 threads for blocking work, which all
 /// requests share. Only this many parts are made at once.
 static TURNS: Semaphore = Semaphore::const_new(16);
-
-/// How long a client may take nothing before its download ends. It holds only memory and an open
-/// file meanwhile. The system's buffers hold megabytes, so from a slow client that keeps reading
-/// we may hear only every few minutes.
-const PATIENCE: Duration = Duration::from_secs(3600);
 
 /// The size of a part, and of a read.
 const PART: usize = 1 << 18;
@@ -59,10 +52,10 @@ impl Download {
 
     /// Cut off when a file can't be read, because the status is sent already.
     pub fn body(self) -> Body {
-        self.send(&TURNS, PATIENCE)
+        self.send(&TURNS)
     }
 
-    fn send(self, turns: &'static Semaphore, patience: Duration) -> Body {
+    fn send(self, turns: &'static Semaphore) -> Body {
         let (sender, receiver) = channel(2);
         tokio::spawn(async move {
             let file_name = self.file_name.clone();
@@ -82,18 +75,14 @@ impl Download {
                     Ok((None, _)) => return,
                     Err(panic) => break panic.into(),
                 };
-                match sender.send_timeout(Ok(Bytes::from(part)), patience).await {
-                    Ok(()) => {}
-                    Err(SendTimeoutError::Closed(_)) => return,
-                    Err(SendTimeoutError::Timeout(_)) => {
-                        // Its files and memory are not needed any more.
-                        drop(parts);
-                        break anyhow::anyhow!("the client took nothing for {patience:?}");
-                    }
+                // This fails when the client is gone. The server closes the connection of one that
+                // takes nothing for too long.
+                if sender.send(Ok(Bytes::from(part))).await.is_err() {
+                    return;
                 }
             };
             eprintln!("{file_name} was cut off: {error:#}");
-            // A client that comes back must not see a normal end.
+            // The client must not see a normal end.
             let _ = sender.send(Err(std::io::Error::other(error))).await;
         });
         Body::from_stream(ReceiverStream::new(receiver))
@@ -218,8 +207,8 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use std::path::Path;
+    use std::time::Duration;
     use tokio::runtime::Runtime;
-    use tokio_stream::StreamExt;
 
     /// Bytes that can't be compressed.
     fn noise(size: usize) -> Vec<u8> {
@@ -261,32 +250,11 @@ mod tests {
         let data = noise(5_000_000);
         let turns: &Semaphore = Box::leak(Box::new(Semaphore::new(1)));
         Runtime::new().unwrap().block_on(async {
-            let _stalled = download(dir.path(), "log", &data).send(turns, PATIENCE);
+            let _stalled = download(dir.path(), "log", &data).send(turns);
             tokio::task::yield_now().await;
-            let other = download(dir.path(), "other", &data).send(turns, PATIENCE);
+            let other = download(dir.path(), "other", &data).send(turns);
             let other = tokio::time::timeout(Duration::from_secs(60), to_bytes(other, usize::MAX));
             assert!(other.await.unwrap().unwrap().len() > data.len());
-        });
-    }
-
-    #[test]
-    fn a_slow_client_is_not_cut_and_a_stalled_one_is() {
-        let dir = tempfile::tempdir().unwrap();
-        let data = noise(5_000_000);
-        let patience = Duration::from_secs(1);
-        Runtime::new().unwrap().block_on(async {
-            let stalled = download(dir.path(), "log", &data).send(&TURNS, patience);
-            let slow = download(dir.path(), "other", &data);
-            let mut slow = slow.send(&TURNS, patience).into_data_stream();
-            let mut size = 0;
-            while let Some(part) = slow.next().await {
-                size += part.unwrap().len();
-                tokio::time::sleep(patience / 10).await;
-            }
-            assert!(size > data.len());
-            tokio::time::sleep(patience).await;
-            // It gets what was waiting for it, and then an error.
-            assert!(to_bytes(stalled, usize::MAX).await.is_err());
         });
     }
 }
