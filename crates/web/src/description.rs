@@ -32,7 +32,7 @@ fn wrap(description: &str) -> String {
 fn parse(source: &str) -> Option<Document<'_>> {
     // The parser compares all names and attributes of an element with each other, so a description
     // with thousands of them would take minutes.
-    if source.contains("xmlns") || source.split('<').any(|tag| tag.matches('=').count() > 1000) {
+    if declares_names(source) || source.split('<').any(|tag| tag.matches('=').count() > 1000) {
         return None;
     }
     let document = Document::parse(source).ok()?;
@@ -51,6 +51,13 @@ fn parse(source: &str) -> Option<Document<'_>> {
         }
     }
     Some(document)
+}
+
+/// Whether there is an attribute such as `xmlns:a="b"`, or text that looks like one.
+fn declares_names(source: &str) -> bool {
+    source
+        .match_indices("xmlns")
+        .any(|(at, name)| source[at + name.len()..].trim_start().starts_with([':', '=']))
 }
 
 fn write(node: Node, base: &str, out: &mut String) {
@@ -97,6 +104,7 @@ mod tests {
              <a href=\"/history/app/jobs?x=1&amp;y=2\">b</a><br/></span>"
         );
         assert_eq!(plain("a <a href=\"/jobs\">b</a><br/> c"), "a b c");
+        assert_eq!(plain("<a href=\"/jobs\">xmlns</a>"), "xmlns");
     }
 
     #[test]
