@@ -2,6 +2,7 @@
 //! keep their order.
 use crate::proto::{ResourceEntry, TextEntry};
 use serde::Serializer;
+use std::ops::RangeInclusive;
 
 pub fn format_date(ms: i64) -> String {
     let (days, ms) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
@@ -32,10 +33,27 @@ pub fn resource_map<S: Serializer>(
 
 /// Reads `2026-12-24T19:56:34.683Z`, the only form of a date in reports about streaming queries.
 pub fn streaming_time(text: &str) -> Option<i64> {
-    let number = |from: usize, len: usize| text.get(from..from + len)?.parse::<i64>().ok();
-    let day = days(number(0, 4)?, number(5, 2)?)? + number(8, 2)? - 1;
-    let seconds = ((day * 24 + number(11, 2)?) * 60 + number(14, 2)?) * 60 + number(17, 2)?;
-    Some(seconds * 1000 + number(20, 3)?)
+    let form = b"0000-00-00T00:00:00.000Z";
+    let fits = |(byte, form): (u8, &u8)| match form {
+        b'0' => byte.is_ascii_digit(),
+        _ => byte == *form,
+    };
+    if text.len() != form.len() || !text.bytes().zip(form).all(fits) {
+        return None;
+    }
+    let number = |from: usize, len: usize, allowed: RangeInclusive<i64>| {
+        text[from..from + len].parse().ok().filter(|number| allowed.contains(number))
+    };
+    let (year, month) = (number(0, 4, 1..=9999)?, number(5, 2, 1..=12)?);
+    let (start, next) = (days(year, month)?, days(year, month + 1)?);
+    // Java takes the last day of a shorter month, as for 30 February.
+    let day = (start + number(8, 2, 1..=31)? - 1).min(next - 1);
+    let time = ((number(11, 2, 0..=24)? * 60 + number(14, 2, 0..=59)?) * 60
+        + number(17, 2, 0..=59)?)
+        * 1000
+        + number(20, 3, 0..=999)?;
+    // Java takes 24:00 as the end of the day, but no time after it.
+    (time <= 86_400_000).then_some(day * 86_400_000 + time)
 }
 
 /// Days since 1970 to a date, after Howard Hinnant's `civil_from_days`.

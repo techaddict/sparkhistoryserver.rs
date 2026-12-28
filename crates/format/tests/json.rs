@@ -61,7 +61,38 @@ fn a_time_that_is_not_known_yet_is_just_before_1970() {
 fn reports_have_one_form_of_a_date() {
     use shs_format::json::streaming_time;
     assert_eq!(streaming_time("2026-12-24T19:56:34.683Z"), Some(1_798_142_194_683));
-    for text in ["", "now", "2026-12-24T19:56:34Z", "é026-12-24T19:56:34.683Z"] {
+    assert_eq!(streaming_time("2026-12-31T24:00:00.000Z"), Some(1_798_761_600_000));
+    // Java takes the last day of a shorter month.
+    assert_eq!(
+        streaming_time("2026-02-30T00:00:00.000Z"),
+        streaming_time("2026-02-28T00:00:00.000Z")
+    );
+    assert_eq!(
+        streaming_time("2028-02-31T00:00:00.000Z"),
+        streaming_time("2028-02-29T00:00:00.000Z")
+    );
+    assert_eq!(
+        streaming_time("2026-04-31T00:00:00.000Z"),
+        streaming_time("2026-04-30T00:00:00.000Z")
+    );
+    for text in [
+        "",
+        "now",
+        "2026-12-24T19:56:34Z",
+        "é026-12-24T19:56:34.683Z",
+        "0000-12-24T19:56:34.683Z",
+        "2026-00-24T19:56:34.683Z",
+        "2026-13-24T19:56:34.683Z",
+        "2026-12-00T19:56:34.683Z",
+        "2026-12-32T19:56:34.683Z",
+        "2026-12-24T24:00:00.001Z",
+        "2026-12-24T23:60:00.000Z",
+        "2026-12-24T23:59:60.000Z",
+        "2026x12x24x19:56:34.683Z",
+        "2026-12-24T19:56:34.683",
+        "2026-12-24T19:56:34.683Z ",
+        "2026-12-24T+9:56:34.683Z",
+    ] {
         assert_eq!(streaming_time(text), None, "{text}");
     }
 }
