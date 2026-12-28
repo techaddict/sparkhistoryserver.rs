@@ -30,13 +30,19 @@ fn wrap(description: &str) -> String {
 }
 
 fn parse(source: &str) -> Option<Document<'_>> {
+    // The parser compares all names and attributes of an element with each other, so a description
+    // with thousands of them would take minutes.
+    if source.contains("xmlns") || source.split('<').any(|tag| tag.matches('=').count() > 1000) {
+        return None;
+    }
     let document = Document::parse(source).ok()?;
     let mut depth = vec![0; document.descendants().count()];
     for node in document.descendants() {
         let level = node.parent().map_or(0, |parent| depth[parent.id().get_usize()] + 1);
         depth[node.id().get_usize()] = level;
         let known = |name: &str| ["a", "span", "br"].contains(&name);
-        let fits = !node.is_element()
+        let fits = node.is_root()
+            || node.is_text()
             || (known(node.tag_name().name())
                 && node.attributes().all(|one| ["class", "href"].contains(&one.name())));
         let link = node.has_tag_name("a").then(|| node.attribute("href")).flatten();
@@ -103,10 +109,24 @@ mod tests {
             "<a href=\"/x\" onclick=\"y\">x</a>",
             "</span><span>",
             &deep,
+            "a<!-- b -->",
+            "a<?b c?>",
+            "<a xmlns:x=\"y\">x</a>",
         ] {
             let expected = format!("<span class=\"description-input\">{}</span>", escape(text));
             assert_eq!(show(text, "").into_string(), expected);
             assert_eq!(plain(text), text);
         }
+    }
+
+    #[test]
+    fn large_ones_take_no_time() {
+        let names = |start: &str| (0..60_000).map(|at| format!("{start}{at}=\"\" ")).collect();
+        let start = std::time::Instant::now();
+        for attributes in [names("xmlns:a"), names("a")] as [String; 2] {
+            let text = format!("<a {attributes}>x</a>").repeat(5);
+            assert_eq!(plain(&text), text);
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 }

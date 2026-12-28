@@ -24,8 +24,8 @@ pub struct StageTable<'a> {
     pub rdds: &'a [RddStorageInfo],
 }
 
-struct Row {
-    stage: StageData,
+struct Row<'a> {
+    stage: &'a StageData,
     /// From the start of the first task.
     duration: Option<i64>,
 }
@@ -43,21 +43,20 @@ fn by_description(a: &Row, b: &Row) -> Ordering {
 }
 
 impl StageTable<'_> {
-    pub fn show(&self, page: &AppPage, stages: Vec<StageData>) -> Result<Markup> {
+    pub fn show(&self, page: &AppPage, stages: Vec<&StageData>) -> Result<Markup> {
         let number = page_number(page.request, self.tag)?;
         if stages.is_empty() {
             return Ok(html! {});
         }
         let now = shs_api::now();
-        let row = |stage: StageData| {
+        let rows = stages.into_iter().map(|stage| {
             let end = stage.completion_time.unwrap_or(now);
             let duration = stage.first_task_launched_time.map(|start| match end > start {
                 true => end - start,
                 false => now - start,
             });
             Row { stage, duration }
-        };
-        let rows = stages.into_iter().map(row).collect();
+        });
         let mut columns: Vec<Column<Row>> = vec![
             Column::new("Stage Id", "", Some(|a, b| by(a, b, |row| row.stage.stage_id))),
             Column::new("Description", "", Some(by_description)),
@@ -107,7 +106,10 @@ impl StageTable<'_> {
             anchor: self.id,
             header_anchor: self.id,
         };
-        or_message("stage", table.show(page.request, number, rows, |row| self.row(page, row)))
+        or_message(
+            "stage",
+            table.show(page.request, number, rows.collect(), |row| self.row(page, row)),
+        )
     }
 
     fn row(&self, page: &AppPage, row: &Row) -> Markup {

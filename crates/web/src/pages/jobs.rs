@@ -60,8 +60,8 @@ pub fn show(page: &AppPage) -> Result<Markup> {
         let submitted = row.job.submission_time.filter(|_| row.job.status != "UNKNOWN")?;
         Some(Event {
             label: format!("Job {}", row.job.job_id),
-            description: description::plain(row.description()),
-            status: row.job.status.clone(),
+            description: row.description(),
+            status: &row.job.status,
             submitted,
             completed: row.job.completion_time,
         })

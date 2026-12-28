@@ -87,3 +87,35 @@ fn every_script_and_style_that_a_page_names_is_there() {
     }
     assert!(files > 50, "{files}");
 }
+
+#[test]
+fn only_the_timeline_reads_the_order_of_the_tasks() {
+    let page = "/history/app-rules/stages/stage/?id=8&attempt=0&task.sort=x";
+    let (with_timeline, _store) = site("api/tests/rules/logs", "");
+    assert_eq!(get(&with_timeline, page), "400 Invalid sort column: x");
+    let (without, _store) = site("api/tests/rules/logs", "spark.ui.timelineEnabled false");
+    assert!(get(&without, page).starts_with("<!DOCTYPE html>"));
+}
+
+#[test]
+fn a_job_can_name_a_stage_many_times() {
+    let folder = tempfile::tempdir().unwrap();
+    let logs = folder.path().join("logs");
+    fs::create_dir(&logs).unwrap();
+    let rdd = r#"{"RDD ID":1,"Name":"r","Callsite":"c","Parent IDs":[],"Storage Level":{"Use Disk":false,"Use Memory":false,"Deserialized":false,"Replication":1},"Number of Partitions":1,"Number of Cached Partitions":0,"Memory Size":0,"Disk Size":0}"#;
+    let stage = format!(
+        r#"{{"Stage ID":0,"Stage Attempt ID":0,"Stage Name":"s","Number of Tasks":1,"RDD Info":[{rdd}],"Details":"d","Submission Time":2,"Completion Time":5,"Accumulables":[]}}"#
+    );
+    let log = format!(
+        r#"{{"Event":"SparkListenerApplicationStart","App Name":"n","App ID":"a","Timestamp":1,"User":"u"}}
+{{"Event":"SparkListenerJobStart","Job ID":0,"Submission Time":2,"Stage Infos":[{stage},{stage},{stage}],"Stage IDs":[0,0,0],"Properties":{{}}}}
+{{"Event":"SparkListenerStageSubmitted","Stage Info":{stage}}}
+{{"Event":"SparkListenerStageCompleted","Stage Info":{stage}}}
+"#
+    );
+    fs::write(logs.join("a"), log).unwrap();
+    let (site, _store) = site(logs.to_str().unwrap(), "");
+    let page = get(&site, "/history/a/jobs/job/?id=0");
+    assert_eq!(page.matches("id=\"stage-0-0\"").count(), 3);
+    assert_eq!(page.matches("class=\"stage-metadata\"").count(), 1);
+}

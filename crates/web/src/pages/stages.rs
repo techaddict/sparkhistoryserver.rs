@@ -18,8 +18,7 @@ pub fn show(page: &AppPage) -> Result<Markup> {
     ];
     let (mut facts, mut tables) = (html! {}, html! {});
     for (status, id, title) in kinds {
-        let mut shown: Vec<_> =
-            stages.iter().filter(|stage| stage.status == status).cloned().collect();
+        let mut shown: Vec<_> = stages.iter().filter(|stage| stage.status == status).collect();
         if shown.is_empty() {
             continue;
         }

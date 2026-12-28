@@ -10,6 +10,7 @@ use crate::text::text;
 use crate::timeline::{self, Event};
 use maud::{Markup, html};
 use shs_format::proto::{JobData, StageData};
+use std::collections::{HashMap, HashSet};
 
 pub fn show(page: &AppPage) -> Result<Markup> {
     let id = required_number(page.request, "id")?;
@@ -23,9 +24,20 @@ pub fn show(page: &AppPage) -> Result<Markup> {
     let rdds = page.app.rdds()?.rdds;
     let (mut active, mut waiting) = (Vec::new(), Vec::new());
     let (mut completed, mut failed) = (Vec::new(), Vec::new());
+    // A log can name the same stage many times, so nothing here copies one.
+    let mut last: HashMap<i32, &StageData> = HashMap::new();
+    for stage in &all {
+        let last = last.entry(stage.stage_id).or_insert(stage);
+        if stage.attempt_id > last.attempt_id {
+            *last = stage;
+        }
+    }
+    let unknown: HashSet<i32> =
+        job.stage_ids.iter().copied().filter(|id| !last.contains_key(id)).collect();
+    let unknown: Vec<StageData> = unknown.into_iter().map(unknown_stage).collect();
+    last.extend(unknown.iter().map(|stage| (stage.stage_id, stage)));
     for id in &job.stage_ids {
-        let last = all.iter().filter(|stage| stage.stage_id == *id).max_by_key(|s| s.attempt_id);
-        let stage = last.cloned().unwrap_or_else(|| unknown_stage(*id));
+        let stage = last[id];
         let list = match (stage.submission_time, stage.completion_time) {
             (None, _) => &mut waiting,
             (_, None) => &mut active,
@@ -38,8 +50,8 @@ pub fn show(page: &AppPage) -> Result<Markup> {
     let shown = || [&active, &completed, &failed].into_iter().flatten();
     let events = shown().map(|stage| Event {
         label: format!("Stage {}.{}", stage.stage_id, stage.attempt_id),
-        description: stage.name.clone(),
-        status: stage.status.clone(),
+        description: &stage.name,
+        status: &stage.status,
         submitted: stage.submission_time.unwrap_or_default(),
         completed: stage.completion_time,
     });
@@ -105,23 +117,18 @@ pub fn show(page: &AppPage) -> Result<Markup> {
 fn job_graph(page: &AppPage, job: &JobData) -> Result<Markup> {
     let mut ids = job.stage_ids.clone();
     ids.sort_unstable();
+    ids.dedup();
     let graphs: Option<Vec<_>> = page.app.graphs(&ids)?.into_iter().collect();
-    let Some(mut graphs) = graphs else {
+    let Some(graphs) = graphs else {
         return Ok(html! {
             #no-info {
                 p { "No DAG visualization information to display for job " (job.job_id) }
             }
         });
     };
-    for (id, graph) in ids.iter().zip(&mut graphs) {
-        if let Some(stage) = graph.clusters.first_mut()
-            && job.skipped_stages.contains(id)
-            && !stage.name.contains("skipped")
-        {
-            stage.name.push_str(" (skipped)");
-        }
-    }
-    Ok(graph::show(&graphs, true))
+    let skipped: HashSet<_> = job.skipped_stages.iter().collect();
+    let graphs = ids.iter().zip(graphs).map(|(id, graph)| (graph, skipped.contains(id)));
+    Ok(graph::show(&graphs.collect::<Vec<_>>(), true))
 }
 
 /// A stage that never started, or that Spark dropped.

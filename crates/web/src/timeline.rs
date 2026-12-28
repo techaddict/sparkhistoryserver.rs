@@ -1,6 +1,7 @@
 //! "Event Timeline": the calls that draw the charts of jobs, stages and executors. The drawing
 //! library takes the texts as HTML, so they are escaped for that and then for JavaScript.
 use crate::app::AppPage;
+use crate::description;
 use crate::layout::tooltip_link;
 use crate::text::{escape, escape_js};
 use maud::{Markup, PreEscaped, html};
@@ -48,30 +49,31 @@ pub const STAGES: Kind = Kind {
 };
 
 /// A job or a stage.
-pub struct Event {
+pub struct Event<'a> {
     /// As in `Job 3`.
     pub label: String,
-    pub description: String,
+    /// Can hold HTML if it is that of a job.
+    pub description: &'a str,
     /// In capital letters.
-    pub status: String,
+    pub status: &'a str,
     pub submitted: i64,
     pub completed: Option<i64>,
 }
 
-impl Event {
+impl Event<'_> {
     fn script(&self, kind: &Kind, page: &AppPage, now: i64) -> String {
         let label = &self.label;
-        let description = escape(&self.description);
+        let (class, description) = match kind.group {
+            "jobs" => ("job", description::plain(self.description)),
+            _ => ("stage", self.description.to_owned()),
+        };
+        let description = escape(&description);
         let tooltip = escape_js(&escape(&description));
         let description = escape_js(&description);
         let completed = self.completed.unwrap_or(now);
-        let completed_text = match self.status.as_str() {
+        let completed_text = match self.status {
             "RUNNING" => String::new(),
             _ => format!("<br>Completed: {}", page.request.date(completed)),
-        };
-        let class = match kind.group {
-            "jobs" => "job",
-            _ => "stage",
         };
         format!(
             "{{

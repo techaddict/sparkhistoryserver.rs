@@ -55,14 +55,16 @@ pub fn show(page: &AppPage) -> Result<Markup> {
         };
         return Ok(app_page(page, &title, Needs::default(), content));
     }
-    let graphs: Vec<_> = page.app.graphs(&[id])?.into_iter().flatten().collect();
-    let sort = column_sort(&sort).ok_or_else(|| bad(format!("Invalid sort column: {sort}")))?;
+    let graphs = page.app.graphs(&[id])?.into_iter().flatten();
+    let graphs: Vec<_> = graphs.map(|graph| (graph, false)).collect();
     let chart = Chart::new(total, chart_page, chart_size);
     let content = html! {
         (summary(page, &stage))
         (graph::show(&graphs, false))
         #showAdditionalMetrics {}
         @if request.site.settings.timeline {
+            @let invalid = || bad(format!("Invalid sort column: {sort}"));
+            @let sort = column_sort(&sort).ok_or_else(invalid)?;
             (timeline(page, &stage, &chart, Order { sort, descending })?)
         }
         #parent-container {
