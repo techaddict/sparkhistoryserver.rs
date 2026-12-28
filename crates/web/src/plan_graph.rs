@@ -1,6 +1,6 @@
 //! The plan of a query as a graph, after Spark's `SparkPlanGraph`: text that a script draws, and
 //! what it shows about each node.
-use crate::text::{escape_java, escape_json};
+use crate::text::{escape_java, escape_java_units, escape_json};
 use regex::Regex;
 use shs_format::proto::{GraphEdge, PlanNode, SqlDetail};
 use std::collections::{BTreeMap, HashMap};
@@ -62,7 +62,8 @@ fn description(node: &PlanNode) -> &str {
 
 fn write_node(node: &PlanNode, out: &mut String) {
     let id = node.id;
-    let (label, tooltip) = (escape_java(&short_label(&node.name)), escape_java(description(node)));
+    let label = escape_java_units(short_label(&node.name).into_iter());
+    let tooltip = escape_java(description(node));
     write!(out, "  {id} [id=\"node{id}\" label=\"{label}\" tooltip=\"{tooltip}\"];").expect(WRITES);
 }
 
@@ -100,15 +101,15 @@ fn total(metric: &str) -> &str {
 }
 
 /// Leaves out the middle of a long name with a table in it.
-fn short_label(name: &str) -> String {
+fn short_label(name: &str) -> Vec<u16> {
     let units: Vec<u16> = name.encode_utf16().collect();
     let has_lines = name.contains(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']);
     if units.len() <= MAX_LABEL || has_lines || !QUALIFIED_NAME.is_match(name) {
-        return name.to_owned();
+        return units;
     }
     let half = (MAX_LABEL - 3) / 2;
-    let text = |units: &[u16]| String::from_utf16_lossy(units);
-    format!("{}...{}", text(&units[..half]), text(&units[units.len() - half..]))
+    let dots = [u16::from(b'.'); 3];
+    [&units[..half], &dots, &units[units.len() - half..]].concat()
 }
 
 /// JSON with the name, the description and the metrics of each node.
@@ -144,7 +145,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_label_can_be_cut_inside_a_character() {
+        let name = "Scan jdbc 12345😀 cat.schema.table_name_x_y😀zzzzzzzzzzzzzzz".to_owned();
+        let node = PlanNode { name, ..Default::default() };
+        let dot = dot(&SqlDetail { nodes: vec![node], ..Default::default() });
+        assert!(dot.contains(r#"label="Scan jdbc 12345\uD83D...\uDE00zzzzzzzzzzzzzzz""#), "{dot}");
+    }
+
+    #[test]
     fn labels_are_short() {
+        let short_label = |name: &str| String::from_utf16(&short_label(name)).unwrap();
         let long = "Scan parquet spark_catalog.default.a_table_with_a_long_name";
         assert_eq!(short_label(long), "Scan parquet spa...with_a_long_name");
         for name in ["Scan parquet a.b.c", "A long name without any table in it at all", ""] {

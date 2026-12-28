@@ -254,8 +254,10 @@ fn plan_text(plan: &str) -> Markup {
 fn plans(text: &str) -> (String, String) {
     let mut plans: [Vec<&str>; 2] = Default::default();
     let mut current = None;
+    // As in Java. Rust's own also removes other spaces.
+    let trim = |text: &str| text.trim_matches(|c| c <= ' ').to_owned();
     for line in text.split('\n') {
-        let start = line.trim();
+        let start = trim(line);
         // The details of the nodes come after the plans, as in "(1) Scan".
         let is_detail = start.starts_with('(')
             && start.contains(')')
@@ -271,7 +273,7 @@ fn plans(text: &str) -> (String, String) {
             plans[plan].push(line);
         }
     }
-    let [first, last] = plans.map(|lines| lines.join("\n").trim().to_owned());
+    let [first, last] = plans.map(|lines| trim(&lines.join("\n")));
     (first, last)
 }
 
@@ -408,14 +410,40 @@ fn own((name, value): (&String, &String)) -> (String, String) {
     (name.clone(), value.clone())
 }
 
-/// The value is JSON.
+/// The value is JSON. Spark ignores what comes after it.
 fn as_in_python((name, value): (&String, &String)) -> (String, String) {
-    let shown = match serde_json::from_str(value) {
-        Ok(Value::Null) => "None".into(),
-        Ok(Value::Bool(true)) => "True".into(),
-        Ok(Value::Bool(false)) => "False".into(),
-        Ok(Value::String(text)) => format!("'{text}'"),
+    let shown = match serde_json::Deserializer::from_str(value).into_iter().next() {
+        Some(Ok(Value::Null)) => "None".into(),
+        Some(Ok(Value::Bool(true))) => "True".into(),
+        Some(Ok(Value::Bool(false))) => "False".into(),
+        Some(Ok(Value::String(text))) => format!("'{text}'"),
         _ => value.clone(),
     };
     (name.strip_prefix(PANDAS).unwrap_or(name).to_owned(), shown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_are_found_in_the_text() {
+        let text = "== Final Plan ==\n\u{a0}(2) keep?\n\t(3) Scan\n== Initial Plan ==\n a \n";
+        assert_eq!(plans(text), ("a".into(), "\u{a0}(2) keep?".into()));
+    }
+
+    #[test]
+    fn settings_of_pandas_look_as_in_python() {
+        for (value, shown) in [
+            ("null null", "None"),
+            ("true x", "True"),
+            ("false", "False"),
+            ("\"a\" b", "'a'"),
+            ("7", "7"),
+            ("", ""),
+        ] {
+            let name = format!("{PANDAS}a");
+            assert_eq!(as_in_python((&name, &value.into())), ("a".into(), shown.into()));
+        }
+    }
 }

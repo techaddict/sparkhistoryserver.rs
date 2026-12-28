@@ -28,22 +28,29 @@ pub fn text(text: &str) -> Markup {
 
 /// For a string in JavaScript: `StringEscapeUtils.escapeEcmaScript`.
 pub fn escape_js(text: &str) -> String {
-    escape_code(text, "\"'\\/")
+    escape_code(text.encode_utf16(), "\"'\\/")
 }
 
 /// `StringEscapeUtils.escapeJson`.
 pub fn escape_json(text: &str) -> String {
-    escape_code(text, "\"\\/")
+    escape_code(text.encode_utf16(), "\"\\/").replace('\u{7f}', "\\u007F")
 }
 
 /// `StringEscapeUtils.escapeJava`, for the graphs.
 pub fn escape_java(text: &str) -> String {
-    escape_code(text, "\"\\")
+    escape_java_units(text.encode_utf16())
 }
 
-fn escape_code(text: &str, special: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+/// For text that can be cut inside a character, as in Java.
+pub fn escape_java_units(units: impl Iterator<Item = u16>) -> String {
+    escape_code(units, "\"\\")
+}
+
+fn escape_code(units: impl Iterator<Item = u16>, special: &str) -> String {
+    let mut out = String::with_capacity(units.size_hint().0);
+    for unit in units {
+        // Those above are never written as they are.
+        let c = u8::try_from(unit).map_or('\u{ff}', char::from);
         match c {
             '\u{8}' => out.push_str("\\b"),
             '\t' => out.push_str("\\t"),
@@ -52,11 +59,7 @@ fn escape_code(text: &str, special: &str) -> String {
             '\r' => out.push_str("\\r"),
             c if special.contains(c) => out.extend(['\\', c]),
             ' '..='\u{7f}' => out.push(c),
-            c => {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    write!(out, "\\u{unit:04X}").expect("a string takes all text");
-                }
-            }
+            _ => write!(out, "\\u{unit:04X}").expect("a string takes all text"),
         }
     }
     out
@@ -189,6 +192,8 @@ mod tests {
         assert_eq!(escape("<a href=\"x\">'&\u{1}\n"), "&lt;a href=&quot;x&quot;&gt;'&amp;\n");
         assert_eq!(escape_js("'\"/\\\n\u{1}é😀"), r#"\'\"\/\\\n\u0001\u00E9\uD83D\uDE00"#);
         assert_eq!(escape_java("'\"/\\"), r#"'\"/\\"#);
+        assert_eq!(escape_java("\u{7f}"), "\u{7f}");
+        assert_eq!(escape_json("\u{7f}é"), r"\u007F\u00E9");
         assert_eq!(encode_url("Job Id (é)*"), "Job+Id+%28%C3%A9%29*");
     }
 
