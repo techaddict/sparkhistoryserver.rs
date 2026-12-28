@@ -93,8 +93,10 @@ impl Remote for Fake {
 
     fn put(&self, path: &str, from: &Path) -> Result<()> {
         let place = self.at("put", path)?;
-        std::fs::create_dir_all(place.local().unwrap().parent().unwrap())?;
-        place.put(from)
+        let to = place.local().unwrap();
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        std::fs::copy(from, to)?;
+        Ok(())
     }
 
     fn remove(&self, path: &str) -> Result<()> {

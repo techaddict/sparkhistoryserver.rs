@@ -157,18 +157,11 @@ impl Place {
         opened.with_context(|| format!("open {self}"))
     }
 
-    /// Copies a file from the disk. Others see it when it is complete, or not at all.
+    /// Copies a file from the disk to other storage. Others see it when it is complete, or not at
+    /// all.
     pub fn put(&self, from: &Path) -> Result<()> {
-        let done = match &self.remote {
-            Some(remote) => remote.put(&self.text(), from),
-            None => {
-                let mut part = self.path.clone().into_os_string();
-                part.push(".tmp");
-                let copied = std::fs::copy(from, &part);
-                copied.and_then(|_| std::fs::rename(&part, &self.path)).map_err(Into::into)
-            }
-        };
-        done.with_context(|| format!("write {self}"))
+        let remote = self.remote.as_ref().context("this file is on a disk")?;
+        remote.put(&self.text(), from).with_context(|| format!("write {self}"))
     }
 
     /// Deletes a file, or a folder that is empty.

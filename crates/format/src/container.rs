@@ -186,16 +186,9 @@ impl Writer {
     /// A writer for what the application has at this moment. Its `finish` makes the folder readable
     /// while this writer goes on. The blocks written so far stay where they are, and the new ones go
     /// into `index.shs`, which replaces the one from the last time. It only waits for the disk in its
-    /// `finish`, which another thread can call.
-    pub fn save(&mut self) -> Result<Self> {
-        let mut save = self.save_with([])?;
-        save.blocks = self.blocks.clone();
-        Ok(save)
-    }
-
-    /// Like `save`, but of the blocks so far it can only read those in `readable`. A long
-    /// application has too many to copy.
-    pub fn save_with(
+    /// `finish`, which another thread can call. Of the blocks so far it can only read back those in
+    /// `readable`, as a long application has too many to copy.
+    pub fn save(
         &mut self,
         readable: impl IntoIterator<Item = (BlockKind, u64, u64)>,
     ) -> Result<Self> {

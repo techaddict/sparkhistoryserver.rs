@@ -788,7 +788,7 @@ impl State {
         self.tasks.write(key, writer)
     }
 
-    /// A copy, and a writer for it, that save what the application has now. See `Writer::save_with`.
+    /// A copy, and a writer for it, that save what the application has now. See `Writer::save`.
     pub fn save(&mut self, writer: &mut Writer) -> Result<(Self, Writer)> {
         self.streaming.write_reports(writer)?;
         let stages = self.stages.keys().copied().chain(self.tasks.stages());
@@ -797,7 +797,7 @@ impl State {
             let (a, b) = block_key(key);
             kinds.map(|kind| (kind, a, b))
         });
-        let writer = writer.save_with(blocks)?;
+        let writer = writer.save(blocks)?;
         Ok((self.clone(), writer))
     }
 

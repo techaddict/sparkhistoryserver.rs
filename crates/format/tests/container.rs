@@ -83,10 +83,10 @@ fn only_a_file_with_task_parts_has_the_newer_version() {
 
     let mut writer = Writer::create(dir.path()).unwrap();
     writer.add(BlockKind::App, 0, 0, b"app").unwrap();
-    writer.save().unwrap().finish().unwrap();
+    writer.save([]).unwrap().finish().unwrap();
     assert_eq!(version("index.shs"), 4);
     writer.add(BlockKind::TaskPart, 7, 0, b"tasks").unwrap();
-    writer.save_with([]).unwrap().finish().unwrap();
+    writer.save([]).unwrap().finish().unwrap();
     assert_eq!(version("index.shs"), 5);
     fs::remove_file(dir.path().join("app.shs")).unwrap();
     let read = || Reader::open(dir.path()).unwrap().read(BlockKind::TaskPart, 7, 0).unwrap();
@@ -118,7 +118,7 @@ fn a_reader_keeps_no_file_open() {
     write_sample(done.path());
     let mut writer = Writer::create(running.path()).unwrap();
     writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
-    let mut save = writer.save().unwrap();
+    let mut save = writer.save([]).unwrap();
     save.add(BlockKind::App, 0, 0, b"running").unwrap();
     save.finish().unwrap();
     drop(writer);
@@ -143,7 +143,7 @@ fn a_new_writer_does_not_mix_with_what_an_old_one_saved() {
         writer
     };
     let mut old = start(b"old");
-    old.save().unwrap().finish().unwrap();
+    old.save([]).unwrap().finish().unwrap();
     drop(old);
     let reader = Reader::open(dir.path()).unwrap();
     let read = |reader: &Reader| reader.read(BlockKind::Tasks, 1, 0);
@@ -154,7 +154,7 @@ fn a_new_writer_does_not_mix_with_what_an_old_one_saved() {
 
     let mut new = start(b"new");
     replaced(); // the new file is still too short
-    let mut save = new.save().unwrap();
+    let mut save = new.save([]).unwrap();
     replaced();
     assert!(Reader::open(dir.path()).is_err());
     save.add(BlockKind::App, 0, 0, b"running").unwrap();
@@ -170,12 +170,12 @@ fn what_was_saved_can_be_read_until_another_writer_ends() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = Writer::create(dir.path()).unwrap();
     first.add(BlockKind::Tasks, 1, 0, b"first").unwrap();
-    first.save().unwrap().finish().unwrap();
+    first.save([]).unwrap().finish().unwrap();
     let reader = Reader::open(dir.path()).unwrap();
     first.finish().unwrap();
     let mut second = Writer::create(dir.path()).unwrap();
     second.add(BlockKind::Tasks, 1, 0, b"other").unwrap();
-    second.save().unwrap().finish().unwrap();
+    second.save([]).unwrap().finish().unwrap();
     assert_eq!(reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"first");
     second.finish().unwrap();
     assert!(reader.read(BlockKind::Tasks, 1, 0).is_err());
@@ -188,7 +188,7 @@ fn an_application_can_be_opened_and_read_while_it_ends() {
         let dir = tempfile::tempdir().unwrap();
         let mut writer = Writer::create(dir.path()).unwrap();
         writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
-        writer.save().unwrap().finish().unwrap();
+        writer.save([]).unwrap().finish().unwrap();
         let ended = AtomicBool::new(false);
         std::thread::scope(|scope| {
             for _ in 0..3 {
@@ -201,7 +201,7 @@ fn an_application_can_be_opened_and_read_while_it_ends() {
                 });
             }
             writer.add(BlockKind::Tasks, 2, 0, b"stage 2").unwrap();
-            writer.save().unwrap().finish().unwrap();
+            writer.save([]).unwrap().finish().unwrap();
             writer.finish().unwrap();
             ended.store(true, Ordering::Relaxed);
         });
@@ -214,7 +214,7 @@ fn only_the_owner_and_group_can_read_the_files() {
     let dir = tempfile::tempdir().unwrap();
     let mode = |name| fs::metadata(dir.path().join(name)).unwrap().permissions().mode() & 0o777;
     let mut writer = Writer::create(dir.path()).unwrap();
-    writer.save().unwrap().finish().unwrap();
+    writer.save([]).unwrap().finish().unwrap();
     assert_eq!((mode("app.shs.tmp"), mode("index.shs")), (0o660, 0o660));
     writer.finish().unwrap();
     assert_eq!(mode("app.shs"), 0o660);
@@ -251,7 +251,7 @@ fn what_was_saved_can_be_read_while_the_writer_goes_on() {
     let read = |reader: &Reader, stage| reader.read(BlockKind::Tasks, stage, 0).unwrap();
     let app = |reader: &Reader| reader.read(BlockKind::App, 0, 0).unwrap().unwrap();
     let save = |writer: &mut Writer, text: &[u8]| {
-        let mut save = writer.save().unwrap();
+        let mut save = writer.save([(BlockKind::Tasks, 1, 0)]).unwrap();
         assert_eq!(save.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"stage 1");
         save.add(BlockKind::App, 0, 0, text).unwrap();
         assert_eq!(save.read(BlockKind::App, 0, 0).unwrap().unwrap(), text);
@@ -282,8 +282,8 @@ fn what_was_saved_stays_when_the_writer_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = Writer::create(dir.path()).unwrap();
     writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
-    writer.save().unwrap().finish().unwrap();
-    drop(writer.save().unwrap()); // one that failed
+    writer.save([]).unwrap().finish().unwrap();
+    drop(writer.save([]).unwrap()); // one that failed
     drop(writer);
     let reader = Reader::open(dir.path()).unwrap();
     assert_eq!(reader.read(BlockKind::Tasks, 1, 0).unwrap().unwrap(), b"stage 1");
@@ -307,14 +307,14 @@ fn a_new_writer_removes_the_rest_of_a_killed_save() {
 fn nothing_is_left_when_the_first_save_fails() {
     let dir = tempfile::tempdir().unwrap();
     let mut writer = Writer::create(dir.path()).unwrap();
-    drop(writer.save().unwrap());
+    drop(writer.save([]).unwrap());
     drop(writer);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 
     // It also can't be created.
     let mut writer = Writer::create(dir.path()).unwrap();
     fs::create_dir(dir.path().join("index.shs.tmp")).unwrap();
-    assert!(writer.save().is_err());
+    assert!(writer.save([]).is_err());
     drop(writer);
     assert!(!dir.path().join("app.shs.tmp").exists());
 }
@@ -327,7 +327,7 @@ fn only_files_are_read() {
         let dir = dir.path().join(name);
         let mut writer = Writer::create(&dir).unwrap();
         writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
-        writer.save().unwrap().finish().unwrap();
+        writer.save([]).unwrap().finish().unwrap();
         std::mem::forget(writer);
         dir
     };
@@ -475,7 +475,7 @@ fn a_history_file_on_other_storage_can_be_read_while_it_grows() {
     let (mut start, mut readers) = (0, Vec::new());
     for stage in 0..4 {
         writer.add(BlockKind::Tasks, stage, 0, &[stage as u8; 1000]).unwrap();
-        let mut save = writer.save().unwrap();
+        let mut save = writer.save([]).unwrap();
         save.add(BlockKind::App, 0, 0, format!("save {stage}").as_bytes()).unwrap();
         save.finish().unwrap();
         // The end of a part can be anywhere, except in the last one.
@@ -539,7 +539,7 @@ fn an_application_on_other_storage_can_end_at_any_moment() {
             let base = base.join("app");
             let mut writer = Writer::create(dir.path()).unwrap();
             writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
-            let mut save = writer.save().unwrap();
+            let mut save = writer.save([]).unwrap();
             save.add(BlockKind::App, 0, 0, b"running").unwrap();
             save.finish().unwrap();
             put_running(dir.path(), &base);
@@ -568,7 +568,7 @@ fn odd_files_on_other_storage_are_errors() {
     let base = base.join("app");
     let mut writer = Writer::create(dir.path()).unwrap();
     writer.add(BlockKind::Tasks, 1, 0, &[1; 100]).unwrap();
-    writer.save().unwrap().finish().unwrap();
+    writer.save([]).unwrap().finish().unwrap();
     put_running(dir.path(), &base);
     let reader = Reader::open(&base).unwrap();
     let real = fake.dir.path().join("app");

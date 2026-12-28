@@ -109,7 +109,7 @@ fn written(dir: &Path, name: &str, events: &[&str], ended: bool) {
     }
     match ended {
         true => state.finish(writer).unwrap(),
-        false => state.finish(writer.save().unwrap()).unwrap(),
+        false => state.finish(writer.save([]).unwrap()).unwrap(),
     };
 }
 
@@ -374,7 +374,7 @@ fn put(plugin: &Place, id: &str, ended: bool) {
         state.finish(writer).unwrap();
         vec![("app.shs", "app.shs".to_owned())]
     } else {
-        state.finish(writer.save().unwrap()).unwrap();
+        state.finish(writer.save([]).unwrap()).unwrap();
         drop(writer);
         vec![(PART_NAME, format!("part-{:016}.shs", 0)), ("index.shs", "index.shs".to_owned())]
     };
