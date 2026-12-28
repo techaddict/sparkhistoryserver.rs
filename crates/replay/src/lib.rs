@@ -7,6 +7,7 @@ pub mod events;
 pub mod limits;
 pub mod log;
 pub mod metrics;
+pub mod properties;
 pub mod reason;
 pub mod scala_order;
 mod state;

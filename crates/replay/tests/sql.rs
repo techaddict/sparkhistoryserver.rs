@@ -85,7 +85,7 @@ impl Query {
     }
 }
 
-fn queries(lines: &[String], limit: usize) -> Vec<Query> {
+fn queries(lines: &[String], limit: i32) -> Vec<Query> {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("app-1");
     std::fs::write(&log, [&[app_start()], lines].concat().join("\n")).unwrap();

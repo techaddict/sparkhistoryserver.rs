@@ -338,7 +338,7 @@ impl State {
     }
 
     fn limit_executors(&mut self) {
-        let removed = self.kept_executors.len().saturating_sub(self.executors.len());
+        let removed = self.kept_executors.len() as i64 - self.executors.len() as i64;
         self.kept_executors.drop_oldest(number_to_remove(removed, self.limits.dead_executors));
     }
 
@@ -523,7 +523,7 @@ impl State {
         let job = self.jobs.get(&id).and_then(|job| job.saved.as_ref());
         let age = job.filter(|job| job.status != RUNNING).and_then(|job| job.completion_time);
         if self.kept_jobs.save(&id, age) || ended {
-            let count = number_to_remove(self.kept_jobs.len(), self.limits.jobs);
+            let count = number_to_remove(self.kept_jobs.len() as i64, self.limits.jobs);
             self.kept_jobs.drop_oldest(count);
         }
     }
@@ -535,7 +535,7 @@ impl State {
         let age =
             (!matches!(stage.status, ACTIVE | PENDING)).then(|| stage.info.completed.unwrap_or(-1));
         if self.kept_stages.save(&key, age) || last {
-            let count = number_to_remove(self.kept_stages.len(), self.limits.stages);
+            let count = number_to_remove(self.kept_stages.len() as i64, self.limits.stages);
             let dropped = self.kept_stages.drop_oldest(count);
             if !dropped.is_empty() {
                 // Spark deletes a graph with the last attempt of its stage, and does not bring it
@@ -708,7 +708,7 @@ impl State {
         let Some(stage) = self.stages.get_mut(&key) else { return };
         let count = number_to_remove(stage.saved_tasks, self.limits.tasks_per_stage);
         if count > 0 {
-            stage.saved_tasks -= count;
+            stage.saved_tasks -= count as i64;
             self.tasks.drop_oldest(key, count);
         }
     }

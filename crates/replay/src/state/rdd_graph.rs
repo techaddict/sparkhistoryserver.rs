@@ -25,7 +25,7 @@ impl Default for Graphs {
 
 impl Graphs {
     /// Call when a job starts, for each of its stages.
-    pub fn add(&mut self, stage: &StageInfo, most_roots: usize, writer: &mut Writer) -> Result<()> {
+    pub fn add(&mut self, stage: &StageInfo, most_roots: i32, writer: &mut Writer) -> Result<()> {
         self.dropped.remove(&stage.id);
         let graph = build(stage, most_roots).encode_to_vec();
         // Many jobs can share a stage, so keep its graph only if it is new.
@@ -42,7 +42,7 @@ impl Graphs {
     }
 }
 
-fn build(stage: &StageInfo, most_roots: usize) -> RddGraph {
+fn build(stage: &StageInfo, most_roots: i32) -> RddGraph {
     let mut rdds: Vec<&RddInfo> = stage.rdds.iter().collect();
     rdds.sort_by_key(|rdd| rdd.id);
     let ids: HashSet<i32> = rdds.iter().map(|rdd| rdd.id).collect();

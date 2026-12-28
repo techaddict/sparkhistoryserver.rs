@@ -16,6 +16,31 @@ fn reads_the_limits_from_sparks_settings() {
     assert!(error.contains("spark.ui.retainedJobs"), "{error}");
 }
 
+/// Spark takes any whole number. It then keeps no more than with 0.
+#[test]
+fn a_negative_limit_keeps_nothing_that_ended() {
+    let names = ["ui.retainedJobs", "ui.retainedStages", "ui.retainedTasks"];
+    let names = names.iter().chain(&["ui.retainedDeadExecutors", "ui.dagGraph.retainedRootRDDs"]);
+    let text: String = names.map(|name| format!("spark.{name} -5\n")).collect();
+    let limits = Limits::from_properties(&text).unwrap();
+    assert_eq!(limits.by_name()["spark.ui.retainedJobs"], -5);
+    let mut lines = vec![app_start(), executor_added("1"), job_start(0, &[0]), stage_start(0, "")];
+    lines.extend([task_start(0, 0), task_end(0, 0), task_start(0, 1), task_end(0, 1)]);
+    let before_the_end = limited(&lines, limits.clone()).tasks(0, 0);
+    // A task counts from its start, and is saved at its end.
+    assert_eq!(before_the_end.ints(DROPPED).unwrap(), [1, 0]);
+    lines.extend([stage_end(0), job_end(0)]);
+    lines.push(
+        r#"{"Event":"SparkListenerExecutorRemoved","Timestamp":9,"Executor ID":"1","Removed Reason":"idle"}"#
+            .to_owned(),
+    );
+    let history = limited(&lines, limits);
+    let jobs: Jobs = history.message(BlockKind::Jobs);
+    let stages: Stages = history.message(BlockKind::Stages);
+    let executors: Executors = history.message(BlockKind::Executors);
+    assert!(jobs.jobs[0].dropped && stages.stages[0].dropped && executors.executors[0].dropped);
+}
+
 #[test]
 fn drops_the_oldest_jobs_and_stages_and_all_their_tasks() {
     let mut lines = vec![app_start()];

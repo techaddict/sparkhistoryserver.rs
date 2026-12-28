@@ -25,7 +25,7 @@ fn rows(rows: Vec<impl Serialize>, ours: &[&str]) -> Vec<Value> {
 }
 
 /// The time and batch of each report of a query that Spark still has.
-fn reports(reader: &Reader, query: &StreamingQuery, limit: u64) -> Vec<Value> {
+fn reports(reader: &Reader, query: &StreamingQuery, limit: i32) -> Vec<Value> {
     let ids: Vec<_> =
         (0..query.report_blocks).map(|block| progress_id(query.number, block)).collect();
     let mut reports = Vec::new();
@@ -39,7 +39,7 @@ fn reports(reader: &Reader, query: &StreamingQuery, limit: u64) -> Vec<Value> {
     };
     reader.shared(BlockKind::StreamingProgress, &ids, add).unwrap();
     assert_eq!(reports.len(), query.reports as usize);
-    reports.split_off(reports.len().saturating_sub(limit as usize))
+    reports.split_off(reports.len().saturating_sub(limit.max(0) as usize))
 }
 
 /// The operations with their texts.

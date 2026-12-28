@@ -18,11 +18,11 @@ pub struct Streaming {
     written: Shared,
     kept: Kept<String>,
     ended: i64,
-    limit: usize,
+    limit: i32,
 }
 
 impl Streaming {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: i32) -> Self {
         Self {
             queries: BTreeMap::new(),
             written: Shared::new(BlockKind::StreamingProgress),
@@ -75,7 +75,8 @@ impl Streaming {
         self.ended += 1;
         // Spark takes the time of the replay as the end, so those that ended first go first.
         self.kept.save(&e.run_id, Some(self.ended));
-        for dropped in self.kept.drop_oldest(self.kept.droppable().saturating_sub(self.limit)) {
+        let count = self.kept.droppable() as i64 - i64::from(self.limit);
+        for dropped in self.kept.drop_oldest(count.max(0) as usize) {
             if let Some((query, _)) = self.queries.get_mut(&dropped) {
                 query.dropped = true;
             }

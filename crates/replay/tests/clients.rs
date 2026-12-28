@@ -49,7 +49,7 @@ fn query(id: u32, key: &str) -> String {
 }
 
 /// The sessions and operations that Spark would still have, with at most `limit` of each.
-fn clients(limit: usize, events: Vec<String>) -> (Vec<String>, Vec<String>) {
+fn clients(limit: i32, events: Vec<String>) -> (Vec<String>, Vec<String>) {
     let limits = Limits {
         connect_operations: limit,
         thrift_sessions: limit,

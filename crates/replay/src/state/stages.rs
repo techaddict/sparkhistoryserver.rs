@@ -180,7 +180,7 @@ pub struct Stage {
     pub status: &'static str,
     pub excluded_executors: BTreeSet<String>,
     /// How many tasks Spark thinks it has saved.
-    pub saved_tasks: usize,
+    pub saved_tasks: i64,
     job_ids: BTreeSet<i32>,
     description: Option<String>,
     pub pool: String,

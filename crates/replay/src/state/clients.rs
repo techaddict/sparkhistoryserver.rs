@@ -27,8 +27,8 @@ pub struct ServerState {
     next_texts: i64,
     kept_sessions: Kept<String>,
     kept_operations: Kept<String>,
-    session_limit: usize,
-    operation_limit: usize,
+    session_limit: i32,
+    operation_limit: i32,
 }
 
 struct Session {
@@ -44,7 +44,7 @@ struct Operation {
 }
 
 impl ServerState {
-    pub fn new(server: Server, session_limit: usize, operation_limit: usize) -> Self {
+    pub fn new(server: Server, session_limit: i32, operation_limit: i32) -> Self {
         Self {
             server,
             sessions: BTreeMap::new(),
@@ -107,7 +107,7 @@ impl ServerState {
     fn session_saved(&mut self, key: &String, age: Option<i64>, ended: bool) {
         if ended || self.server == Server::Connect {
             self.kept_sessions.save(key, age);
-            let count = number_to_remove(self.kept_sessions.len(), self.session_limit);
+            let count = number_to_remove(self.kept_sessions.len() as i64, self.session_limit);
             self.kept_sessions.drop_oldest(count);
         }
     }
@@ -115,7 +115,7 @@ impl ServerState {
     fn operation_saved(&mut self, key: &String, age: Option<i64>, ended: bool) {
         if ended || self.server == Server::Connect {
             self.kept_operations.save(key, age);
-            let count = number_to_remove(self.kept_operations.len(), self.operation_limit);
+            let count = number_to_remove(self.kept_operations.len() as i64, self.operation_limit);
             for key in self.kept_operations.drop_oldest(count) {
                 self.leave_group(false, &key);
             }

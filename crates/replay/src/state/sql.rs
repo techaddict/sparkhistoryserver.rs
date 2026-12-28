@@ -28,7 +28,7 @@ pub struct Sql {
     ended: BTreeMap<i64, SqlExecution>,
     details: Shared,
     kept: Kept<i64>,
-    limit: usize,
+    limit: i32,
 }
 
 /// The type of each metric, by accumulator ID.
@@ -178,7 +178,7 @@ impl StageMetrics {
 }
 
 impl Sql {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: i32) -> Self {
         Self {
             live: BTreeMap::new(),
             jobs: HashMap::new(),
@@ -446,8 +446,8 @@ impl Sql {
         let first = !std::mem::replace(&mut execution.saved, true);
         self.kept.save(&id, execution.data.completion_time.filter(|time| *time >= 0));
         if first {
-            let count = self.kept.len().saturating_sub(self.limit);
-            for dropped in self.kept.drop_oldest(count) {
+            let count = self.kept.len() as i64 - i64::from(self.limit);
+            for dropped in self.kept.drop_oldest(count.max(0) as usize) {
                 // Spark drops the plan too, and only a new event brings it back.
                 if let Some(execution) = self.live.get_mut(&dropped) {
                     execution.graph = None;

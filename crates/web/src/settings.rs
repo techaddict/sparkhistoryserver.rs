@@ -1,6 +1,6 @@
 //! The settings of Spark's history server that change its pages.
-use anyhow::{Context, Result};
-use shs_replay::limits::properties;
+use anyhow::Result;
+use shs_replay::properties::Properties;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -31,33 +31,23 @@ impl Settings {
     /// Reads the text of a properties file, such as `spark-defaults.conf`. Other settings are
     /// ignored.
     pub fn from_properties(text: &str) -> Result<Self> {
-        let mut settings = Self::default();
-        for (key, value) in properties(text) {
-            let bad = || format!("{key} is {value:?}");
-            match key {
-                "spark.history.ui.title" => settings.title = value.into(),
-                "spark.history.ui.maxApplications" => {
-                    settings.max_applications = value.parse().with_context(bad)?;
-                }
-                "spark.ui.timelineEnabled" => {
-                    settings.timeline = value.parse().with_context(bad)?;
-                }
-                "spark.ui.timeline.jobs.maximum" => {
-                    settings.timeline_jobs = value.parse().with_context(bad)?;
-                }
-                "spark.ui.timeline.stages.maximum" => {
-                    settings.timeline_stages = value.parse().with_context(bad)?;
-                }
-                "spark.ui.timeline.tasks.maximum" => {
-                    settings.timeline_tasks = value.parse().with_context(bad)?;
-                }
-                "spark.ui.timeline.executors.maximum" => {
-                    settings.timeline_executors = value.parse().with_context(bad)?;
-                }
-                _ => {}
-            }
-        }
-        Ok(settings)
+        let properties = Properties::parse(text)?;
+        let default = Self::default();
+        // Spark takes a number below 0 too. It then shows nothing, as for 0.
+        let most = |what: &str, default: usize| -> Result<usize> {
+            let name = format!("spark.ui.timeline.{what}.maximum");
+            Ok(properties.number(&name, default as i32)?.max(0) as usize)
+        };
+        Ok(Self {
+            title: properties.text("spark.history.ui.title").unwrap_or(&default.title).into(),
+            max_applications: properties
+                .number("spark.history.ui.maxApplications", default.max_applications)?,
+            timeline: properties.flag("spark.ui.timelineEnabled", default.timeline)?,
+            timeline_jobs: most("jobs", default.timeline_jobs)?,
+            timeline_stages: most("stages", default.timeline_stages)?,
+            timeline_tasks: most("tasks", default.timeline_tasks)?,
+            timeline_executors: most("executors", default.timeline_executors)?,
+        })
     }
 }
 
@@ -73,5 +63,9 @@ mod tests {
         assert_eq!((settings.title.as_str(), settings.timeline_jobs), ("Our jobs", 7));
         assert_eq!(settings.timeline_stages, 500);
         assert!(Settings::from_properties("spark.ui.timelineEnabled maybe").is_err());
+        let odd = "spark.ui.timelineEnabled TRUE\nspark.ui.timeline.tasks.maximum -1\n\
+                   spark.history.ui.maxApplications -1\n";
+        let odd = Settings::from_properties(odd).unwrap();
+        assert_eq!((odd.timeline, odd.timeline_tasks, odd.max_applications), (true, 0, -1));
     }
 }

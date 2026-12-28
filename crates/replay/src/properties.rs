@@ -1,0 +1,94 @@
+//! The settings in a properties file, such as `spark-defaults.conf`, as Spark reads them.
+use anyhow::{Context, Result};
+use std::collections::BTreeMap;
+
+pub struct Properties(BTreeMap<String, String>);
+
+impl Properties {
+    pub fn parse(text: &str) -> Result<Self> {
+        read(text).map(Self)
+    }
+
+    pub fn text(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+
+    pub fn number(&self, name: &str, default: i32) -> Result<i32> {
+        let Some(value) = self.text(name) else { return Ok(default) };
+        value.trim().parse().with_context(|| format!("{name} is {value:?}"))
+    }
+
+    pub fn flag(&self, name: &str, default: bool) -> Result<bool> {
+        let Some(value) = self.text(name) else { return Ok(default) };
+        let lower = value.trim().to_ascii_lowercase();
+        lower.parse().with_context(|| format!("{name} is {value:?}"))
+    }
+}
+
+/// After Java's `Properties.load`.
+fn read(text: &str) -> Result<BTreeMap<String, String>> {
+    let blank = |c: char| matches!(c, ' ' | '\t' | '\x0c');
+    // A backslash hides what follows it.
+    let end = |text: &str, stop: &dyn Fn(char) -> bool| {
+        let mut hidden = false;
+        let end = text.find(|c| {
+            let found = !hidden && stop(c);
+            hidden = !hidden && c == '\\';
+            found
+        });
+        end.unwrap_or(text.len())
+    };
+    let mut settings = BTreeMap::new();
+    let text = text.replace("\r\n", "\n");
+    let mut lines = text.split(['\n', '\r']).map(|line| line.trim_start_matches(blank));
+    while let Some(first) = lines.next() {
+        if first.starts_with(['#', '!']) {
+            continue;
+        }
+        let mut line = first.to_owned();
+        // An odd number of backslashes at its end joins a line with the next one.
+        while line.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1 {
+            line.pop();
+            let Some(next) = lines.next() else { break };
+            line.push_str(next);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_at(end(&line, &|c| blank(c) || c == '=' || c == ':'));
+        let value = value.trim_start_matches(blank);
+        let value = value.strip_prefix(['=', ':']).unwrap_or(value).trim_start_matches(blank);
+        // Spark takes the blanks off the end too, but not an escaped line end.
+        let value = unescape(value)?;
+        let value = value.trim_matches(|c| c <= ' ' && c != '\r' && c != '\n');
+        settings.insert(unescape(key)?, value.to_owned());
+    }
+    Ok(settings)
+}
+
+fn unescape(text: &str) -> Result<String> {
+    let mut units = Vec::new(); // a letter can be two escapes, one for each UTF-16 unit
+    let mut rest = text.chars();
+    while let Some(mut c) = rest.next() {
+        if c == '\\' {
+            c = match rest.next() {
+                Some('u') => {
+                    let digits = rest.as_str().get(..4).unwrap_or_default();
+                    let code = digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+                    let code = u16::from_str_radix(digits, 16).ok().filter(|_| code);
+                    units.push(code.with_context(|| format!("malformed \\u in {text:?}"))?);
+                    rest = rest.as_str()[4..].chars();
+                    continue;
+                }
+                Some('t') => '\t',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('f') => '\x0c',
+                Some(other) => other,
+                None => break,
+            };
+        }
+        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+    Ok(String::from_utf16_lossy(&units))
+}
