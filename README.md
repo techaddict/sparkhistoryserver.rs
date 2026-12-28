@@ -38,3 +38,4 @@ Three tools compare this server with a running Spark history server that reads t
 - [Plan 2: replay rules and REST API](docs/superpowers/plans/2026-12-24-replay-rules-and-rest-api.md)
 - [Plan 3: SQL, streaming and limits](docs/superpowers/plans/2026-12-24-sql-streaming-and-limits.md)
 - [Plan 4: web pages for jobs, stages, storage, environment and executors](docs/superpowers/plans/2026-12-27-web-pages.md)
+- [Plan 5: web pages for SQL, Structured Streaming, Spark Connect and JDBC/ODBC](docs/superpowers/plans/2026-12-28-sql-and-streaming-pages.md)
