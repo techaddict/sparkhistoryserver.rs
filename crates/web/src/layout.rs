@@ -3,10 +3,8 @@ use crate::app::AppPage;
 use crate::request::Request;
 use crate::text::{double, text};
 use maud::{DOCTYPE, Markup, PreEscaped, html};
+use shs_api::SPARK_VERSION;
 use std::collections::BTreeMap;
-
-/// The Spark version that these pages come from.
-pub const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
 
 /// Which scripts and styles a page needs besides the common ones.
 #[derive(Clone, Copy, Default)]

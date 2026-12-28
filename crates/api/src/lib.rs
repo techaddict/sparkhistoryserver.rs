@@ -4,6 +4,7 @@ pub mod app;
 mod connect;
 mod dates;
 pub mod download;
+mod java_pattern;
 pub mod library;
 mod quantiles;
 mod query;
@@ -22,7 +23,7 @@ use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Spark version whose API this is: branch-4.4 at 972cdf7a.
-const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
+pub const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
 
 #[derive(Serialize)]
 struct Version {

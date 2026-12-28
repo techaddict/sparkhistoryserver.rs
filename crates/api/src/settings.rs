@@ -1,4 +1,5 @@
 //! The settings of Spark's history server that change what an application shows.
+use crate::java_pattern::java_pattern;
 use anyhow::{Context, Result};
 use fancy_regex::{Captures, Regex};
 use shs_format::proto::TextEntry;
@@ -39,7 +40,7 @@ impl Settings {
         let secret = properties.text(name).unwrap_or(SECRET);
         let name_incomplete = "spark.history.custom.executor.log.url.applyIncompleteApplication";
         Ok(Self {
-            secret: Regex::new(secret).with_context(|| format!("{name} is {secret:?}"))?,
+            secret: java_pattern(secret).with_context(|| format!("{name} is {secret:?}"))?,
             log_url: properties.text("spark.history.custom.executor.log.url").map(str::to_owned),
             log_url_if_incomplete: properties.flag(name_incomplete, true)?,
         })
