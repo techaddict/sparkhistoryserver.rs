@@ -1,5 +1,6 @@
 //! Turns task rows into the columns of a task block.
 use crate::state::TaskRow;
+use shs_format::columns::metric::DESERIALIZE_TIME;
 use shs_format::columns::*;
 use shs_format::tasks::{Column, StrBuilder};
 
@@ -14,7 +15,7 @@ const NUMBERS: [Number; 11] = [
     (FINISH, |t| t.info.finish),
     (RESULT_FETCH_START, |t| t.info.getting_result),
     (SPECULATIVE, |t| t.info.speculative.into()),
-    (HAS_METRICS, |t| t.metrics.is_some().into()),
+    (HAS_METRICS, |t| t.metrics.as_ref().is_some_and(|m| m.0[DESERIALIZE_TIME] >= 0).into()),
     (HAS_ERROR, |t| t.error.is_some().into()),
     (DROPPED, |t| t.dropped.into()),
 ];
@@ -41,7 +42,7 @@ pub fn build(tasks: &[TaskRow]) -> Vec<(u32, Column)> {
     }
     columns.push((ACCUMULATORS, accumulators(tasks)));
     for metric in 0..METRIC_COUNT {
-        let value = |t: &TaskRow| t.metrics.as_ref().map_or(0, |metrics| metrics.0[metric]);
+        let value = |t: &TaskRow| t.metrics.as_ref().map_or(-1, |metrics| metrics.0[metric]);
         columns.push((METRICS + metric as u32, Column::Int(tasks.iter().map(value).collect())));
     }
     columns

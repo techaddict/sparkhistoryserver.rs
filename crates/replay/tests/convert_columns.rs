@@ -49,3 +49,22 @@ fn every_field_lands_in_its_column() {
         assert_eq!(block.ints(METRICS + metric).unwrap(), values, "metric {metric}");
     }
 }
+
+/// Spark tells by the deserialization time whether a task has metrics.
+#[test]
+fn a_task_with_a_negative_deserialization_time_has_no_metrics() {
+    let end = |id: u32, time: i64| {
+        let metrics = format!(r#""Task Metrics":{{"Executor Deserialize Time":{time},"#);
+        task_end(3, id).replace(r#""Task Metrics":{"#, &metrics)
+    };
+    let lines = [
+        app_start(),
+        stage_start(3, ""),
+        task_start(3, 1),
+        task_start(3, 2),
+        end(1, -1),
+        end(2, 0),
+        stage_end(3),
+    ];
+    assert_eq!(history(&lines).tasks(3, 0).ints(HAS_METRICS).unwrap(), [0, 1]);
+}

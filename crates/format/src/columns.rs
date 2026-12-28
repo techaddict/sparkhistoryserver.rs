@@ -10,7 +10,8 @@ pub const FINISH: u32 = 6;
 /// When the driver began to fetch the result, or 0.
 pub const RESULT_FETCH_START: u32 = 7;
 pub const SPECULATIVE: u32 = 8;
-/// 0 only for tasks still running at the end of the log.
+/// 0 for tasks still running at the end of the log, and those with a negative deserialization time.
+/// Spark takes both for tasks without metrics.
 pub const HAS_METRICS: u32 = 9;
 pub const EXECUTOR: u32 = 10;
 pub const HOST: u32 = 11;
@@ -24,7 +25,7 @@ pub const HAS_ERROR: u32 = 16;
 /// 1 for tasks that Spark's limits would have dropped. The pages leave them out.
 pub const DROPPED: u32 = 17;
 
-/// The metric at position `m` is in column `METRICS + m`.
+/// The metric at position `m` is in column `METRICS + m`. -1 for a task still running.
 pub const METRICS: u32 = 20;
 pub const METRIC_COUNT: usize = 34;
 

@@ -1,7 +1,10 @@
 //! What the pages ask for and the REST API does not show.
 use shs_api::app::Sections;
 use shs_api::library::Library;
-use shs_api::tasks::{Order, Tasks};
+use shs_api::tasks::table::column_sort;
+use shs_api::tasks::{Logs, Order, Tasks};
+use shs_format::columns as c;
+use shs_format::tasks::{Column, TaskBlock, encode};
 use shs_replay::limits::Limits;
 use std::path::Path;
 
@@ -50,4 +53,53 @@ fn a_library_knows_the_newest_attempt() {
     assert_eq!(library.newest("local-1422981780767"), Some((None, "Spark shell")));
     assert_eq!(library.newest("nope"), None);
     assert!(library.has_any(true) && !library.has_any(false));
+}
+
+/// A stage with one user accumulator per task: `[]` for task 0 and broken JSON for task 1.
+fn block_with_broken_accumulators() -> TaskBlock {
+    let texts = [c::EXECUTOR, c::HOST, c::LOCALITY, c::STATUS, c::ERROR];
+    let column = |id| match id {
+        c::TASK_ID => Column::Int(vec![0, 1]),
+        c::ACCUMULATORS => Column::Str { dict: vec!["[]".into(), "[{".into()], codes: vec![0, 1] },
+        id if texts.contains(&id) => {
+            Column::Str { dict: vec!["SUCCESS".into()], codes: vec![0, 0] }
+        }
+        _ => Column::Int(vec![0, 0]),
+    };
+    let ids = (c::TASK_ID..=c::DROPPED).chain(c::METRICS..c::METRICS + c::METRIC_COUNT as u32);
+    let columns: Vec<_> = ids.map(|id| (id, column(id))).collect();
+    TaskBlock::parse(encode(2, &columns).unwrap()).unwrap()
+}
+
+/// A stage can have a lot of text there, so what a page does not show is not read.
+#[test]
+fn only_the_accumulators_of_the_shown_tasks_are_read() {
+    let block = block_with_broken_accumulators();
+    let (tasks, logs) = (Tasks::new(Some(&block), 5), Logs::new());
+    assert_eq!(tasks.view(vec![0, 1], &logs).unwrap().times().count(), 2);
+    let json = |rows| serde_json::to_string(&tasks.view(rows, &logs).unwrap());
+    assert!(json(vec![0]).unwrap().contains(r#""accumulatorUpdates":[],"#));
+    assert!(json(vec![1]).is_err());
+}
+
+#[test]
+fn the_timeline_can_not_be_sorted_by_logs() {
+    assert!(column_sort("Index").is_some() && column_sort("Logs").is_none());
+}
+
+/// Spark looks for streaming queries from 1970 on, and shows no tab for older ones only.
+#[test]
+fn a_query_from_before_1970_does_not_count() {
+    let streaming = |year| {
+        let lines = [
+            r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app-1","Timestamp":1,"User":"u"}"#.to_owned(),
+            format!(r#"{{"Event":"org.apache.spark.sql.streaming.StreamingQueryListener$QueryStartedEvent","id":"q","runId":"r","name":"n","timestamp":"{year}-01-01T00:00:00.000Z"}}"#),
+        ];
+        let (logs, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(logs.path().join("app-1"), lines.join("\n")).unwrap();
+        let report = |text: &str| panic!("{text}");
+        let library = Library::open(logs.path(), store.path(), &Limits::default(), report).unwrap();
+        library.attempt("app-1", None).unwrap().sections().unwrap().streaming
+    };
+    assert!(streaming(1970) && !streaming(1969));
 }

@@ -4,7 +4,7 @@ pub mod table;
 use crate::quantiles::{Doubles, doubles, pick, positions};
 use crate::response::Failure;
 use anyhow::{Context, Result};
-use serde::ser::{SerializeMap, Serializer};
+use serde::ser::{Error, SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use shs_format::columns::{self as c, METRIC_COUNT, metric as m};
@@ -76,7 +76,8 @@ pub struct TaskData<'a> {
     status: &'a str,
     task_locality: &'a str,
     speculative: bool,
-    accumulator_updates: &'a RawValue,
+    #[serde(serialize_with = "json_list")]
+    accumulator_updates: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     error_message: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,6 +86,12 @@ pub struct TaskData<'a> {
     executor_logs: &'a [TextEntry],
     scheduler_delay: i64,
     getting_result_time: i64,
+}
+
+/// Writes a list that is JSON already. The file has nothing for an empty one.
+fn json_list<S: Serializer>(list: &&str, serializer: S) -> Result<S::Ok, S::Error> {
+    let list = if list.is_empty() { "[]" } else { list };
+    serde_json::from_str::<&RawValue>(list).map_err(S::Error::custom)?.serialize(serializer)
 }
 
 /// Task metrics in the shape of the REST API: numbers for one task, lists for a summary.
@@ -363,12 +370,13 @@ impl<'a> Tasks<'a> {
                 // Spark puts a task that failed at `-value - 1`, before all that succeeded.
                 let mut values = metric(number)?;
                 let status = Texts::read(block, c::STATUS)?;
+                let has_metrics = block.ints(c::HAS_METRICS)?;
                 for (row, value) in values.iter_mut().enumerate() {
-                    if status.get(row) != "SUCCESS" {
+                    if status.get(row) != "SUCCESS" && has_metrics[row] == 1 {
                         *value = -*value - 1;
                     }
                 }
-                without_metrics_first(block, values)
+                Ok(values)
             }
             Sort::ShuffleRead => {
                 let (local, remote) = (metric(m::LOCAL_BYTES)?, metric(m::REMOTE_BYTES)?);
@@ -412,12 +420,8 @@ impl<'a> Tasks<'a> {
         for metric in 0..METRIC_COUNT as u32 {
             metrics.push(block.ints(c::METRICS + metric)?);
         }
-        let accumulators = Texts::read(block, c::ACCUMULATORS)?;
-        let parse = |text: &String| {
-            let text = if text.is_empty() { "[]" } else { text };
-            RawValue::from_string(text.to_owned()).context("bad accumulators")
-        };
         let table = Table {
+            block,
             id: block.ints(c::TASK_ID)?,
             index: block.ints(c::INDEX)?,
             attempt: block.ints(c::ATTEMPT)?,
@@ -430,8 +434,6 @@ impl<'a> Tasks<'a> {
             locality: Texts::read(block, c::LOCALITY)?,
             status: Texts::read(block, c::STATUS)?,
             error: Texts::read(block, c::ERROR)?,
-            accumulators: accumulators.dict.iter().map(parse).collect::<Result<_>>()?,
-            accumulator_codes: accumulators.codes,
             times: Times::read(block, self.log_modified)?,
             metrics,
             logs,
@@ -454,7 +456,11 @@ impl<'a> Tasks<'a> {
         let measured: Vec<_> = all.iter().copied().filter(|row| has_metrics[*row] == 1).collect();
         let good: Vec<_> =
             measured.iter().copied().filter(|row| status.get(*row) == "SUCCESS").collect();
-        let count = good.iter().filter(|row| metrics[m::RUN_TIME][**row] >= 0).count();
+        // A single metric also counts when Spark takes the task for one without metrics.
+        let counted: Vec<_> = (all.iter().copied())
+            .filter(|row| has_metrics[*row] == 0 || status.get(*row) == "SUCCESS")
+            .collect();
+        let count = counted.iter().filter(|row| metrics[m::RUN_TIME][**row] >= 0).count();
         if count == 0 {
             return Ok(None);
         }
@@ -463,7 +469,7 @@ impl<'a> Tasks<'a> {
             let values = rows.iter().map(|row| value(*row)).filter(|value| *value >= 0);
             pick(values.collect(), &positions)
         };
-        let metric = |metric: usize| choose(&good, &|row| metrics[metric][row]);
+        let metric = |metric: usize| choose(&counted, &|row| metrics[metric][row]);
         let sum = |a: usize, b: usize| choose(&good, &|row| metrics[a][row] + metrics[b][row]);
         Ok(Some(TaskSummary {
             quantiles: doubles(quantiles),
@@ -488,6 +494,7 @@ impl<'a> Tasks<'a> {
 }
 
 struct Table<'a> {
+    block: &'a TaskBlock,
     id: Vec<i64>,
     index: Vec<i64>,
     attempt: Vec<i64>,
@@ -500,8 +507,6 @@ struct Table<'a> {
     locality: Texts,
     status: Texts,
     error: Texts,
-    accumulators: Vec<Box<RawValue>>,
-    accumulator_codes: Vec<i64>,
     times: Times,
     metrics: Vec<Vec<i64>>,
     logs: &'a Logs,
@@ -512,6 +517,7 @@ impl Table<'_> {
         shown(self.metrics[metric][row], self.status.get(row))
     }
 
+    /// All of a task but its accumulators, which can be much more text than the rest.
     fn task(&self, row: usize) -> TaskData<'_> {
         let metric = |metric: usize| self.metric(row, metric);
         let times = &self.times;
@@ -534,7 +540,7 @@ impl Table<'_> {
             status,
             task_locality: self.locality.get(row),
             speculative: self.speculative[row] == 1,
-            accumulator_updates: &self.accumulators[self.accumulator_codes[row] as usize],
+            accumulator_updates: "",
             error_message: (self.has_error[row] == 1).then(|| self.error.get(row)),
             task_metrics: has_metrics.then(|| TaskMetrics::new(&metric)),
             executor_logs: self.logs.get(executor).map_or(&[], Vec::as_slice),
@@ -606,14 +612,24 @@ pub struct TaskRows<'a> {
 }
 
 impl TaskRows<'_> {
-    fn tasks(&self) -> impl Iterator<Item = TaskData<'_>> {
-        self.table.iter().flat_map(|table| self.rows.iter().map(|row| table.task(*row)))
+    /// Calls `write` with each task, now with its accumulators.
+    fn each<E: Error>(&self, mut write: impl FnMut(&TaskData) -> Result<(), E>) -> Result<(), E> {
+        let Some(table) = self.table.as_ref().filter(|_| !self.rows.is_empty()) else {
+            return Ok(());
+        };
+        let lists = Texts::read(table.block, c::ACCUMULATORS).map_err(E::custom)?;
+        for row in &self.rows {
+            write(&TaskData { accumulator_updates: lists.get(*row), ..table.task(*row) })?;
+        }
+        Ok(())
     }
 }
 
 impl Serialize for TaskRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.tasks())
+        let mut list = serializer.serialize_seq(Some(self.rows.len()))?;
+        self.each(|task| list.serialize_element(task))?;
+        list.end()
     }
 }
 
@@ -623,9 +639,7 @@ pub struct TasksById<'a>(pub TaskRows<'a>);
 impl Serialize for TasksById<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        for task in self.0.tasks() {
-            map.serialize_entry(&task.task_id, &task)?;
-        }
+        self.0.each(|task| map.serialize_entry(&task.task_id, task))?;
         map.end()
     }
 }

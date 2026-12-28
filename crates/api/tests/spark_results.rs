@@ -214,6 +214,7 @@ fn bad_requests_to_the_tables_get_sparks_status() {
     let table = "columnNameToSort=Index&order[0][dir]=asc";
     for (path, query, status) in [
         ("stages/0/0/taskTable", format!("{table}&numTasks=9&start=0&length=5"), 200),
+        ("stages/0/0/taskTable", "columnNameToSort=logs&numTasks=9&start=0&length=5".into(), 200),
         ("stages/999/0/taskTable", format!("{table}&numTasks=9&start=0&length=5"), 200),
         ("stages/0/0/taskTable", "numTasks=9&start=0&length=5".into(), 500),
         ("stages/0/0/taskTable", format!("{table}&start=0&length=5"), 500),
@@ -389,6 +390,21 @@ fn sorted_by(column: &str, order: &str) -> String {
 fn task_ids(answer: &Value) -> Vec<u64> {
     let tasks = answer["aaData"].as_array().unwrap().iter();
     tasks.map(|task| task["taskId"].as_u64().unwrap()).collect()
+}
+
+/// Spark takes a task with a negative deserialization time for one without metrics, but still sorts
+/// by its numbers and counts them.
+#[test]
+fn a_task_without_metrics_is_still_measured() {
+    let mut tasks = [plain_task(0), plain_task(1)];
+    tasks[1]["Task Metrics"]["Executor Deserialize Time"] = json!(-1);
+    tasks[1]["Task Metrics"]["Executor Run Time"] = json!(9);
+    let requests = [sorted_by("Duration", "desc"), "taskSummary?quantiles=0,1".into()];
+    let answers = ask_stage(&tasks, &requests);
+    assert_eq!(task_ids(&answers[0].1), [1, 0]);
+    let first = &answers[0].1["aaData"][0];
+    assert!(first.get("taskMetrics").is_none() && first["schedulerDelay"] == 0);
+    assert_eq!(answers[1].1["executorRunTime"], json!([0.0, 9.0]));
 }
 
 /// For each column one task has a higher value than all others, so it comes first.

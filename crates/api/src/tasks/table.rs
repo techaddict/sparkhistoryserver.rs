@@ -42,8 +42,10 @@ pub fn answer(tasks: &Tasks, logs: &Logs, query: &Query) -> Reply {
     let total = text(query, "numTasks")?;
     let count = number(query, "numTasks")?;
     let column = decoded(text(query, "columnNameToSort")?);
-    let sort = column_sort(&column)
-        .ok_or_else(|| Failure(500, format!("Invalid sort column: {column}")))?;
+    // There is nothing to sort logs by.
+    let name = if column.eq_ignore_ascii_case("Logs") { "Index" } else { &column };
+    let sort =
+        column_sort(name).ok_or_else(|| Failure(500, format!("Invalid sort column: {column}")))?;
     let ascending =
         query.first("order[0][dir]").is_some_and(|order| order.eq_ignore_ascii_case("asc"));
     let order = Order { sort, descending: !ascending };
@@ -102,8 +104,6 @@ pub fn column_sort(name: &str) -> Option<Sort> {
         "Spill (Memory)" => Sort::Metric(m::MEMORY_SPILLED),
         "Spill (Disk)" => Sort::Metric(m::DISK_SPILLED),
         "Errors" => Sort::Text(c::ERROR),
-        // There is nothing to sort logs by.
-        name if name.eq_ignore_ascii_case("Logs") => Sort::Number(c::PARTITION),
         _ => return None,
     })
 }

@@ -67,7 +67,9 @@ impl OpenApp {
         let sections = Sections {
             sql: queries.executions.iter().any(|query| !query.dropped),
             thrift: has_sessions(1)?,
-            streaming: streaming.queries.iter().any(|query| !query.dropped),
+            // Spark looks for queries that started in 1970 or later.
+            streaming: (streaming.queries.iter())
+                .any(|query| !query.dropped && query.start_time >= 0),
             connect: has_sessions(0)?,
         };
         Ok(*self.sections.get_or_init(|| sections))
