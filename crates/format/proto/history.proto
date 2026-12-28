@@ -311,6 +311,8 @@ message ProcessSummary {
 }
 
 message Rdds {
+  // Without `data_distribution` and `partitions`, of which there can be millions. The whole RDDs are
+  // in blocks of their own.
   repeated RddStorageInfo rdds = 1;
   repeated StreamBlock stream_blocks = 2;
 }

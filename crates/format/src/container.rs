@@ -43,6 +43,8 @@ pub enum BlockKind {
     Clients = 15,
     /// Key: `ClientOperation::texts`. Several share a block, which is a `SharedBlock`.
     ClientTexts = 16,
+    /// Key: RDD ID. Several share a block, which is a `SharedBlock`.
+    Rdd = 17,
 }
 
 /// The key of one `StreamingProgress` of a streaming query.

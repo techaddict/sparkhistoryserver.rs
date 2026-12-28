@@ -1,6 +1,6 @@
 //! One application's pages: everything under `/applications/<id>`, or `<id>/<attempt>`.
 use crate::query::Query;
-use crate::response::{Failure, Reply, bad_request, json, not_found, unavailable};
+use crate::response::{Failure, Reply, bad_request, json, json_text, not_found, unavailable};
 use crate::settings::Settings;
 use crate::tasks::Logs;
 use crate::{connect, sql, stages};
@@ -9,9 +9,9 @@ use serde::Serialize;
 use shs_format::container::{BlockKind, Reader};
 use shs_format::peaks;
 use shs_format::proto::{
-    App, Clients, Environment, ExecutorSummary, Executors, JobData, Jobs, RddGraph, Rdds,
-    ResourceProfileInfo, ResourceProfiles, RuntimeInfo, SqlExecutions, StageData, StageDetail,
-    Stages, StreamingQueries,
+    App, Clients, Environment, ExecutorSummary, Executors, JobData, Jobs, RddGraph, RddStorageInfo,
+    Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, SqlExecutions, StageData,
+    StageDetail, Stages, StreamingQueries,
 };
 use shs_format::tasks::TaskBlock;
 use std::collections::HashSet;
@@ -123,8 +123,19 @@ impl OpenApp {
         Ok(all)
     }
 
+    /// The RDDs without their partitions and shares.
     pub fn rdds(&self) -> Result<Rdds> {
         Ok(self.reader.message(BlockKind::Rdds, 0, 0)?.unwrap_or_default())
+    }
+
+    /// The whole RDD.
+    pub fn rdd(&self, id: i32) -> Result<Option<RddStorageInfo>> {
+        let mut found = None;
+        self.reader.shared(BlockKind::Rdd, &[id.into()], |_, rdd| {
+            found = Some(rdd);
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     pub fn environment(&self) -> Result<Option<Environment>> {
@@ -260,14 +271,23 @@ fn show_app_as_driver(app: &App, driver: &mut ExecutorSummary) {
 }
 
 fn rdds(app: &OpenApp) -> Reply {
-    let mut rdds = app.rdds()?.rdds;
-    rdds.retain(|rdd| rdd.num_cached_partitions > 0);
-    json(&rdds)
+    let rdds = app.rdds()?.rdds.into_iter();
+    let cached = rdds.filter(|rdd| rdd.num_cached_partitions > 0);
+    let ids: Vec<_> = cached.map(|rdd| i64::from(rdd.id)).collect();
+    // Together they can have millions of partitions, so only one is in memory at a time.
+    let mut body = vec![b'['];
+    app.reader.shared(BlockKind::Rdd, &ids, |_, rdd: RddStorageInfo| {
+        if body.len() > 1 {
+            body.push(b',');
+        }
+        Ok(serde_json::to_writer(&mut body, &rdd)?)
+    })?;
+    body.push(b']');
+    Ok(json_text(body))
 }
 
 fn rdd(app: &OpenApp, id: i32) -> Reply {
-    let rdd = app.rdds()?.rdds.into_iter().find(|rdd| rdd.id == id);
-    json(&rdd.ok_or_else(|| not_found(format!("no rdd found w/ id {id}")))?)
+    json(&app.rdd(id)?.ok_or_else(|| not_found(format!("no rdd found w/ id {id}")))?)
 }
 
 #[derive(Serialize)]

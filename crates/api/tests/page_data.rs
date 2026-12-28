@@ -47,6 +47,22 @@ fn a_stage_has_its_graph_and_the_times_of_its_tasks() {
 }
 
 #[test]
+fn the_list_of_rdds_has_no_partitions() {
+    let (_store, library) = open("rules/logs");
+    let app = library.attempt("app-rules", None).unwrap();
+    let list = app.rdds().unwrap().rdds;
+    assert!(!list.is_empty());
+    for listed in list {
+        let mut whole = app.rdd(listed.id).unwrap().unwrap();
+        assert_eq!(whole.partitions.len(), listed.num_cached_partitions as usize);
+        whole.partitions.clear();
+        whole.data_distribution.clear();
+        assert_eq!(whole, listed);
+    }
+    assert!(app.rdd(99_999).unwrap().is_none());
+}
+
+#[test]
 fn a_library_knows_the_newest_attempt() {
     let (_store, library) = open("spark/logs");
     assert_eq!(library.newest("local-1426533911241"), Some((Some("2"), "Spark shell")));

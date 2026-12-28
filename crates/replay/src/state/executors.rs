@@ -2,7 +2,9 @@
 use crate::events::{BlockManagerAdded, ExecutorAdded, StorageLevel, TaskEnd};
 use crate::metrics::Peaks;
 use shs_format::columns::metric as m;
-use shs_format::proto::{ExecutorSummary, MemoryMetrics, ResourceEntry, ResourceInformation};
+use shs_format::proto::{
+    ExecutorSummary, MemoryMetrics, RddDataDistribution, ResourceEntry, ResourceInformation,
+};
 use std::collections::BTreeSet;
 
 pub const DRIVER: &str = "driver";
@@ -16,6 +18,9 @@ pub struct Executor {
     pub host: Option<String>,
     pub peaks: Peaks,
     pub excluded_in: BTreeSet<i32>,
+    /// What its share of each RDD shows of the executor itself. Spark changes this only when one of
+    /// its RDD blocks changes, but then for all of them.
+    pub share: RddDataDistribution,
 }
 
 impl Executor {
@@ -30,6 +35,7 @@ impl Executor {
             host: None,
             peaks: Peaks::default(),
             excluded_in: BTreeSet::new(),
+            share: RddDataDistribution::default(),
         }
     }
 
@@ -78,7 +84,8 @@ impl Executor {
         if let Some(on_heap) = event.on_heap {
             // A driver without cores runs no tasks, so it has no off-heap memory to show.
             let runs_tasks = manager.executor != DRIVER || self.info.total_cores > 0;
-            self.info.memory_metrics = Some(MemoryMetrics {
+            // Below 0 means unknown.
+            self.info.memory_metrics = (on_heap >= 0).then(|| MemoryMetrics {
                 total_on_heap_storage_memory: on_heap,
                 total_off_heap_storage_memory: event.off_heap.filter(|_| runs_tasks).unwrap_or(0),
                 ..Default::default()
@@ -98,6 +105,20 @@ impl Executor {
         }
         self.info.memory_used = add_delta(self.info.memory_used, memory);
         self.info.disk_used = add_delta(self.info.disk_used, disk);
+    }
+
+    pub fn refresh_share(&mut self) {
+        let info = &self.info;
+        let heap = info.memory_metrics.as_ref();
+        self.share = RddDataDistribution {
+            address: self.address(),
+            memory_remaining: info.max_memory - info.memory_used,
+            on_heap_memory_remaining: heap
+                .map(|h| h.total_on_heap_storage_memory - h.used_on_heap_storage_memory),
+            off_heap_memory_remaining: heap
+                .map(|h| h.total_off_heap_storage_memory - h.used_off_heap_storage_memory),
+            ..Default::default()
+        };
     }
 
     pub fn task_started(&mut self) {

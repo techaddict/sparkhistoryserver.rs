@@ -4,7 +4,9 @@ mod common;
 use common::*;
 use shs_format::columns::{STATUS, TASK_ID};
 use shs_format::container::BlockKind;
-use shs_format::proto::{App, ExecutorSummary, Executors, Jobs, Rdds, StageData, Stages};
+use shs_format::proto::{
+    App, ExecutorSummary, Executors, Jobs, RddStorageInfo, Rdds, StageData, Stages,
+};
 
 fn executor(history: &History, id: &str) -> ExecutorSummary {
     let all: Executors = history.message(BlockKind::Executors);
@@ -14,6 +16,16 @@ fn executor(history: &History, id: &str) -> ExecutorSummary {
 fn stage(history: &History, id: i32) -> StageData {
     let all: Stages = history.message(BlockKind::Stages);
     all.stages.into_iter().find(|stage| stage.stage_id == id).unwrap()
+}
+
+fn rdd(history: &History, id: i32) -> RddStorageInfo {
+    let mut found = Vec::new();
+    let add = |_, rdd| {
+        found.push(rdd);
+        Ok(())
+    };
+    history.reader.shared(BlockKind::Rdd, &[id.into()], add).unwrap();
+    found.remove(0)
 }
 
 #[test]
@@ -159,11 +171,56 @@ fn a_removed_executor_takes_its_share_of_a_copied_block() {
         removed.into(),
     ];
     let history = history(&lines);
-    let rdds: Rdds = history.message(BlockKind::Rdds);
-    let rdd = &rdds.rdds[0];
+    let rdd = rdd(&history, 0);
     assert_eq!((rdd.memory_used, rdd.partitions[0].executors.as_slice()), (50, &["1".into()][..]));
     let executor = executor(&history, "2");
     assert_eq!((executor.is_active, executor.remove_reason.as_deref()), (false, Some("idle")));
+}
+
+/// A block of one RDD shows the executor's free memory anew for all of them, but a broadcast block
+/// does not.
+#[test]
+fn rdds_share_the_free_memory_of_an_executor() {
+    let other = caching_stage(1).replace(r#""RDD ID":0"#, r#""RDD ID":1"#);
+    let lines = [
+        app_start(),
+        executor_added("1"),
+        block_manager_added("1", 9),
+        caching_stage(0),
+        other,
+        block_updated("1", "rdd_0_0", 1, 50),
+        block_updated("1", "broadcast_0_piece0", 1, 100),
+        block_updated("1", "rdd_1_0", 1, 20),
+        block_updated("1", "broadcast_1_piece0", 1, 300),
+    ];
+    let history = history(&lines);
+    for (id, used) in [(0, 50), (1, 20)] {
+        let share = &rdd(&history, id).data_distribution[0];
+        assert_eq!((share.memory_used, share.memory_remaining), (used, 830));
+        assert_eq!(share.on_heap_memory_used, Some(used));
+        assert_eq!(share.on_heap_memory_remaining, Some(830));
+        assert_eq!(share.off_heap_memory_remaining, Some(9));
+    }
+    let list: Rdds = history.message(BlockKind::Rdds);
+    assert!(list.rdds.iter().all(|rdd| rdd.num_cached_partitions == 1));
+    assert!(list.rdds.iter().all(|rdd| rdd.partitions.is_empty()));
+    assert!(list.rdds.iter().all(|rdd| rdd.data_distribution.is_empty()));
+}
+
+#[test]
+fn negative_memory_is_unknown_memory() {
+    let added = |memory: &str| {
+        let known = r#""Maximum Onheap Memory":1000"#;
+        block_manager_added("1", 9).replace(known, &format!(r#""Maximum Onheap Memory":{memory}"#))
+    };
+    let known = |lines: &[String]| {
+        let metrics = executor(&history(lines), "1").memory_metrics;
+        metrics.map(|metrics| metrics.total_on_heap_storage_memory)
+    };
+    assert_eq!(known(&[app_start(), added("0")]), Some(0));
+    assert_eq!(known(&[app_start(), added("-1")]), None);
+    assert_eq!(known(&[app_start(), added("5"), added("-1")]), None);
+    assert_eq!(known(&[app_start(), added("-1"), added("5")]), Some(5));
 }
 
 /// Spark 4.4: a driver has off-heap memory only in local mode, where it also has cores.

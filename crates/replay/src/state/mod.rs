@@ -21,12 +21,14 @@ use anyhow::{Context, Result, ensure};
 use clients::ServerState;
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
+use prost::Message;
 use rdd_graph::Graphs;
+use shared::Shared;
 use shs_format::container::{BlockKind, Writer, pack, unpack};
 use shs_format::proto::{
     App, Environment, ExecutorResourceRequest, ExecutorSummary, Executors, JobData, Jobs, Pool,
-    ProcessSummary, Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, StageData,
-    StageDetail, StageId, Stages, StreamBlock, TaskResourceRequest,
+    ProcessSummary, RddStorageInfo, Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo,
+    StageData, StageDetail, StageId, Stages, StreamBlock, TaskResourceRequest,
 };
 use sql::Sql;
 use stages::{ACTIVE, COMPLETE, Job, PENDING, RUNNING, SKIPPED, Stage};
@@ -348,13 +350,8 @@ impl State {
 
     fn drop_from_rdds(&mut self, executor: &str, keep_sizes: bool) {
         for rdd in self.rdds.values_mut() {
-            if rdd.remove_share(executor) {
-                rdd.save(&self.executors);
-            }
-        }
-        for rdd in self.rdds.values_mut() {
+            rdd.remove_share(executor);
             rdd.remove_executor(executor, keep_sizes);
-            rdd.save(&self.executors);
         }
     }
 
@@ -428,20 +425,14 @@ impl State {
             return;
         }
         let gained = rdd.update_block(info, memory, disk);
-        let mut has_blocks = false;
         if let Some(executor) = self.executors.get_mut(id) {
-            has_blocks = true;
+            executor.refresh_share();
             if executor.info.rdd_blocks + gained > 0 {
                 rdd.update_share(executor, &info.level, memory, disk);
             } else {
                 rdd.remove_share(id);
             }
             executor.info.rdd_blocks += gained;
-        }
-        for (other_id, other) in &mut self.rdds {
-            if *other_id == rdd_id || (has_blocks && other.refresh_share(id)) {
-                other.save(&self.executors);
-            }
         }
     }
 
@@ -772,9 +763,19 @@ impl State {
                 ..saved
             }));
         }
-        for rdd in self.rdds.values_mut() {
-            rdd.save(&self.executors);
+        let mut rdds =
+            Rdds { rdds: Vec::new(), stream_blocks: self.stream_blocks.into_values().collect() };
+        let mut whole_rdds = Shared::new(BlockKind::Rdd);
+        for (id, rdd) in self.rdds {
+            let rdd = rdd.info(id, &self.executors);
+            whole_rdds.add(id.into(), rdd.encode_to_vec(), &mut self.writer)?;
+            rdds.rdds.push(RddStorageInfo {
+                data_distribution: Vec::new(),
+                partitions: Vec::new(),
+                ..rdd
+            });
         }
+        whole_rdds.write(&mut self.writer)?;
         let mut executors = self.removed_executors;
         for (id, executor) in &mut executors {
             executor.dropped = !self.kept_executors.contains(id);
@@ -797,10 +798,6 @@ impl State {
         for stage in &mut stages.stages {
             stage.dropped = !self.kept_stages.contains(&(stage.stage_id, stage.attempt_id));
         }
-        let rdds = Rdds {
-            rdds: self.rdds.into_iter().map(|(id, rdd)| rdd.info(id)).collect(),
-            stream_blocks: self.stream_blocks.into_values().collect(),
-        };
         let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
 
         let mut writer = self.writer;

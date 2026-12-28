@@ -28,9 +28,6 @@ struct Share {
     on_heap: i64,
     off_heap: i64,
     added: u64,
-    /// Spark fills this in when it saves the RDD and then keeps it until the share changes, even
-    /// when the executor's own numbers change in between.
-    shown: Option<RddDataDistribution>,
 }
 
 impl Rdd {
@@ -124,17 +121,10 @@ impl Rdd {
             let used = if level.off_heap { &mut share.off_heap } else { &mut share.on_heap };
             *used = add_delta(*used, memory);
         }
-        share.shown = None;
     }
 
-    pub fn remove_share(&mut self, executor: &str) -> bool {
-        self.shares.remove(executor).is_some()
-    }
-
-    /// Makes the next `save` compute the executor's share again. Returns whether it has one.
-    pub fn refresh_share(&mut self, executor: &str) -> bool {
-        let share = self.shares.get_mut(executor);
-        share.map(|share| share.shown = None).is_some()
+    pub fn remove_share(&mut self, executor: &str) {
+        self.shares.remove(executor);
     }
 
     /// Takes the executor off every partition. `keep_sizes` leaves the sizes of the partitions
@@ -170,27 +160,6 @@ impl Rdd {
         }
     }
 
-    /// What Spark does when it stores the RDD: fixes the shares that changed since the last time.
-    pub fn save(&mut self, executors: &BTreeMap<String, Executor>) {
-        for (id, share) in &mut self.shares {
-            let (None, Some(executor)) = (&share.shown, executors.get(id)) else { continue };
-            let info = &executor.info;
-            let heap = info.memory_metrics.as_ref();
-            share.shown = Some(RddDataDistribution {
-                address: executor.address(),
-                memory_used: share.memory,
-                memory_remaining: info.max_memory - info.memory_used,
-                disk_used: share.disk,
-                on_heap_memory_used: heap.map(|_| share.on_heap),
-                off_heap_memory_used: heap.map(|_| share.off_heap),
-                on_heap_memory_remaining: heap
-                    .map(|h| h.total_on_heap_storage_memory - h.used_on_heap_storage_memory),
-                off_heap_memory_remaining: heap
-                    .map(|h| h.total_off_heap_storage_memory - h.used_off_heap_storage_memory),
-            });
-        }
-    }
-
     /// Gives the executors back what the RDD used, for when it is dropped.
     pub fn release(self, executors: &mut BTreeMap<String, Executor>) {
         for id in self.partitions.values().flat_map(|partition| &partition.executors) {
@@ -212,9 +181,19 @@ impl Rdd {
         }
     }
 
-    pub fn info(self, id: i32) -> RddStorageInfo {
+    pub fn info(self, id: i32, executors: &BTreeMap<String, Executor>) -> RddStorageInfo {
         let mut shares: Vec<_> = self.shares.into_iter().collect();
         shares.sort_by_key(|(id, share)| (self.table.key(hash_str(id)), share.added));
+        let distribution = |(id, share): (String, Share)| {
+            let shown = executors.get(&id)?.share.clone();
+            Some(RddDataDistribution {
+                memory_used: share.memory,
+                disk_used: share.disk,
+                on_heap_memory_used: shown.on_heap_memory_remaining.map(|_| share.on_heap),
+                off_heap_memory_used: shown.off_heap_memory_remaining.map(|_| share.off_heap),
+                ..shown
+            })
+        };
         RddStorageInfo {
             id,
             name: self.name,
@@ -223,7 +202,7 @@ impl Rdd {
             storage_level: self.level.description(),
             memory_used: self.memory,
             disk_used: self.disk,
-            data_distribution: shares.into_iter().filter_map(|(_, share)| share.shown).collect(),
+            data_distribution: shares.into_iter().filter_map(distribution).collect(),
             partitions: self.partitions.into_values().collect(),
         }
     }

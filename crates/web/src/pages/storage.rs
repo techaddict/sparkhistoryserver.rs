@@ -148,7 +148,7 @@ pub fn rdd(page: &AppPage) -> Result<Markup> {
     page.request.required("id")?;
     let number = page_number(page.request, "block")?;
     let id = required_number(page.request, "id")?;
-    let Some(rdd) = page.app.rdds()?.rdds.into_iter().find(|rdd| rdd.id == id) else {
+    let Some(rdd) = page.app.rdd(id)? else {
         return Ok(app_page(page, "RDD Not Found", Needs::default(), html! {}));
     };
     let headers = plain(&["Host", "On Heap Memory Usage", "Off Heap Memory Usage", "Disk Usage"]);
