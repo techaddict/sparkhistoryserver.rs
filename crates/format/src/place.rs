@@ -23,7 +23,8 @@ pub struct Entry {
 pub type Listed = (Entry, Result<Option<Vec<Entry>>>);
 
 /// Storage that is not a disk. A path starts with a slash and has no other at its end. When a file
-/// that should be read is not there, the error is an `ErrorKind::NotFound`, as from a disk.
+/// that should be read is not there, the error is an `ErrorKind::NotFound`, as from a disk. When the
+/// storage doesn't answer, it is an `ErrorKind::TimedOut`, and the same may go well later.
 pub trait Remote: Send + Sync {
     /// What all paths follow, such as `s3a://bucket`.
     fn url(&self) -> &str;
@@ -39,6 +40,20 @@ pub trait Remote: Send + Sync {
     fn put(&self, path: &str, from: &Path) -> Result<()>;
     /// Deletes a file, or a folder that is empty.
     fn remove(&self, path: &str) -> Result<()>;
+}
+
+/// Whether the storage didn't answer.
+pub fn is_away(error: &anyhow::Error) -> bool {
+    kind(error) == Some(ErrorKind::TimedOut)
+}
+
+pub fn is_not_found(error: &anyhow::Error) -> bool {
+    kind(error) == Some(ErrorKind::NotFound)
+}
+
+/// An error can have others as its causes, as when a log is unpacked while it is read.
+fn kind(error: &anyhow::Error) -> Option<ErrorKind> {
+    error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).map(|cause| cause.kind())
 }
 
 #[derive(Clone)]

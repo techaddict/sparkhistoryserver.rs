@@ -1,6 +1,7 @@
 //! File layout: MAGIC, version, blocks, index, index length, index checksum, MAGIC.
-use crate::place::{Entry, Place, open_file};
+use crate::place::{Entry, Place, is_away, is_not_found, open_file};
 use crate::proto::{BlockRef, Index, SharedBlock};
+use crate::sizes::{Known, decode};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::cell::RefCell;
@@ -8,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{File, Permissions};
-use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -35,9 +36,12 @@ const ZSTD_LEVEL: i32 = 3;
 /// jobs and stages of an application with the same long description pack very well.
 const MOST_UNPACKED: u64 = 256 << 20;
 const MOST_RATIO: u64 = 1000;
+/// The most that lists and maps may take in memory, without their texts: `MOST_UNPACKED`, and so
+/// many times the packed size. Real entries have times and IDs, which don't pack as well.
+const MOST_IN_LISTS: u64 = 64;
 /// Protobuf messages can't be larger, and packed ones are far smaller.
 const MOST_PACKED: u64 = 2 << 30;
-/// For `index.shs` on other storage, which has to be read as a whole.
+/// For an index, and for `index.shs` on other storage, which has to be read as a whole.
 const MOST_INDEX: u64 = 1 << 30;
 /// `App` has little more than names, and a server keeps those of all applications.
 const MOST_APP: u64 = 16 << 20;
@@ -404,6 +408,12 @@ impl Reader {
     /// Returns `None` when the job has no such block.
     pub fn read(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+        ensure!(
+            block.len <= MOST_PACKED,
+            "{kind:?} block {key_a}/{key_b} of {} is over {} MB",
+            self.path(),
+            MOST_PACKED >> 20
+        );
         let len = block.len as usize;
         let bytes = match &self.files {
             Files::Done(path) => {
@@ -438,37 +448,65 @@ impl Reader {
         }
     }
 
-    pub fn message<M: Message + Default>(
+    pub fn message<M: Known>(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<M>> {
+        self.unpacked(kind, key_a, key_b, |input, _| {
+            let mut unpacked = Vec::new();
+            input.read_to_end(&mut unpacked)?;
+            Ok(unpacked)
+        })
+    }
+
+    /// Reads only these fields of a message. The others take no memory, so this can be done for many
+    /// applications at once.
+    pub fn fields<M: Known>(&self, kind: BlockKind, fields: &[u64]) -> Result<Option<M>> {
+        self.unpacked(kind, 0, 0, |input, path| {
+            let kept = keep_fields(input, fields)?;
+            let megabytes = MOST_APP >> 20;
+            let what = fields.iter().map(u64::to_string).collect::<Vec<_>>().join(" and ");
+            ensure!(
+                kept.len() as u64 <= MOST_APP,
+                "fields {what} of the {kind:?} block of {path} would take over {megabytes} MB"
+            );
+            Ok(kept)
+        })
+    }
+
+    fn unpacked<M: Known>(
         &self,
         kind: BlockKind,
         key_a: u64,
         key_b: u64,
+        unpack: impl FnOnce(&mut dyn BufRead, &Place) -> Result<Vec<u8>>,
     ) -> Result<Option<M>> {
         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
-        let most = match kind {
-            BlockKind::App => MOST_APP,
-            _ => MOST_UNPACKED.max(block.len.saturating_mul(MOST_RATIO)),
+        let (most, mut in_lists) = match kind {
+            BlockKind::App => (MOST_APP, MOST_APP),
+            _ => (most_unpacked(block.len), MOST_UNPACKED + MOST_IN_LISTS * block.len),
         };
-        let fits = |len, most| {
-            let (path, megabytes) = (self.path(), most >> 20);
+        let path = self.path();
+        let fits = |fits| {
+            let megabytes = most >> 20;
             ensure!(
-                len <= most,
+                fits,
                 "{kind:?} block {key_a}/{key_b} of {path} would take over {megabytes} MB"
             );
             Ok(())
         };
-        fits(block.len, MOST_PACKED.min(most))?;
+        fits(block.len <= MOST_PACKED.min(most))?;
         let Some(bytes) = self.read(kind, key_a, key_b)? else { return Ok(None) };
-        let mut unpacked = Vec::new();
-        zstd::Decoder::with_buffer(&bytes[..])?.take(most + 1).read_to_end(&mut unpacked)?;
+        let input = BufReader::new(zstd::Decoder::with_buffer(&bytes[..])?);
+        let mut input = input.take(most + 1);
+        let unpacked = unpack(&mut input, &path);
+        fits(input.limit() > 0)?;
+        let what = || format!("{kind:?} block {key_a}/{key_b} of {path}");
+        let unpacked = unpacked.with_context(what)?;
         drop(bytes);
-        fits(unpacked.len() as u64, most)?;
-        Ok(Some(M::decode(&unpacked[..])?))
+        Ok(Some(decode(&unpacked, &mut in_lists).with_context(what)?))
     }
 
     /// Reads messages that are in shared blocks, and each block only once. Calls `each` with the
     /// position of the ID and its message, in the order of the file.
-    pub fn shared<M: Message + Default>(
+    pub fn shared<M: Known>(
         &self,
         kind: BlockKind,
         ids: &[i64],
@@ -478,12 +516,17 @@ impl Reader {
             .filter_map(|(at, id)| Some((self.blocks.get(&(kind as u32, *id as u64, 0))?, at)))
             .collect();
         places.sort_unstable_by_key(|(block, at)| (block.file, block.offset, *at));
+        // For all of them together, as some callers keep them.
+        let mut in_lists = MOST_UNPACKED;
         for places in places.chunk_by(|a, b| (a.0.file, a.0.offset) == (b.0.file, b.0.offset)) {
+            in_lists += MOST_IN_LISTS * places[0].0.len;
             let block: SharedBlock =
                 self.message(kind, ids[places[0].1] as u64, 0)?.unwrap_or_default();
             for (_, at) in places {
                 let bytes = block.messages.get(&ids[*at]).context("a shared block lacks an ID")?;
-                each(*at, M::decode(&bytes[..])?)?;
+                let message = decode(bytes, &mut in_lists);
+                let what = || format!("{kind:?} block {} of {}", ids[*at], self.path());
+                each(*at, message.with_context(what)?)?;
             }
         }
         Ok(())
@@ -563,6 +606,9 @@ fn read_remote(dir: &Place, parts: &RwLock<Vec<Part>>, block: &BlockRef) -> Resu
             }
             return bytes;
         }
+        if bytes.as_ref().is_err_and(is_away) {
+            return bytes; // so that nobody waits twice
+        }
         let now = self::parts(dir)?;
         if now == known || tries == 3 {
             return bytes;
@@ -589,11 +635,6 @@ fn read(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0; len];
     file.read_exact_at(&mut bytes, offset)?;
     Ok(bytes)
-}
-
-fn is_not_found(error: &anyhow::Error) -> bool {
-    let error = error.downcast_ref::<std::io::Error>();
-    error.is_some_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 /// How much of `index.shs` has blocks. What comes after them is in `blocks` too.
@@ -625,10 +666,13 @@ fn read_index(
     let len = u32::from_le_bytes(trailer[..4].try_into()?) as u64;
     let crc = u32::from_le_bytes(trailer[4..8].try_into()?);
     ensure!(len <= size - HEADER_LEN - TRAILER_LEN, "{path} has a damaged index");
+    ensure!(len <= MOST_INDEX, "the index of {path} is over {} MB", MOST_INDEX >> 20);
     let index = read(size - TRAILER_LEN - len, len as usize)?;
     ensure!(crc32c::crc32c(&index) == crc, "{path} has a damaged index");
 
-    let index = Index::decode(index.as_slice())?;
+    // An entry has no text, and needs about 20 bytes in the file.
+    let most = &mut (MOST_UNPACKED + 8 * len);
+    let index: Index = decode(&index, most).with_context(|| format!("read the index of {path}"))?;
     let fits = |block: &BlockRef| {
         let end = block.offset.checked_add(block.len);
         sizes.get(block.file as usize).zip(end).is_some_and(|(size, end)| end <= *size)
@@ -657,6 +701,54 @@ pub(crate) fn decompress(bytes: &[u8], capacity: usize) -> Result<Vec<u8>> {
 /// How every block except the tasks is stored: a compressed Protobuf message.
 pub fn pack(message: &impl Message) -> Result<Vec<u8>> {
     compress(&message.encode_to_vec())
+}
+
+fn most_unpacked(packed: u64) -> u64 {
+    MOST_UNPACKED.max(packed.saturating_mul(MOST_RATIO))
+}
+
+/// Unpacks a message of a file that anyone can have written.
+pub(crate) fn unpack_foreign<M: Known>(packed: &[u8]) -> Result<M> {
+    let len = packed.len() as u64;
+    let (most, mut unpacked) = (most_unpacked(len), Vec::new());
+    zstd::Decoder::with_buffer(packed)?.take(most + 1).read_to_end(&mut unpacked)?;
+    ensure!(unpacked.len() as u64 <= most, "it would take over {} MB", most >> 20);
+    decode(&unpacked, &mut (MOST_UNPACKED + MOST_IN_LISTS * len))
+}
+
+/// Copies these fields of a message, up to about `MOST_APP` bytes.
+fn keep_fields(input: &mut dyn BufRead, fields: &[u64]) -> Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    while !input.fill_buf()?.is_empty() && kept.len() as u64 <= MOST_APP {
+        let start = kept.len();
+        let key = copy_number(input, &mut kept)?;
+        let len = match key & 7 {
+            0 => copy_number(input, &mut kept).map(|_| 0)?,
+            1 => 8,
+            2 => copy_number(input, &mut kept)?,
+            5 => 4,
+            _ => bail!("a field has an unknown type"),
+        };
+        let mut rest = input.take(len);
+        if fields.contains(&(key >> 3)) {
+            (&mut rest).take(MOST_APP + 1).read_to_end(&mut kept)?;
+        } else {
+            kept.truncate(start);
+            std::io::copy(&mut rest, &mut std::io::sink())?;
+        }
+    }
+    Ok(kept)
+}
+
+/// Copies a number of Protobuf's encoding, and returns it.
+fn copy_number(input: &mut dyn BufRead, to: &mut Vec<u8>) -> Result<u64> {
+    let start = to.len();
+    while to.len() == start || (to[to.len() - 1] >= 0x80 && to.len() - start < 10) {
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        to.push(byte[0]);
+    }
+    Ok(prost::encoding::decode_varint(&mut &to[start..])?)
 }
 
 pub fn unpack<M: Message + Default>(bytes: &[u8]) -> Result<M> {

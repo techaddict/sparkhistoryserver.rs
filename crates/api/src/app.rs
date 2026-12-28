@@ -45,7 +45,8 @@ impl OpenApp {
     pub fn open(dir: impl Into<Place>) -> Result<Self> {
         let reader = Reader::open(dir)?;
         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
-        let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
+        // Only `dropped_tasks` and `dropped_graphs`, as the stages can take much memory.
+        let stages: Stages = reader.fields(BlockKind::Stages, &[2, 4])?.unwrap_or_default();
         let dropped = stages.dropped_tasks.iter().map(|stage| (stage.stage_id, stage.attempt_id));
         let dropped_tasks = dropped.collect();
         let dropped_graphs = stages.dropped_graphs.into_iter().collect();

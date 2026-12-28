@@ -1,10 +1,18 @@
 //! One stage's tasks, stored by column so a page decodes only the columns it needs.
 use crate::columns::{DROPPED, TASK_ID};
-use crate::container::{BlockKind, compress, decompress, task_part};
+use crate::container::{BlockKind, compress, decompress, task_part, unpack_foreign};
 use crate::proto::{ColumnMeta, Dictionary, TaskHeader};
+use crate::sizes::decode;
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::collections::HashMap;
+
+/// The most that a header may take in memory.
+const MOST_HEADER: u64 = 16 << 20;
+/// A column with the same value everywhere takes no space in a file, so a small one could have any
+/// number of rows. But real tasks have different IDs, which take more than one byte in four rows.
+const FEW_ROWS: usize = 1_000_000;
+const ROWS_PER_BYTE: usize = 4;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Column {
@@ -170,7 +178,9 @@ impl TaskBlock {
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         let len = bytes.first_chunk::<4>().context("task block is too short")?;
         let body = 4 + u32::from_le_bytes(*len) as usize;
-        let header = TaskHeader::decode(bytes.get(4..body).context("task header is cut off")?)?;
+        let header = bytes.get(4..body).context("task header is cut off")?;
+        let header: TaskHeader = decode(header, &mut { MOST_HEADER }).context("task header")?;
+        check_rows(header.rows as usize, bytes.len())?;
         Ok(Self { bytes, body, header, parts: Vec::new(), order: Vec::new() })
     }
 
@@ -189,6 +199,8 @@ impl TaskBlock {
         if !block.parts.is_empty() {
             let rows: usize = block.parts.iter().map(|part| part.header.rows as usize).sum();
             ensure!(rows == block.header.part_rows as usize, "the parts have {rows} tasks");
+            let all = block.parts.iter().map(|part| part.bytes.len()).sum::<usize>();
+            check_rows(rows, all)?;
             let ids = block.ints(TASK_ID)?;
             let mut order: Vec<usize> = (0..ids.len()).collect();
             order.sort_by_key(|&row| ids[row]);
@@ -231,8 +243,9 @@ impl TaskBlock {
         if !meta.text {
             return Ok(Column::Int(values));
         }
-        let dict = zstd::decode_all(self.part(meta.dict_offset, meta.dict_len)?)?;
-        Ok(Column::Str { dict: Dictionary::decode(&dict[..])?.values, codes: values })
+        let dict: Dictionary = unpack_foreign(self.part(meta.dict_offset, meta.dict_len)?)
+            .with_context(|| format!("the texts of task column {id}"))?;
+        Ok(Column::Str { dict: dict.values, codes: values })
     }
 
     fn part(&self, offset: u64, len: u64) -> Result<&[u8]> {
@@ -269,6 +282,12 @@ impl TaskBlock {
         }
         Ok(order.into_iter().skip(offset).take(len).collect())
     }
+}
+
+fn check_rows(rows: usize, bytes: usize) -> Result<()> {
+    let most = FEW_ROWS.max(bytes.saturating_mul(ROWS_PER_BYTE));
+    ensure!(rows <= most, "{rows} tasks don't fit into {bytes} bytes");
+    Ok(())
 }
 
 fn pack(values: &[i64]) -> (i64, u32, Vec<u8>) {

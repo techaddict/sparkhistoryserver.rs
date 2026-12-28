@@ -3,7 +3,7 @@ mod common;
 use common::Fake;
 use shs_format::container::{BlockKind, Reader, Writer, pack};
 use shs_format::place::Place;
-use shs_format::proto::{App, JobData, Jobs};
+use shs_format::proto::{App, JobData, Jobs, RddGraph, SharedBlock, SqlDetail, StageId, Stages};
 use std::fs;
 
 fn write_sample(dir: &std::path::Path) {
@@ -373,6 +373,58 @@ fn a_block_that_unpacks_to_far_too_much_is_an_error() {
     }
     let jobs: Jobs = reader.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
     assert_eq!(jobs.jobs.len(), 1000);
+}
+
+/// Empty entries have two bytes in the file, and up to hundreds in memory.
+#[test]
+fn a_block_with_far_too_many_entries_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    // Entries of a list with this field number, with this inside.
+    let many = |number: u8, inside: &[u8], count: usize| {
+        let mut entry = vec![number << 3 | 2];
+        prost::encoding::encode_varint(inside.len() as u64, &mut entry);
+        [&entry, inside].concat().repeat(count)
+    };
+    let packed = |bytes: &[u8]| zstd::encode_all(bytes, 3).unwrap();
+    let dropped = Stages {
+        dropped_tasks: vec![StageId { stage_id: 3, attempt_id: 1 }],
+        dropped_graphs: vec![7, 8],
+        ..Default::default()
+    };
+    let dropped = prost::Message::encode_to_vec(&dropped);
+    let stages = [many(1, &[], 2_000_000), dropped].concat();
+    writer.add(BlockKind::Stages, 0, 0, &packed(&stages)).unwrap();
+    // One stage with many accumulators, and a plan with nodes in nodes.
+    let accumulators = [0xb2, 0x03, 0x00].repeat(4_000_000);
+    writer.add(BlockKind::Jobs, 0, 0, &packed(&many(1, &accumulators, 1))).unwrap();
+    writer.add(BlockKind::Rdds, 0, 0, &packed(&many(4, &many(6, &[], 3_000_000), 1))).unwrap();
+    let edges = SharedBlock { messages: (0..4).map(|id| (id, many(1, &[], 5_000_000))).collect() };
+    let ids: Vec<_> = (0..4).map(|id| (id, 0)).collect();
+    writer.replace_all(BlockKind::RddGraph, &ids, &pack(&edges).unwrap()).unwrap();
+    writer.finish().unwrap();
+    assert!(fs::metadata(dir.path().join("app.shs")).unwrap().len() < 100_000);
+
+    let reader = Reader::open(dir.path()).unwrap();
+    let mut graphs = 0;
+    let shared = reader.shared(BlockKind::RddGraph, &[0, 1, 2, 3], |_, _: RddGraph| {
+        graphs += 1;
+        Ok(())
+    });
+    assert_eq!(graphs, 3);
+    for error in [
+        reader.message::<Stages>(BlockKind::Stages, 0, 0).err(),
+        reader.message::<Stages>(BlockKind::Jobs, 0, 0).err(),
+        reader.message::<SqlDetail>(BlockKind::Rdds, 0, 0).err(),
+        shared.err(),
+    ] {
+        let error = format!("{:#}", error.unwrap());
+        assert!(error.contains("app.shs: its lists would take over"), "{error}");
+    }
+    // This is all that a server reads of them when it starts.
+    let stages: Stages = reader.fields(BlockKind::Stages, &[2, 4]).unwrap().unwrap();
+    assert_eq!((stages.dropped_tasks[0].stage_id, &stages.dropped_graphs[..]), (3, &[7, 8][..]));
+    assert!(stages.stages.is_empty());
 }
 
 /// As our plugin does it: new parts, a longer first part, and then the whole file.

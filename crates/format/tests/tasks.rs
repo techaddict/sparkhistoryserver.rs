@@ -120,3 +120,14 @@ fn the_tasks_of_all_parts_are_read_as_one_block() {
     let read = TaskBlock::read(|kind, a, b| writer.read(kind, a, b), 7, 1);
     assert!(format!("{:#}", read.err().unwrap()).contains("missing"));
 }
+
+/// Rows that are all the same take no space in the file.
+#[test]
+fn a_small_block_with_far_too_many_tasks_is_an_error() {
+    let rows = 3_000_000;
+    let block = encode(rows, &[(TASK_ID, Column::Int(vec![1; rows]))]).unwrap();
+    let error = TaskBlock::parse(block).err().unwrap().to_string();
+    assert!(error.starts_with("3000000 tasks don't fit into "), "{error}");
+    let ids = (0..rows as i64).collect();
+    assert!(TaskBlock::parse(encode(rows, &[(TASK_ID, Column::Int(ids))]).unwrap()).is_ok());
+}

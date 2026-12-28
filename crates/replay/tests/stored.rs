@@ -75,7 +75,7 @@ fn tree(graph: RddGraph) -> Value {
 
 /// The same shape as in the saved files.
 fn stored(reader: &Reader) -> Value {
-    fn read<T: prost::Message + Default>(reader: &Reader, kind: BlockKind, key: u64) -> T {
+    fn read<T: shs_format::sizes::Known>(reader: &Reader, kind: BlockKind, key: u64) -> T {
         reader.message(kind, key, 0).unwrap().unwrap_or_default()
     }
     let app: App = read(reader, BlockKind::App, 0);

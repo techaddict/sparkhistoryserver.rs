@@ -30,7 +30,7 @@ impl History {
         Self { _dir: dir, reader }
     }
 
-    pub fn message<T: prost::Message + Default>(&self, kind: BlockKind) -> T {
+    pub fn message<T: shs_format::sizes::Known>(&self, kind: BlockKind) -> T {
         self.reader.message(kind, 0, 0).unwrap().unwrap()
     }
 

@@ -1,4 +1,5 @@
 use prost_types::field_descriptor_proto::{Label, Type};
+use prost_types::{FieldDescriptorProto, FileDescriptorProto};
 
 /// Fields shown as a date. Every other time is a duration.
 const DATES: [&str; 5] = [
@@ -69,5 +70,55 @@ fn main() {
     );
     config.field_attribute("PeakMetrics.values", "#[serde(flatten, with = \"crate::peaks\")]");
     config.field_attribute("ExecutorSummary.total_gc_time", "#[serde(rename = \"totalGCTime\")]");
+    let sizes = sizes(&files.file[0]);
     config.compile_fds(files).expect("generate Rust types");
+    let out = std::env::var("OUT_DIR").expect("Cargo sets it");
+    std::fs::write(format!("{out}/sizes.rs"), sizes).expect("write the sizes");
+}
+
+/// A table of what the entries of each message take in memory, for `src/sizes.rs`.
+fn sizes(file: &FileDescriptorProto) -> String {
+    let mut messages = Vec::new();
+    for message in &file.message_type {
+        messages.push((message.name().to_owned(), message));
+        let entries = message.nested_type.iter();
+        messages
+            .extend(entries.map(|entry| (format!("{}.{}", message.name(), entry.name()), entry)));
+    }
+    let position = |field: &FieldDescriptorProto| {
+        let name = field.type_name().strip_prefix(".shs.v1.")?;
+        messages.iter().position(|(known, _)| known == name)
+    };
+    let rust = |field: &FieldDescriptorProto| match field.r#type() {
+        Type::Message => field.type_name().rsplit('.').next().unwrap_or_default().to_owned(),
+        Type::String | Type::Bytes => "String".to_owned(),
+        _ => "u64".to_owned(),
+    };
+    let (mut table, mut known) = (String::new(), String::new());
+    for (at, (name, message)) in messages.iter().enumerate() {
+        if !name.contains('.') {
+            known += &format!("impl Known for {name} {{ const AT: usize = {at}; }}\n");
+        }
+        table += "&[";
+        for field in &message.field {
+            let nested = position(field);
+            let map = nested
+                .map(|at| messages[at].1)
+                .filter(|entry| entry.options.as_ref().is_some_and(|options| options.map_entry()));
+            let (what, packs) = match map {
+                Some(entry) => {
+                    (format!("({}, {})", rust(&entry.field[0]), rust(&entry.field[1])), false)
+                }
+                None => (rust(field), rust(field) == "u64"),
+            };
+            let (repeated, map) = (field.label() == Label::Repeated, map.is_some());
+            table += &format!(
+                "Field {{ number: {}, size: size_of::<{what}>(), repeated: {repeated}, map: {map}, \
+                 packs: {packs}, nested: {nested:?} }}, ",
+                field.number()
+            );
+        }
+        table += "],\n";
+    }
+    format!("{known}static MESSAGES: &[&[Field]] = &[\n{table}];\n")
 }

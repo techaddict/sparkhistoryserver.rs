@@ -4,6 +4,7 @@ pub mod container;
 pub mod json;
 pub mod peaks;
 pub mod place;
+pub mod sizes;
 pub mod tasks;
 pub mod text;
 
