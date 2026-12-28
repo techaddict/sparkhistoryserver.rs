@@ -10,7 +10,8 @@ use shs_format::place::{Entry, Listed, Remote, is_away};
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind, Read};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::timeout;
 
 /// How much is sent at once.
 const PIECE: usize = 1 << 20;
@@ -19,6 +20,8 @@ const AHEAD: usize = 64;
 /// A folder that changed this long ago has changed for the last time when its time stays the same,
 /// also if the clocks differ a little. In milliseconds.
 const SETTLED: i64 = 60_000;
+/// How long a failed write waits to delete what it left.
+const TO_DELETE: Duration = Duration::from_secs(5);
 
 /// Someone may be waiting for a page. Hadoop's defaults can take many minutes.
 const DEFAULTS: [(&str, &str); 4] = [
@@ -164,10 +167,10 @@ impl Remote for Hdfs {
             wait(file.close().map_err(failed))?;
             wait(self.client.rename(&part, path, true).map_err(failed))
         })();
-        if let Err(error) = &sent
-            && error.kind() != ErrorKind::TimedOut
-        {
-            let _ = wait(self.client.delete(&part, false).map_err(failed));
+        if sent.is_err() {
+            // The next try has another name. Some servers can answer while others don't.
+            let delete = async { timeout(TO_DELETE, self.client.delete(&part, false)).await };
+            let _ = runtime().block_on(delete);
         }
         Ok(sent?)
     }
