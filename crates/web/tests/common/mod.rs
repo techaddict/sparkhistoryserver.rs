@@ -53,6 +53,12 @@ pub fn check(site: &Site, name: &str, address: &str) {
         let (_, after) = after.split_once("</li>").unwrap();
         page = format!("{before}Time since start: </strong>LONG</li>{after}");
     }
+    // Something that never ended runs until now. Nothing in the logs of these tests took a year.
+    let hide = |line: &str| match line.strip_prefix("<td>").and_then(|l| l.strip_suffix("</td>")) {
+        Some(cell) if is_years(cell) => "<td>LONG</td>".to_owned(),
+        _ => line.to_owned(),
+    };
+    page = page.split('\n').map(hide).collect::<Vec<_>>().join("\n");
     if std::env::var_os("SAVE_PAGES").is_some() {
         fs::write(&file, &page).unwrap();
     }
@@ -63,4 +69,15 @@ pub fn check(site: &Site, name: &str, address: &str) {
         panic!("{name}.html, line {}:\n{ours}\ninstead of\n{saved}", at + 1);
     }
     assert_eq!(page.len(), saved.len(), "{name}.html");
+}
+
+/// Whether this is a duration of a year or more, such as `3 years 6 weeks 4 days`.
+fn is_years(cell: &str) -> bool {
+    let words: Vec<_> = cell.split_whitespace().collect();
+    words.len().is_multiple_of(2)
+        && words.get(1).is_some_and(|unit| unit.starts_with("year"))
+        && words.chunks(2).all(|part| {
+            part[0].parse::<u32>().is_ok()
+                && ["year", "week", "day"].contains(&part[1].trim_end_matches('s'))
+        })
 }
