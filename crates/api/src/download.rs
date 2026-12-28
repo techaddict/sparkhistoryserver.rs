@@ -81,7 +81,7 @@ impl Download {
                     return;
                 }
             };
-            eprintln!("{file_name} was cut off: {error:#}");
+            crate::report(&format!("{file_name} was cut off: {error:#}"));
             // The client must not see a normal end.
             let _ = sender.send(Err(std::io::Error::other(error))).await;
         });

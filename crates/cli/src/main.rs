@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
-use shs_api::library::Library;
+use shs_api::library::{Library, keep_apart};
 use shs_api::settings::Settings as ApiSettings;
+use shs_api::{caught, report};
 use shs_format::columns::{METRICS, TASK_ID, metric};
 use shs_format::container::{BlockKind, FILE_NAME, Reader};
 use shs_format::proto::{App, Stages};
@@ -13,6 +14,7 @@ use shs_web::Site;
 use shs_web::server::{Current, serve};
 use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -106,16 +108,18 @@ fn run_serve(
 ) -> Result<()> {
     // Spark also takes this from the environment, where YARN puts it.
     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
+    if let Some(dir) = written {
+        keep_apart(Path::new(store), Path::new(dir))?;
+    }
     let start = Instant::now();
     let mut library =
-        Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?
-            .with_settings(api);
+        Library::open(Path::new(logs), Path::new(store), limits, report)?.with_settings(api);
     if let Some(dir) = written {
         library = library.with_written(Path::new(dir));
-        library.refresh(|problem| eprintln!("{problem}"))?;
+        library.refresh(report)?;
     }
     let seconds = start.elapsed().as_secs_f64();
-    println!("{} applications ready in {seconds:.1} s", library.len());
+    say(&format!("{} applications ready in {seconds:.1} s", library.len()));
     let site = Current::new(Site { library, settings: web, clock: Clock::system() });
     if written.is_some() {
         let site = site.clone();
@@ -123,30 +127,64 @@ fn run_serve(
     }
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await?;
-        println!("listening on http://{}", listener.local_addr()?);
+        say(&format!("listening on http://{}", listener.local_addr()?));
         serve(listener, site).await
     })
 }
 
+/// Like `println`, but the server also starts when nobody reads this.
+fn say(text: &str) {
+    let _ = writeln!(std::io::stdout(), "{text}");
+}
+
 /// Shows what our Spark plugin writes, also while the applications run.
 fn refresh(site: &Current) {
-    let mut last = String::new();
+    let mut last = None;
     loop {
         std::thread::sleep(REFRESH);
-        let mut next = Site::clone(&site.get());
-        match next.library.refresh(|problem| eprintln!("{problem}")) {
-            Ok(()) => {
-                last.clear();
-                site.set(next);
-            }
-            // The storage can be away for a while, so this says it once.
-            Err(error) => {
-                let error = format!("{error:#}");
-                if error != last {
-                    eprintln!("{error}");
-                    last = error;
-                }
-            }
+        let problem = look(site, |library| library.refresh(report)).err();
+        // The storage can be away for a while, so this says it once.
+        if let Some(problem) = problem.as_ref().filter(|_| problem != last) {
+            report(problem);
         }
+        last = problem;
+    }
+}
+
+/// When this fails, everyone still gets what there was before, and the next look can go well.
+fn look(site: &Current, refresh: impl FnOnce(&mut Library) -> Result<()>) -> Result<(), String> {
+    let work = || {
+        let mut next = Site::clone(&site.get());
+        refresh(&mut next.library)?;
+        site.set(next);
+        Ok(())
+    };
+    caught(work).map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_that_panics_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let library = Library::open(dir.path(), &store, &Limits::default(), report).unwrap();
+        let settings = WebSettings::default();
+        let site = Current::new(Site { library, settings, clock: Clock::system() });
+        let set = |library: &mut Library, to| {
+            library.scanned = to;
+            Ok(())
+        };
+        look(&site, |library| set(library, 1)).unwrap();
+        let error = look(&site, |library| {
+            set(library, 2)?;
+            panic!("odd {}", "file")
+        });
+        assert!(error.unwrap_err().ends_with("odd file"));
+        assert_eq!(site.get().library.scanned, 1);
+        look(&site, |library| set(library, 3)).unwrap();
+        assert_eq!(site.get().library.scanned, 3);
     }
 }

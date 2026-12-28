@@ -1164,6 +1164,7 @@ dependencies = [
  "shs-format",
  "shs-replay",
  "shs-web",
+ "tempfile",
  "tokio",
 ]
 
@@ -1193,6 +1194,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crc32c",
+ "libc",
  "prost",
  "prost-build",
  "prost-types",

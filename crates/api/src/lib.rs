@@ -14,12 +14,15 @@ pub mod sql;
 mod stages;
 pub mod tasks;
 
+use anyhow::{Result, anyhow};
 use library::Library;
 use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
 use response::{Reply, json, not_found};
 use serde::Serialize;
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Spark version whose API this is: branch-4.4 at 972cdf7a.
@@ -79,6 +82,20 @@ const PAGES: [&str; 12] = [
     "connect",
     "logs",
 ];
+
+/// Tells whoever runs the server. Unlike `eprintln`, this goes on when nobody reads it any more.
+pub fn report(problem: &str) {
+    let _ = writeln!(std::io::stderr(), "{problem}");
+}
+
+/// Turns a panic into an error, so that one odd file doesn't end more than its own work.
+pub fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let text = panic.downcast_ref::<String>().map(String::as_str);
+        let text = text.or_else(|| panic.downcast_ref::<&str>().copied());
+        Err(anyhow!("this is a bug in the server: {}", text.unwrap_or("no message")))
+    })
+}
 
 /// Milliseconds since 1970.
 pub fn now() -> i64 {

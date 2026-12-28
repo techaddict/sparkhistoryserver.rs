@@ -1,11 +1,12 @@
 //! The applications in a folder of event logs, and the history files made from them.
 use crate::app::{OpenApp, no_such_app};
+use crate::caught;
 use crate::dates;
 use crate::download::Download;
 use crate::query::Query;
 use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
 use crate::settings::Settings;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use shs_format::container::{FILE_NAME, INDEX_NAME};
 use shs_format::json::date;
@@ -17,9 +18,12 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
+
+/// For the files of logs only. What our Spark plugin wrote is the only copy.
+const ADVICE: &str = ". Delete this file and restart the server to convert the event log again";
 
 #[derive(Default, Clone)]
 struct Application {
@@ -161,7 +165,7 @@ impl Library {
                 found.insert(name, old);
                 continue;
             }
-            let opened = version.and_then(|version| Ok((version, OpenApp::open(&dir)?)));
+            let opened = version.and_then(|version| Ok((version, caught(|| OpenApp::open(&dir))?)));
             let new = match opened {
                 Ok((version, mut app)) => {
                     app.settings = self.settings.clone();
@@ -189,7 +193,8 @@ impl Library {
             if let Some(other) = self.apps.get(&app.info.id).and_then(|known| {
                 known.attempts.iter().find(|other| other.app.info.attempt_id == app.info.attempt_id)
             }) {
-                if other.app.info.completed && !app.info.completed {
+                let lacks = !app.info.completed || app.info.dropped_events > 0;
+                if other.app.info.completed && lacks {
                     continue;
                 }
                 log = other.log.clone();
@@ -317,6 +322,33 @@ impl Library {
     }
 }
 
+/// Fails when the history files of logs would go into the folder of our Spark plugin, where they
+/// would replace files with the same name. One folder in the other is fine: we only write
+/// `<store>/<log>/app.shs`, and the plugin `<written>/<application>/app.shs`.
+pub fn keep_apart(store: &Path, written: &Path) -> Result<()> {
+    ensure!(
+        real(store)? != real(written)?,
+        "{} is both the folder for the history files of event logs and spark.fasthistory.dir. Use \
+         another folder for one of them",
+        store.display()
+    );
+    Ok(())
+}
+
+/// The path without links, also when its end is not there yet.
+fn real(path: &Path) -> Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => drop(real.pop()),
+            part => real.push(part),
+        }
+        real = std::fs::canonicalize(&real).unwrap_or(real);
+    }
+    Ok(real)
+}
+
 /// Adds an attempt, or puts it in place of the one with the same ID.
 fn add(apps: &mut BTreeMap<String, Application>, attempt: Attempt) {
     let info = &attempt.app.info;
@@ -333,6 +365,7 @@ fn version(dir: &Path) -> Result<Option<Version>> {
     for name in [FILE_NAME, INDEX_NAME, FILE_NAME] {
         let path = dir.join(name);
         match std::fs::metadata(&path) {
+            Ok(meta) if !meta.is_file() => bail!("open {}: not a file", path.display()),
             Ok(meta) => return Ok(Some(Version(name, meta.len(), meta.modified()?))),
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
@@ -344,13 +377,18 @@ fn version(dir: &Path) -> Result<Option<Version>> {
 
 /// Also returns why the conversion stopped early, if it did.
 fn open_one(log: &EventLog, dir: &Path, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
-    if let Ok(app) = OpenApp::open(dir)
+    let open = || -> Result<OpenApp> {
+        let mut app = OpenApp::open(dir)?;
+        app.reader.advice = ADVICE;
+        Ok(app)
+    };
+    if let Ok(app) = open()
         && (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed)
     {
         return Ok((app, None));
     }
     let stats = convert(log, dir, limits)?;
-    Ok((OpenApp::open(dir)?, stats.stopped))
+    Ok((open()?, stats.stopped))
 }
 
 /// Spark takes the end off a log's name when the application ends. Removes the history file that

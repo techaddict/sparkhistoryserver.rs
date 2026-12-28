@@ -1,4 +1,5 @@
-use shs_format::container::{BlockKind, Reader, Writer};
+use shs_format::container::{BlockKind, Reader, Writer, pack};
+use shs_format::proto::{App, JobData, Jobs};
 use std::fs;
 
 fn write_sample(dir: &std::path::Path) {
@@ -49,7 +50,8 @@ fn damage_is_reported() {
     bad_block[8] ^= 1;
     fs::write(&path, &bad_block).unwrap();
     let reader = Reader::open(dir.path()).unwrap();
-    assert!(reader.read(BlockKind::App, 0, 0).unwrap_err().to_string().contains("damaged"));
+    // What the plugin wrote is the only copy, so this must not say to delete it.
+    assert!(reader.read(BlockKind::App, 0, 0).unwrap_err().to_string().ends_with("is damaged"));
 
     let mut bad_index = good.clone();
     bad_index[good.len() - 13] ^= 1; // the last byte before the 12-byte trailer
@@ -289,4 +291,60 @@ fn nothing_is_left_when_the_first_save_fails() {
     assert!(writer.save().is_err());
     drop(writer);
     assert!(!dir.path().join("app.shs.tmp").exists());
+}
+
+/// Everyone who runs jobs can put such things there, and reading them would never end.
+#[test]
+fn only_files_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = |name: &str| {
+        let dir = dir.path().join(name);
+        let mut writer = Writer::create(&dir).unwrap();
+        writer.add(BlockKind::Tasks, 1, 0, b"stage 1").unwrap();
+        writer.save().unwrap().finish().unwrap();
+        std::mem::forget(writer);
+        dir
+    };
+    let fifo = |path: &std::path::Path| {
+        let _ = fs::remove_file(path);
+        assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+    };
+    for name in ["app.shs", "app.shs.tmp", "index.shs"] {
+        let dir = running(name);
+        let reader = Reader::open(&dir).unwrap();
+        fifo(&dir.join(name));
+        let error = format!("{:#}", Reader::open(&dir).err().unwrap());
+        assert!(error.contains(name) && error.ends_with("not a file"), "{error}");
+        assert_eq!(reader.read(BlockKind::Tasks, 1, 0).is_ok(), name != "app.shs.tmp");
+    }
+    let endless = running("endless");
+    fs::remove_file(endless.join("index.shs")).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", endless.join("index.shs")).unwrap();
+    assert!(Reader::open(&endless).is_err());
+}
+
+/// A small file could take all memory of the server otherwise.
+#[test]
+fn a_block_that_unpacks_to_far_too_much_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    let job = |size: usize| JobData { name: "x".repeat(size), ..Default::default() };
+    let app = App { name: "x".repeat(20 << 20), ..Default::default() };
+    writer.add(BlockKind::App, 0, 0, &pack(&app).unwrap()).unwrap();
+    // As for many jobs with the same long description.
+    let jobs = Jobs { jobs: vec![job(200 << 10); 1000] };
+    writer.add(BlockKind::Jobs, 0, 0, &pack(&jobs).unwrap()).unwrap();
+    let stages = Jobs { jobs: vec![job(300 << 20)] };
+    writer.add(BlockKind::Stages, 0, 0, &pack(&stages).unwrap()).unwrap();
+    writer.finish().unwrap();
+    let reader = Reader::open(dir.path()).unwrap();
+    for error in [
+        reader.message::<App>(BlockKind::App, 0, 0).err(),
+        reader.message::<Jobs>(BlockKind::Stages, 0, 0).err(),
+    ] {
+        let error = error.unwrap().to_string();
+        assert!(error.contains("app.shs would take over"), "{error}");
+    }
+    let jobs: Jobs = reader.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
+    assert_eq!(jobs.jobs.len(), 1000);
 }

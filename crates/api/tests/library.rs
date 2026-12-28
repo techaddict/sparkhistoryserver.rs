@@ -1,7 +1,7 @@
 //! Which logs are converted again when the server starts, and what is left of old ones.
 use serde_json::Value;
 use shs_api::get;
-use shs_api::library::Library;
+use shs_api::library::{Library, keep_apart};
 use shs_format::container::{PART_NAME, Writer};
 use shs_replay::events::parse;
 use shs_replay::limits::Limits;
@@ -202,4 +202,103 @@ fn a_folder_of_the_plugin_that_cannot_be_opened_is_told() {
     let mut problems = Vec::new();
     library.refresh(|text| problems.push(text.to_owned())).unwrap();
     assert!(problems.len() == 1 && problems[0].starts_with("skipped app: open "), "{problems:?}");
+}
+
+#[test]
+fn an_odd_folder_of_the_plugin_does_not_stop_the_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, plugin) = (dir.path().join("logs"), dir.path().join("plugin"));
+    fs::create_dir_all(&logs).unwrap();
+    for name in ["fifo", "zeros", "folder/app.shs"] {
+        fs::create_dir_all(plugin.join(name)).unwrap();
+    }
+    let fifo = plugin.join("fifo/app.shs");
+    assert!(std::process::Command::new("mkfifo").arg(fifo).status().unwrap().success());
+    std::os::unix::fs::symlink("/dev/zero", plugin.join("zeros/index.shs")).unwrap();
+    written(&plugin, "zz", &[START], false);
+    let library = Library::open(&logs, &dir.path().join("store"), &Limits::default(), |_| {});
+    let mut library = library.unwrap().with_written(&plugin);
+    let mut problems = Vec::new();
+    for _ in 0..2 {
+        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        assert_eq!(library.len(), 1);
+    }
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    assert!(problems.iter().all(|problem| problem.ends_with("not a file")), "{problems:?}");
+}
+
+/// Only a converted log can be converted again.
+#[test]
+fn only_a_damaged_file_of_a_log_may_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, plugin) = (dir.path().join("logs"), dir.path().join("plugin"));
+    let store = dir.path().join("store");
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    written(&plugin, "other", &[&START.replace("\"app\"", "\"other\""), ENVIRONMENT, END], true);
+    // The second time it is not converted.
+    for _ in 0..2 {
+        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
+        let mut library = library.unwrap().with_written(&plugin);
+        library.refresh(|text| panic!("{text}")).unwrap();
+        for (id, file) in [("app", store.join("app")), ("other", plugin.join("other"))] {
+            let file = file.join("app.shs");
+            let good = fs::read(&file).unwrap();
+            let mut bad = good.clone();
+            bad[6..good.len() - 12].fill(0);
+            fs::write(&file, bad).unwrap();
+            let answer = get(&library, &format!("/api/v1/applications/{id}/environment"), "");
+            let text = String::from_utf8(answer.body).unwrap();
+            assert!(answer.status == 500 && text.contains("is damaged"), "{text}");
+            assert_eq!(text.contains("Delete this file"), id == "app", "{text}");
+            fs::write(&file, good).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_complete_log_stays_when_the_file_of_the_plugin_lacks_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, plugin) = (dir.path().join("logs"), dir.path().join("plugin"));
+    fs::create_dir_all(&logs).unwrap();
+    let dropped = "{\"Event\":\"SparkFastHistoryEnd\",\"Dropped Events\":3}\n";
+    written(&plugin, "app", &[START, END, dropped], true);
+    for (log, name, status) in [
+        ([START, ENVIRONMENT, END].concat(), "app", 200),
+        // The file of the plugin has more than this one, but no environment.
+        ([START, ENVIRONMENT].concat(), "app.inprogress", 404),
+    ] {
+        fs::write(logs.join(name), log).unwrap();
+        let store = dir.path().join("store");
+        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
+        let mut library = library.unwrap().with_written(&plugin);
+        library.refresh(|_| {}).unwrap();
+        assert!(library.len() == 1 && library.has_any(true));
+        let answer = get(&library, "/api/v1/applications/app/environment", "");
+        assert_eq!(answer.status, status, "{name}");
+        fs::remove_file(logs.join(name)).unwrap();
+    }
+}
+
+/// Converting a log would write over the plugin's file with the same name.
+#[test]
+fn the_plugin_and_the_converted_logs_have_their_own_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("one")).unwrap();
+    std::os::unix::fs::symlink("one", base.join("link")).unwrap();
+    for (store, written, fine) in [
+        ("one", "one", false),
+        ("one", "two/../one/", false),
+        ("link", "one", false),
+        ("new", "./new", false),
+        ("link/new", "one/new", false),
+        ("one", "two", true),
+        // One in the other is no problem, as both only touch what is in folders of theirs.
+        ("one", "one/plugin", true),
+        ("one/store", "one", true),
+    ] {
+        let found = keep_apart(&base.join(store), &base.join(written));
+        assert_eq!(found.is_ok(), fine, "{store} {written}");
+    }
 }

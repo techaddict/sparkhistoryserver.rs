@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::fs::{File, Permissions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -23,6 +23,14 @@ pub const PART_NAME: &str = "app.shs.tmp";
 pub const INDEX_NAME: &str = "index.shs";
 const INDEX_TEMP_NAME: &str = "index.shs.tmp";
 const ZSTD_LEVEL: i32 = 3;
+/// The most that a message may take unpacked: this much, or so many times its packed size. The
+/// jobs and stages of an application with the same long description pack very well.
+const MOST_UNPACKED: u64 = 256 << 20;
+const MOST_RATIO: u64 = 1000;
+/// Protobuf messages can't be larger, and packed ones are far smaller.
+const MOST_PACKED: u64 = 2 << 30;
+/// `App` has little more than names, and a server keeps those of all applications.
+const MOST_APP: u64 = 16 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -284,6 +292,8 @@ impl Writer {
 pub struct Reader {
     files: Files,
     blocks: HashMap<(u32, u64, u64), BlockRef>,
+    /// What to do about a damaged file. An error has it at its end.
+    pub advice: &'static str,
 }
 
 /// None of the files stay open, because a server can have more readers than it may have open files.
@@ -320,30 +330,25 @@ impl Reader {
     }
 
     fn open_done(path: PathBuf) -> Result<Self> {
-        let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let file = open_file(&path).with_context(|| format!("open {}", path.display()))?;
         let sizes = [file.metadata()?.len()];
         let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
-        Ok(Self { files: Files::Done(path), blocks })
+        Ok(Self { files: Files::Done(path), blocks, advice: "" })
     }
 
     fn open_saved(dir: &Path) -> Result<Self> {
         let path = dir.join(INDEX_NAME);
-        let mut index = std::fs::read(&path).with_context(|| format!("open {}", path.display()))?;
+        let index = open_file(&path).with_context(|| format!("open {}", path.display()))?;
         // After the index, as the blocks that an index needs are there before it.
         let part = dir.join(PART_NAME);
-        let part = part.metadata().with_context(|| format!("open {}", part.display()))?;
-        let sizes = [part.len(), index.len() as u64];
-        let blocks =
-            read_index(
-                &path.display(),
-                &sizes,
-                |at, len| Ok(index[at as usize..][..len].to_vec()),
-            )?;
-        // The rest is in `blocks` now.
+        let part = open_file(&part).with_context(|| format!("open {}", part.display()))?;
+        let sizes = [part.metadata()?.len(), index.metadata()?.len()];
+        let blocks = read_index(&path.display(), &sizes, |at, len| read(&index, at, len))?;
+        // What comes after them is in `blocks` now.
         let ends = blocks.values().filter(|block| block.file == 1);
-        index.truncate(ends.map(|block| block.offset + block.len).max().unwrap_or(0) as usize);
-        index.shrink_to_fit();
-        Ok(Self { files: Files::Saved(dir.to_owned(), index), blocks })
+        let end = ends.map(|block| block.offset + block.len).max().unwrap_or(0);
+        let index = read(&index, 0, end as usize)?;
+        Ok(Self { files: Files::Saved(dir.to_owned(), index), blocks, advice: "" })
     }
 
     /// Returns `None` when the job has no such block.
@@ -352,7 +357,7 @@ impl Reader {
         let len = block.len as usize;
         let bytes = match &self.files {
             Files::Done(path) => {
-                let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+                let file = open_file(path).with_context(|| format!("open {}", path.display()))?;
                 read(&file, block.offset, len)?
             }
             Files::Saved(_, index) if block.file == 1 => {
@@ -366,8 +371,9 @@ impl Reader {
         };
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
-            "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",
-            self.path().display()
+            "{kind:?} block {key_a}/{key_b} of {} is damaged{}",
+            self.path().display(),
+            self.advice
         );
         Ok(Some(bytes))
     }
@@ -385,7 +391,27 @@ impl Reader {
         key_a: u64,
         key_b: u64,
     ) -> Result<Option<M>> {
-        self.read(kind, key_a, key_b)?.map(|bytes| unpack(&bytes)).transpose()
+        let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+        let most = match kind {
+            BlockKind::App => MOST_APP,
+            _ => MOST_UNPACKED.max(block.len.saturating_mul(MOST_RATIO)),
+        };
+        let fits = |len, most| {
+            let (path, megabytes) = (self.path(), most >> 20);
+            let path = path.display();
+            ensure!(
+                len <= most,
+                "{kind:?} block {key_a}/{key_b} of {path} would take over {megabytes} MB"
+            );
+            Ok(())
+        };
+        fits(block.len, MOST_PACKED.min(most))?;
+        let Some(bytes) = self.read(kind, key_a, key_b)? else { return Ok(None) };
+        let mut unpacked = Vec::new();
+        zstd::Decoder::with_buffer(&bytes[..])?.take(most + 1).read_to_end(&mut unpacked)?;
+        drop(bytes);
+        fits(unpacked.len() as u64, most)?;
+        Ok(Some(M::decode(&unpacked[..])?))
     }
 
     /// Reads messages that are in shared blocks, and each block only once. Calls `each` with the
@@ -418,7 +444,7 @@ impl Reader {
 fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
     for name in [PART_NAME, FILE_NAME] {
         let path = dir.join(name);
-        let bytes = File::open(&path).and_then(|file| {
+        let bytes = open_file(&path).and_then(|file| {
             let mut bytes = vec![0; block.len as usize];
             file.read_exact_at(&mut bytes, block.offset).map(|()| bytes)
         });
@@ -431,6 +457,16 @@ fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
         }
     }
     bail!("the file is gone or damaged, or was written again")
+}
+
+/// Opens nothing but a file, because others can write to the folder. A pipe would keep us waiting,
+/// and a device can have no end.
+fn open_file(path: &Path) -> std::io::Result<File> {
+    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    match file.metadata()?.is_file() {
+        true => Ok(file),
+        false => Err(std::io::Error::other("not a file")),
+    }
 }
 
 fn read(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {

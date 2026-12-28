@@ -11,3 +11,6 @@ shs-format = { path = "../format" }
 shs-replay = { path = "../replay" }
 shs-web = { path = "../web" }
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
