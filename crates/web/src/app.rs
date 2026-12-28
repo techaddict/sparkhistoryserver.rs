@@ -1,5 +1,6 @@
 //! What the pages of one application share.
 use crate::request::Request;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use shs_api::app::{OpenApp, Sections};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -97,10 +98,15 @@ impl AppPage<'_> {
     }
 }
 
-/// The address of an application without a proxy's path.
+/// All but the letters that mean nothing special in a path, in HTML or in a script.
+const SPECIAL: AsciiSet = NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// The address of an application without a proxy's path. A log can name any ID, so what this
+/// returns must be safe to put into links and scripts as it is.
 pub fn app_path(id: &str, attempt: Option<&str>) -> String {
-    let attempt = attempt.map(|attempt| format!("/{attempt}")).unwrap_or_default();
-    format!("/history/{id}{attempt}")
+    let encode = |text| utf8_percent_encode(text, &SPECIAL);
+    let attempt = attempt.map(|attempt| format!("/{}", encode(attempt))).unwrap_or_default();
+    format!("/history/{}{attempt}", encode(id))
 }
 
 /// When the application ended, as its replay found it. -1 if it did not.

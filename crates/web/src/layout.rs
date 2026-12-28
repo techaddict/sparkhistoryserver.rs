@@ -54,7 +54,7 @@ fn head(request: &Request, title: Markup, base: Option<&str>, needs: Needs) -> M
             script nonce=(nonce) { (PreEscaped(format!("setUIRoot('{root}')"))) }
             script nonce=(nonce) { (PreEscaped(theme)) }
             @if let Some(base) = base {
-                script nonce=(nonce) { "setAppBasePath('" (text(base)) "')" }
+                script nonce=(nonce) { "setAppBasePath('" (base) "')" }
             }
             @if needs.graph {
                 (styles(&["spark-dag-viz.css"]))
