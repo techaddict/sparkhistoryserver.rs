@@ -82,6 +82,8 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Entries<T> {
 #[derive(Debug)]
 pub enum Event {
     LogStart(LogStart),
+    /// The last thing that our plugin writes.
+    WriterEnd(WriterEnd),
     AppStart(AppStart),
     AppEnd(AppEnd),
     Environment(Box<EnvironmentUpdate>),
@@ -112,6 +114,13 @@ pub enum Event {
     QueryProgress(QueryProgress),
     QueryTerminated(QueryTerminated),
     Client(Server, ClientStep, Box<ClientEvent>),
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WriterEnd {
+    /// How many events Spark's queue had no room for.
+    #[serde(rename = "Dropped Events")]
+    pub dropped: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,7 +477,7 @@ pub struct StageCompleted {
     pub info: StageInfo,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 pub struct StageInfo {
     #[serde(rename = "Stage ID")]
     pub id: i32,
@@ -498,7 +507,7 @@ pub struct StageInfo {
     pub profile: Option<i32>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct RddInfo {
     #[serde(rename = "RDD ID")]
     pub id: i32,
@@ -522,7 +531,7 @@ pub struct RddInfo {
 }
 
 /// The operation that made an RDD, or one around it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Scope {
     pub id: String,
     pub name: String,
@@ -673,7 +682,7 @@ pub struct TaskEnd {
     pub metrics: Metrics,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone)]
 pub struct TaskInfo {
     #[serde(rename = "Task ID")]
     pub id: i64,
@@ -1008,6 +1017,9 @@ fn parse_known(line: &str) -> Result<Option<Event>> {
         } else {
             Ok(None)
         };
+    }
+    if name == "SparkFastHistoryEnd" {
+        return Ok(Some(Event::WriterEnd(read(line)?)));
     }
     // Newer events have the full class name.
     let name = name.strip_prefix("org.apache.spark.scheduler.").unwrap_or(&name);

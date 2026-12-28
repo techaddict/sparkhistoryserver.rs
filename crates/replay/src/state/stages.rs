@@ -17,7 +17,7 @@ pub const FAILED: &str = "FAILED";
 pub const SKIPPED: &str = "SKIPPED";
 
 /// Counts distinct task indexes with one bit each.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IndexSet {
     /// By a 64th of the index. Not a list, as a log can have any index.
     bits: BTreeMap<u32, u64>,
@@ -36,6 +36,7 @@ impl IndexSet {
 
 /// Spark keeps two views of a job: the one it updates with each event, and the one it last saved.
 /// The history server shows the saved one, so a job can miss changes from after its last save.
+#[derive(Clone)]
 pub struct Job {
     data: JobData,
     completed_stages: BTreeSet<i32>,
@@ -145,7 +146,7 @@ fn count_killed(summary: &mut BTreeMap<String, i32>, reason: Option<&str>) {
 }
 
 /// One executor's part of a stage, after `LiveExecutorStageSummary`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct StageExecutor {
     info: ExecutorStageSummary,
     metrics: Metrics,
@@ -173,6 +174,7 @@ impl StageExecutor {
     }
 }
 
+#[derive(Clone)]
 pub struct Stage {
     pub info: StageInfo,
     /// Jobs that count this stage's tasks.

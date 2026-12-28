@@ -65,6 +65,7 @@ pub fn hash_pair(pair: (i32, i32)) -> i32 {
 }
 
 /// The keys of a `ConcurrentHashMap[(Int, Int), _]`, without its values.
+#[derive(Clone)]
 pub struct ConcurrentKeys {
     buckets: Vec<Vec<(i32, i32)>>,
     len: usize,

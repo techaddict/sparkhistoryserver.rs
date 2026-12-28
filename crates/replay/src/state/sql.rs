@@ -18,6 +18,7 @@ const RUNNING: &str = "RUNNING";
 const SUCCEEDED: &str = "SUCCEEDED";
 const FAILED: &str = "FAILED";
 
+#[derive(Clone)]
 pub struct Sql {
     /// Queries that have not ended, or still have jobs running.
     live: BTreeMap<i64, Execution>,
@@ -35,7 +36,7 @@ pub struct Sql {
 type Types = BTreeMap<i64, String>;
 
 /// A Scala map with number keys, or a set if the values are `()`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Numbered<V> {
     /// In the order in which they were added.
     entries: Vec<(i32, V)>,
@@ -65,7 +66,7 @@ impl<V: Copy> Numbered<V> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Execution {
     /// Its jobs and stages are only set when it is written.
     data: SqlExecution,
@@ -106,7 +107,7 @@ impl Execution {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Stage {
     /// How many live queries have it.
     queries: usize,
@@ -115,6 +116,7 @@ struct Stage {
 }
 
 /// What the tasks of one stage attempt reported.
+#[derive(Clone)]
 struct StageMetrics {
     attempt: i32,
     tasks: usize,

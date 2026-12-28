@@ -9,6 +9,7 @@ use shs_format::container::{BlockKind, Writer};
 use shs_format::tasks::{TaskBlock, encode, merge};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[derive(Clone)]
 pub struct TaskRow {
     pub info: TaskInfo,
     pub error: Option<String>,
@@ -18,7 +19,7 @@ pub struct TaskRow {
     pub dropped: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Tasks {
     stages: HashMap<StageKey, StageTasks>,
     written: HashSet<StageKey>,
@@ -27,7 +28,7 @@ pub struct Tasks {
     count: u64,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct StageTasks {
     running: HashMap<i64, TaskInfo>,
     ended: Vec<TaskRow>,

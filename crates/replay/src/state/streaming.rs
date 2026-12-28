@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 /// Reports per message. The page shows the newest ones, so it needs few messages.
 const REPORTS: usize = 200;
 
+#[derive(Clone)]
 pub struct Streaming {
     /// By run ID. Each has the reports that are not written yet.
     queries: BTreeMap<String, (StreamingQuery, Vec<String>)>,

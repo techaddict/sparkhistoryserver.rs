@@ -42,12 +42,14 @@ use tasks::Tasks;
 /// Stage ID and attempt.
 type StageKey = (i32, i32);
 
+#[derive(Clone)]
 pub struct State {
-    writer: Writer,
     app: Option<App>,
     spark_version: String,
-    log_modified: i64,
+    /// `None` when the events come from the application itself.
+    log_modified: Option<i64>,
     log_completed: bool,
+    pub dropped_events: i64,
     environment: Option<Environment>,
     profiles: BTreeMap<i32, ResourceProfileInfo>,
     cpus_per_task: f64,
@@ -87,13 +89,22 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(writer: Writer, log: &EventLog, limits: Limits) -> Self {
+    pub fn new(log: &EventLog, limits: Limits) -> Self {
         Self {
-            writer,
+            log_modified: Some(log.modified),
+            log_completed: log.completed,
+            ..Self::live(limits)
+        }
+    }
+
+    /// For an application whose events come in while it runs.
+    pub fn live(limits: Limits) -> Self {
+        Self {
             app: None,
             spark_version: String::new(),
-            log_modified: log.modified,
-            log_completed: log.completed,
+            log_modified: None,
+            log_completed: true,
+            dropped_events: 0,
             environment: None,
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
@@ -133,7 +144,7 @@ impl State {
         }
     }
 
-    pub fn apply(&mut self, event: Event) -> Result<()> {
+    pub fn apply(&mut self, event: Event, writer: &mut Writer) -> Result<()> {
         match event {
             Event::TaskStart(e) => {
                 self.sql.task_started(&e);
@@ -141,8 +152,9 @@ impl State {
             }
             Event::TaskEnd(e) => {
                 self.sql.task_ended(&e);
-                self.task_end(*e)?;
+                self.task_end(*e, writer)?;
             }
+            Event::WriterEnd(e) => self.dropped_events = e.dropped,
             Event::LogStart(e) => self.spark_version = e.version,
             Event::AppStart(e) => self.app_start(e)?,
             Event::AppEnd(e) => self.app_end(e),
@@ -172,42 +184,46 @@ impl State {
             }
             Event::JobStart(mut e) => {
                 let stages = e.take_stages();
-                self.sql.job_started(&e, &stages, &mut self.writer)?;
+                self.sql.job_started(&e, &stages, writer)?;
                 if let Some(properties) = &e.properties {
                     let (tags, group) = (properties.tags.as_deref(), properties.group.as_deref());
                     self.connect.job_started(e.id, tags, group);
                     self.thrift.job_started(e.id, tags, group);
                 }
-                self.job_start(&e, stages)?;
+                self.job_start(&e, stages, writer)?;
             }
             Event::JobEnd(e) => {
-                self.sql.job_ended(&e, &mut self.writer)?;
-                self.job_end(&e)?;
+                self.sql.job_ended(&e, writer)?;
+                self.job_end(&e, writer)?;
             }
             Event::StageSubmitted(e) => {
                 self.sql.stage_submitted(&e.info);
                 self.stage_submitted(e);
             }
-            Event::StageCompleted(e) => self.stage_completed(e)?,
+            Event::StageCompleted(e) => self.stage_completed(e, writer)?,
             Event::SqlStart(e) => {
                 self.connect.query_started(e.id, &e.tags);
-                self.sql.started(*e, &mut self.writer)?;
+                self.sql.started(*e, writer)?;
             }
-            Event::SqlPlanUpdate(e) => self.sql.plan_changed(*e, &mut self.writer)?,
-            Event::SqlMetrics(e) => self.sql.metrics_added(e, &mut self.writer)?,
-            Event::SqlEnd(e) => self.sql.ended(e, &mut self.writer)?,
+            Event::SqlPlanUpdate(e) => self.sql.plan_changed(*e, writer)?,
+            Event::SqlMetrics(e) => self.sql.metrics_added(e, writer)?,
+            Event::SqlEnd(e) => self.sql.ended(e, writer)?,
             Event::DriverUpdates(e) => self.sql.driver_updates(e),
             Event::QueryStarted(e) => self.streaming.started(e),
-            Event::QueryProgress(e) => self.streaming.progress(e, &mut self.writer)?,
-            Event::QueryTerminated(e) => self.streaming.terminated(e, &mut self.writer)?,
+            Event::QueryProgress(e) => self.streaming.progress(e, writer)?,
+            Event::QueryTerminated(e) => self.streaming.terminated(e, writer)?,
             Event::Client(Server::Connect, step, e) => {
-                self.connect.apply(step, *e, &mut self.writer)?;
+                self.connect.apply(step, *e, writer)?;
             }
             Event::Client(Server::Thrift, step, e) => {
-                self.thrift.apply(step, *e, &mut self.writer)?;
+                self.thrift.apply(step, *e, writer)?;
             }
         }
         Ok(())
+    }
+
+    pub fn has_app(&self) -> bool {
+        self.app.is_some()
     }
 
     fn app_start(&mut self, e: AppStart) -> Result<()> {
@@ -482,11 +498,16 @@ impl State {
 
     // ---- Jobs, stages and tasks ----
 
-    fn job_start(&mut self, e: &JobStart, stages: Vec<StageInfo>) -> Result<()> {
+    fn job_start(
+        &mut self,
+        e: &JobStart,
+        stages: Vec<StageInfo>,
+        writer: &mut Writer,
+    ) -> Result<()> {
         self.jobs.insert(e.id, Job::new(e, &stages));
         self.running_jobs.insert(e.id);
         for info in stages {
-            self.graphs.add(&info, self.limits.root_rdds, &mut self.writer)?;
+            self.graphs.add(&info, self.limits.root_rdds, writer)?;
             self.stage(info).add_job(e.id);
         }
         Ok(())
@@ -547,7 +568,7 @@ impl State {
         }
     }
 
-    fn job_end(&mut self, e: &JobEnd) -> Result<()> {
+    fn job_end(&mut self, e: &JobEnd, writer: &mut Writer) -> Result<()> {
         let Some(job) = self.jobs.get_mut(&e.id).filter(|job| job.running) else { return Ok(()) };
         self.running_jobs.remove(&e.id);
         let mut skipped = Vec::new();
@@ -566,7 +587,7 @@ impl State {
         job.ended(e.result.result == "JobSucceeded", e.time);
         for key in skipped {
             self.stage_saved(key, true);
-            self.end_stage(key)?;
+            self.end_stage(key, writer)?;
         }
         if e.result.result == "JobSucceeded" {
             self.succeeded_jobs += 1;
@@ -596,7 +617,7 @@ impl State {
         self.pools.entry(pool).or_default().insert(id);
     }
 
-    fn stage_completed(&mut self, e: StageCompleted) -> Result<()> {
+    fn stage_completed(&mut self, e: StageCompleted, writer: &mut Writer) -> Result<()> {
         let key = (e.info.id, e.info.attempt);
         if let Some(stage) = self.stages.get_mut(&key) {
             stage.completed(e.info);
@@ -619,7 +640,7 @@ impl State {
             let over = stage.has_no_active_tasks();
             self.stage_saved(key, over);
             if over {
-                self.end_stage(key)?;
+                self.end_stage(key, writer)?;
             }
         }
         if !self.dead_executors.is_empty() {
@@ -647,7 +668,7 @@ impl State {
         self.limit_tasks(key);
     }
 
-    fn task_end(&mut self, e: TaskEnd) -> Result<()> {
+    fn task_end(&mut self, e: TaskEnd, writer: &mut Writer) -> Result<()> {
         let key = (e.stage, e.attempt);
         let counts = e.reason.counts();
         let killed_as = e.reason.killed_as();
@@ -690,7 +711,7 @@ impl State {
             self.executor_saved(&id, true);
         }
         match over {
-            true => self.end_stage(key),
+            true => self.end_stage(key, writer),
             false => Ok(()),
         }
     }
@@ -705,7 +726,7 @@ impl State {
     }
 
     /// Moves a stage to the ended ones and writes the parts that only its own page needs.
-    fn end_stage(&mut self, key: StageKey) -> Result<()> {
+    fn end_stage(&mut self, key: StageKey, writer: &mut Writer) -> Result<()> {
         let Some(stage) = self.stages.remove(&key) else { return Ok(()) };
         self.stage_order.remove(key);
         let (data, mut detail) = stage.finish();
@@ -715,7 +736,7 @@ impl State {
         // shows the new stage, with the executors of both. Dropping a stage removes its executors,
         // but not its speculation summary.
         let dropped = self.dropped_details.remove(&key);
-        if let Some(old) = self.writer.read(BlockKind::StageDetail, a, b)? {
+        if let Some(old) = writer.read(BlockKind::StageDetail, a, b)? {
             let mut old: StageDetail = unpack(&old)?;
             if dropped {
                 old.executors.clear();
@@ -724,32 +745,34 @@ impl State {
             old.speculation = detail.speculation.or(old.speculation);
             detail = old;
         }
-        self.writer.replace(BlockKind::StageDetail, a, b, &pack(&detail)?)?;
-        self.tasks.write(key, &mut self.writer)
+        writer.replace(BlockKind::StageDetail, a, b, &pack(&detail)?)?;
+        self.tasks.write(key, writer)
     }
 
     /// Writes what is left. Returns the number of tasks.
-    pub fn finish(mut self) -> Result<u64> {
+    pub fn finish(mut self, mut writer: Writer) -> Result<u64> {
         for key in self.stages.keys().copied().collect::<Vec<_>>() {
             if let Some(stage) = self.stages.get_mut(&key) {
                 stage.save_executors();
             }
             self.kept_stages.save(&key, None);
-            self.end_stage(key)?;
+            self.end_stage(key, &mut writer)?;
         }
-        let tasks = self.tasks.finish(&mut self.writer)?;
+        let tasks = self.tasks.finish(&mut writer)?;
 
         let mut app = self.app.context("the log has no application start")?;
         ensure!(!app.id.is_empty(), "the application has no ID");
         app.app_spark_version = self.spark_version;
-        app.log_modified = self.log_modified;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+        app.log_modified = self.log_modified.unwrap_or(now);
+        app.dropped_events = self.dropped_events;
         app.log_completed = self.log_completed;
         app.limits = self.limits.by_name();
         app.succeeded_jobs = self.succeeded_jobs;
         app.completed_stages = self.completed_stages;
         app.last_updated = match app.completed {
-            true => self.log_modified,
-            false => SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
+            true => app.log_modified,
+            false => now,
         };
 
         let mut jobs = Vec::new();
@@ -768,14 +791,14 @@ impl State {
         let mut whole_rdds = Shared::new(BlockKind::Rdd);
         for (id, rdd) in self.rdds {
             let rdd = rdd.info(id, &self.executors);
-            whole_rdds.add(id.into(), rdd.encode_to_vec(), &mut self.writer)?;
+            whole_rdds.add(id.into(), rdd.encode_to_vec(), &mut writer)?;
             rdds.rdds.push(RddStorageInfo {
                 data_distribution: Vec::new(),
                 partitions: Vec::new(),
                 ..rdd
             });
         }
-        whole_rdds.write(&mut self.writer)?;
+        whole_rdds.write(&mut writer)?;
         let mut executors = self.removed_executors;
         for (id, executor) in &mut executors {
             executor.dropped = !self.kept_executors.contains(id);
@@ -800,7 +823,6 @@ impl State {
         }
         let profiles = ResourceProfiles { profiles: self.profiles.into_values().collect() };
 
-        let mut writer = self.writer;
         self.sql.finish(&mut writer)?;
         self.streaming.finish(&mut writer)?;
         self.connect.finish(&mut writer)?;

@@ -74,6 +74,8 @@ message App {
   // With the dropped ones.
   int32 succeeded_jobs = 14;
   int32 completed_stages = 15;
+  // How many events Spark dropped before our plugin got them, because its queue was full.
+  int64 dropped_events = 19;
 }
 
 message Jobs {

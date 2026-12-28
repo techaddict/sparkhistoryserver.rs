@@ -32,14 +32,15 @@ pub struct Stats {
 }
 
 /// Whole lines from one log file.
-struct Chunk {
-    path: Arc<PathBuf>,
-    text: Vec<u8>,
+pub(crate) struct Chunk {
+    pub path: Arc<PathBuf>,
+    pub text: Vec<u8>,
 }
 
 /// A reader, the parsers and this thread each work ahead of the next, a few chunks at most.
 pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats> {
-    let mut state = State::new(Writer::create(out_dir)?, log, limits.clone());
+    let mut writer = Writer::create(out_dir)?;
+    let mut state = State::new(log, limits.clone());
     let mut stats = Stats::default();
     let threads = rayon::current_num_threads();
     let (send_chunk, chunks) = sync_channel::<Result<Chunk>>(threads);
@@ -68,7 +69,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
                         }
                     }
                 }
-                let batch = batch.into_par_iter().map(parse_chunk).collect();
+                let batch = batch.into_par_iter().map(|chunk| parse_chunk(&chunk)).collect();
                 if send_parsed.send(Ok(batch)).is_err() {
                     return;
                 }
@@ -92,7 +93,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
                 stats.bytes += chunk.bytes;
                 stats.events += chunk.events.len() as u64;
                 for event in chunk.events {
-                    state.apply(event)?;
+                    state.apply(event, &mut writer)?;
                 }
                 if let Some(problem) = chunk.problem {
                     let line = lines_before + chunk.lines + 1;
@@ -119,7 +120,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
     {
         state.listed_end(end);
     }
-    stats.tasks = state.finish().map_err(|error| match &stats.stopped {
+    stats.tasks = state.finish(writer).map_err(|error| match &stats.stopped {
         Some(stopped) => error.context(stopped.clone()),
         None => error,
     })?;
@@ -183,21 +184,21 @@ fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>
     }
 }
 
-struct Parsed {
+pub(crate) struct Parsed {
     path: Arc<PathBuf>,
     bytes: u64,
-    events: Vec<Event>,
+    pub events: Vec<Event>,
     /// All lines, or how many come before the problem.
     lines: usize,
-    problem: Option<Problem>,
+    pub problem: Option<Problem>,
 }
 
-struct Problem {
-    error: anyhow::Error,
-    kind: Kind,
+pub(crate) struct Problem {
+    pub error: anyhow::Error,
+    pub kind: Kind,
 }
 
-enum Kind {
+pub(crate) enum Kind {
     /// Not JSON.
     Broken,
     /// Not JSON, but nothing follows it in this chunk.
@@ -206,10 +207,10 @@ enum Kind {
     Unexpected,
 }
 
-fn parse_chunk(chunk: Chunk) -> Parsed {
+pub(crate) fn parse_chunk(chunk: &Chunk) -> Parsed {
     let bytes = chunk.text.len() as u64;
     let mut parsed =
-        Parsed { path: chunk.path, bytes, events: Vec::new(), lines: 0, problem: None };
+        Parsed { path: chunk.path.clone(), bytes, events: Vec::new(), lines: 0, problem: None };
     // Checked once here, so that the JSON parser needn't check each string.
     let (text, invalid) = match std::str::from_utf8(&chunk.text) {
         Ok(text) => (text, None),

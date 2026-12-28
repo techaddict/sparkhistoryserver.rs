@@ -4,7 +4,7 @@ use shs_format::proto::{GraphEdge, PlanMetric, PlanNode, SqlDetail};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Graph {
     /// Children of a cluster are in the cluster.
     pub nodes: Vec<PlanNode>,
@@ -38,7 +38,7 @@ impl Graph {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Builder<'a> {
     graph: Graph,
     next_id: i64,
@@ -50,6 +50,7 @@ struct Builder<'a> {
     reusable: HashMap<Same<'a>, i64>,
 }
 
+#[derive(Clone)]
 struct Same<'a> {
     plan: &'a PlanInfo,
     hash: u64,

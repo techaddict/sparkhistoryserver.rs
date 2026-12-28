@@ -2,6 +2,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 
+#[derive(Clone)]
 pub struct Kept<K> {
     /// The age by which an entry is dropped, or `None` while it may not be.
     entries: HashMap<K, Option<i64>>,

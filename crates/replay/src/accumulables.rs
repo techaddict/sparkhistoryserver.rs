@@ -5,7 +5,7 @@ use serde_json::value::RawValue;
 use shs_format::proto::AccumulableInfo;
 use std::borrow::Cow;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Accumulables {
     pub user: Vec<AccumulableInfo>,
     /// The new value of each, for the metrics of SQL queries. `None` when it is not a number.

@@ -13,6 +13,7 @@ pub fn add_delta(old: i64, delta: i64) -> i64 {
     (old + delta).max(0)
 }
 
+#[derive(Clone)]
 pub struct Executor {
     pub info: ExecutorSummary,
     pub host: Option<String>,

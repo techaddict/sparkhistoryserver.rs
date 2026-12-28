@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const STARTED: &str = "STARTED";
 
+#[derive(Clone)]
 pub struct ServerState {
     server: Server,
     /// Open and closed ones. Those of Connect have the user and the ID as their key.
@@ -31,11 +32,13 @@ pub struct ServerState {
     operation_limit: i32,
 }
 
+#[derive(Clone)]
 struct Session {
     data: ClientSession,
     open: bool,
 }
 
+#[derive(Clone)]
 struct Operation {
     data: ClientOperation,
     /// Empty once it is closed.

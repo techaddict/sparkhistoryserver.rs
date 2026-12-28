@@ -8,6 +8,7 @@ use shs_format::proto::{GraphEdge, RddCluster, RddGraph, RddNode};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The graphs of all stages.
+#[derive(Clone)]
 pub struct Graphs {
     /// The checksum of each stage's latest graph.
     checksums: HashMap<i32, u32>,

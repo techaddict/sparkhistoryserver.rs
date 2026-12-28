@@ -1,0 +1,13 @@
+[package]
+name = "shs-writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+shs-replay = { path = "../replay" }
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

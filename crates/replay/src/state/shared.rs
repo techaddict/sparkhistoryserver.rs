@@ -7,6 +7,7 @@ use shs_format::proto::SharedBlock;
 /// The size of a block before compression. Reading a message takes in all of its block.
 const BLOCK_BYTES: usize = 1 << 20;
 
+#[derive(Clone)]
 pub struct Shared {
     kind: BlockKind,
     /// Those not in the file yet.

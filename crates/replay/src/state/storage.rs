@@ -5,6 +5,7 @@ use crate::scala_order::{Table, hash_str};
 use shs_format::proto::{RddDataDistribution, RddPartitionInfo, RddStorageInfo};
 use std::collections::{BTreeMap, HashMap};
 
+#[derive(Clone)]
 pub struct Rdd {
     name: String,
     level: StorageLevel,
@@ -21,7 +22,7 @@ pub struct Rdd {
 }
 
 /// One executor's part of the RDD.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Share {
     memory: i64,
     disk: i64,
