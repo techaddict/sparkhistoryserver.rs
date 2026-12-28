@@ -61,7 +61,11 @@ fn size(mut bytes: &[u8], message: usize, deeper: u32) -> Result<u64> {
                 (0, false) => 4,
                 _ => 1,
             };
-            let entries = if field.packs { entries.max(part.len() as u64) } else { entries };
+            let entries = match field.packs {
+                // The last byte of a number is below 0x80.
+                true => entries.max(part.iter().filter(|byte| **byte < 0x80).count() as u64),
+                false => entries,
+            };
             total += entries * field.size as u64;
             seen |= bit;
         }

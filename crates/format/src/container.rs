@@ -46,6 +46,9 @@ const MOST_PACKED: u64 = 2 << 30;
 const MOST_INDEX: u64 = 1 << 30;
 /// `App` has little more than names, and a server keeps those of all applications.
 const MOST_APP: u64 = 16 << 20;
+/// For some fields of a message. A stage without tasks takes about 10 bytes, and there can be
+/// millions.
+const MOST_FIELDS: u64 = 128 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -462,10 +465,10 @@ impl Reader {
     pub fn fields<M: Known>(&self, kind: BlockKind, fields: &[u64]) -> Result<Option<M>> {
         self.unpacked(kind, 0, 0, |input, path| {
             let kept = keep_fields(input, fields)?;
-            let megabytes = MOST_APP >> 20;
+            let megabytes = MOST_FIELDS >> 20;
             let what = fields.iter().map(u64::to_string).collect::<Vec<_>>().join(" and ");
             ensure!(
-                kept.len() as u64 <= MOST_APP,
+                kept.len() as u64 <= MOST_FIELDS,
                 "fields {what} of the {kind:?} block of {path} would take over {megabytes} MB"
             );
             Ok(kept)
@@ -717,10 +720,10 @@ pub(crate) fn unpack_foreign<M: Known>(packed: &[u8]) -> Result<M> {
     decode(&unpacked, &mut (MOST_UNPACKED + MOST_IN_LISTS * len))
 }
 
-/// Copies these fields of a message, up to about `MOST_APP` bytes.
+/// Copies these fields of a message, up to about `MOST_FIELDS` bytes.
 fn keep_fields(input: &mut dyn BufRead, fields: &[u64]) -> Result<Vec<u8>> {
     let mut kept = Vec::new();
-    while !input.fill_buf()?.is_empty() && kept.len() as u64 <= MOST_APP {
+    while !input.fill_buf()?.is_empty() && kept.len() as u64 <= MOST_FIELDS {
         let start = kept.len();
         let key = copy_number(input, &mut kept)?;
         let len = match key & 7 {
@@ -732,7 +735,7 @@ fn keep_fields(input: &mut dyn BufRead, fields: &[u64]) -> Result<Vec<u8>> {
         };
         let mut rest = input.take(len);
         if fields.contains(&(key >> 3)) {
-            (&mut rest).take(MOST_APP + 1).read_to_end(&mut kept)?;
+            (&mut rest).take(MOST_FIELDS + 1).read_to_end(&mut kept)?;
         } else {
             kept.truncate(start);
             std::io::copy(&mut rest, &mut std::io::sink())?;

@@ -427,6 +427,30 @@ fn a_block_with_far_too_many_entries_is_an_error() {
     assert!(stages.stages.is_empty());
 }
 
+/// The limits on the memory must not hide what a real application has.
+#[test]
+fn many_numbers_and_dropped_stages_can_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    // Jobs that share many cached stages.
+    let ids: Vec<_> = (1_000_000..1_000_300).collect();
+    let job = JobData { stage_ids: ids.clone(), skipped_stages: ids, ..Default::default() };
+    let jobs = Jobs { jobs: vec![job; 30_000] };
+    writer.add(BlockKind::Jobs, 0, 0, &pack(&jobs).unwrap()).unwrap();
+    let dropped = (0..3_000_000).map(|stage_id| StageId { stage_id, attempt_id: 1 });
+    let stages = Stages { dropped_tasks: dropped.collect(), ..Default::default() };
+    writer.add(BlockKind::Stages, 0, 0, &pack(&stages).unwrap()).unwrap();
+    // These take a byte in the file, and four in memory.
+    let many = Jobs { jobs: vec![JobData { stage_ids: vec![1; 80 << 20], ..Default::default() }] };
+    writer.add(BlockKind::Rdds, 0, 0, &pack(&many).unwrap()).unwrap();
+    writer.finish().unwrap();
+    let reader = Reader::open(dir.path()).unwrap();
+    assert!(reader.message::<Jobs>(BlockKind::Jobs, 0, 0).unwrap().unwrap() == jobs);
+    assert!(reader.fields::<Stages>(BlockKind::Stages, &[2, 4]).unwrap().unwrap() == stages);
+    let error = format!("{:#}", reader.message::<Jobs>(BlockKind::Rdds, 0, 0).unwrap_err());
+    assert!(error.contains("its lists would take over"), "{error}");
+}
+
 /// As our plugin does it: new parts, a longer first part, and then the whole file.
 #[test]
 fn a_history_file_on_other_storage_can_be_read_while_it_grows() {

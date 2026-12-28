@@ -92,7 +92,10 @@ fn sizes(file: &FileDescriptorProto) -> String {
     let rust = |field: &FieldDescriptorProto| match field.r#type() {
         Type::Message => field.type_name().rsplit('.').next().unwrap_or_default().to_owned(),
         Type::String | Type::Bytes => "String".to_owned(),
-        _ => "u64".to_owned(),
+        Type::Bool => "bool".to_owned(),
+        Type::Int32 | Type::Sint32 | Type::Uint32 | Type::Fixed32 => "u32".to_owned(),
+        Type::Int64 | Type::Sint64 | Type::Uint64 | Type::Double => "u64".to_owned(),
+        other => panic!("the size of {other:?} is not known"),
     };
     let (mut table, mut known) = (String::new(), String::new());
     for (at, (name, message)) in messages.iter().enumerate() {
@@ -109,9 +112,11 @@ fn sizes(file: &FileDescriptorProto) -> String {
                 Some(entry) => {
                     (format!("({}, {})", rust(&entry.field[0]), rust(&entry.field[1])), false)
                 }
-                None => (rust(field), rust(field) == "u64"),
+                None => (rust(field), ["bool", "u32", "u64"].contains(&&*rust(field))),
             };
             let (repeated, map) = (field.label() == Label::Repeated, map.is_some());
+            let other = matches!(field.r#type(), Type::Fixed32 | Type::Double);
+            assert!(!(repeated && other), "src/sizes.rs only counts numbers of varying length");
             table += &format!(
                 "Field {{ number: {}, size: size_of::<{what}>(), repeated: {repeated}, map: {map}, \
                  packs: {packs}, nested: {nested:?} }}, ",
