@@ -524,6 +524,67 @@ fn logs_and_files_are_tried_again_when_the_storage_answers() {
     assert_eq!((library.len(), problems), (5, 1));
 }
 
+/// Thirty logs, of which the newest three can't be read, as when HDFS lost their blocks.
+fn logs_with_unreadable_ones(fake: &Fake, base: &Place) -> (Place, Place) {
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    let real = fake.dir.path().join("logs");
+    fs::create_dir(&real).unwrap();
+    for id in 10..40 {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(real.join(id.to_string()), start + END).unwrap();
+        let file = fs::OpenOptions::new().append(true).open(real.join(id.to_string())).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(id)).unwrap();
+    }
+    (logs, store)
+}
+
+const UNREADABLE: [&str; 3] = ["open /logs/37", "open /logs/38", "open /logs/39"];
+
+#[test]
+fn logs_that_can_not_be_read_hide_no_others() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = logs_with_unreadable_ones(&fake, &base);
+    fake.fail(|asked| UNREADABLE.contains(&asked).then(|| no_answer(asked)));
+    let mut problems = Vec::new();
+    let mut report = |text: &str| problems.push(text.to_owned());
+    let mut library = Library::open(&logs, &store, &Limits::default(), &mut report).unwrap();
+    assert_eq!(library.len(), 27);
+    for _ in 0..3 {
+        library.refresh(&mut report).unwrap();
+    }
+    // Each is named once.
+    problems.sort();
+    assert_eq!(problems.len(), 3, "{problems:?}");
+    for (problem, name) in problems.iter().zip(["37", "38", "39"]) {
+        assert!(problem.starts_with(&format!("{name} can't be read")), "{problems:?}");
+        assert!(problem.contains(&format!("no answer to open /logs/{name}")), "{problems:?}");
+    }
+    fake.fail(|_| None);
+    library.refresh(|text| panic!("{text}")).unwrap();
+    assert_eq!((library.len(), library.can_change()), (30, false));
+}
+
+/// Each look gives up after one that fails, as the storage seems to be away.
+#[test]
+fn logs_that_were_not_tried_come_before_those_that_failed() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = logs_with_unreadable_ones(&fake, &base);
+    fake.fail(|asked| {
+        (asked == "entry /logs" || UNREADABLE.contains(&asked)).then(|| no_answer(asked))
+    });
+    let mut problems = 0;
+    let mut library = Library::open(&logs, &store, &Limits::default(), |_| problems += 1).unwrap();
+    let opened = |fake: &Fake| {
+        let mut asked = fake.asked.lock().unwrap();
+        asked.drain(..).filter(|asked| asked.starts_with("open /logs/")).count()
+    };
+    assert_eq!((library.len(), problems, opened(&fake)), (0, 1, 1));
+    for _ in 0..8 {
+        library.refresh(|_| {}).unwrap();
+    }
+    assert_eq!(library.len(), 27);
+}
+
 /// Each would hold a thread for half a minute.
 #[test]
 fn not_all_files_are_tried_while_the_storage_is_away() {
@@ -541,22 +602,27 @@ fn not_all_files_are_tried_while_the_storage_is_away() {
     assert!(asked < 70, "{asked}");
 }
 
-/// The first job with the plugin makes it, on a disk and elsewhere.
+/// The plugin makes it only on S3, which has no folders.
 #[test]
 fn the_folder_of_the_plugin_can_come_later() {
     let dir = tempfile::tempdir().unwrap();
-    let (fake, base) = Fake::new();
-    for (plugin, real) in [
-        (Place::from(&dir.path().join("plugin")), dir.path().join("plugin")),
-        (base.join("plugin"), fake.dir.path().join("plugin")),
+    let ((fake, base), (s3, bucket)) = (Fake::new(), Fake::with_url("s3a://bucket"));
+    let create = "is not there. Create it";
+    for (plugin, real, expected) in [
+        (Place::from(&dir.path().join("plugin")), dir.path().join("plugin"), create),
+        (base.join("plugin"), fake.dir.path().join("plugin"), create),
+        (
+            bucket.join("plugin"),
+            s3.dir.path().join("plugin"),
+            "is not there yet. The first job with the plugin makes it",
+        ),
     ] {
         let mut library = library_of(&plugin);
         let mut problems = Vec::new();
         for _ in 0..2 {
             library.refresh(|text| problems.push(text.to_owned())).unwrap();
         }
-        let expected = format!("{plugin} is not there yet. The first job with the plugin makes it");
-        assert_eq!(problems, [expected]);
+        assert_eq!(problems, [format!("{plugin} {expected}")]);
         written(&real, "app", &[START, END], true);
         library.refresh(|text| panic!("{text}")).unwrap();
         assert_eq!(library.len(), 1);

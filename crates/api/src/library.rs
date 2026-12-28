@@ -18,18 +18,21 @@ use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// How many files are opened at once. On S3 and HDFS this is mostly waiting.
 const AT_ONCE: usize = 32;
 /// How many logs are converted for a refresh, when the storage was away before. The files of our
 /// Spark plugin wait meanwhile.
 const LOGS_AGAIN: usize = 8;
-/// After so many conversions in a row without an answer of the storage, the others wait too.
-const FAILED_CONVERSIONS: usize = 3;
+/// When conversions have waited this long for storage that gave no answer, the others wait for the
+/// next look. Some of its servers can hang while others answer.
+const MOST_WAITED: Duration = Duration::from_secs(60);
 /// For the files of logs only. What our Spark plugin wrote is the only copy.
 const ADVICE: &str = ". Delete this file and restart the server to convert the event log again";
 
@@ -76,6 +79,25 @@ struct Source {
     there: HashSet<OsString>,
 }
 
+impl Source {
+    /// Fails when the storage is away, and not only some of the files.
+    fn check(&self) -> Result<()> {
+        self.logs.entry()?;
+        self.store.entry()?;
+        Ok(())
+    }
+}
+
+/// A log for which the storage didn't answer.
+#[derive(Clone)]
+struct Later {
+    name: OsString,
+    /// Whether the last look tried it. If so, it may be one that can never be read.
+    tried: bool,
+    /// Whether it was named to the user.
+    told: bool,
+}
+
 /// What keeps us from the files, and whether the storage didn't answer.
 #[derive(Clone, PartialEq)]
 struct Problem {
@@ -91,8 +113,8 @@ pub struct Library {
     converted: BTreeMap<String, Application>,
     written: Option<Written>,
     source: Arc<Source>,
-    /// The names of logs for which the storage didn't answer.
-    later: Vec<OsString>,
+    /// Those that were not tried are first.
+    later: Vec<Later>,
     /// The one of the last look.
     problem: Option<Problem>,
     settings: Arc<Settings>,
@@ -127,7 +149,8 @@ impl Library {
             Some(path) => std::fs::canonicalize(path)?.display().to_string(),
             None => logs.to_string(),
         };
-        let names = there.iter().cloned().collect();
+        let new = |name: &OsString| Later { name: name.clone(), tried: false, told: false };
+        let names = there.iter().map(new).collect();
         let mut library = Self {
             apps: BTreeMap::new(),
             converted: BTreeMap::new(),
@@ -145,50 +168,61 @@ impl Library {
         Ok(library)
     }
 
-    /// Adds these logs to `converted`. The inner error is why some of them are in `later`.
-    fn load(&mut self, names: Vec<OsString>, report: &mut impl FnMut(&str)) -> Result<Result<()>> {
+    /// Adds these logs to `converted`. The inner error is why the storage seems to be away, and the
+    /// outer one why nothing was done.
+    fn load(&mut self, names: Vec<Later>, report: &mut impl FnMut(&str)) -> Result<Result<()>> {
         let source = self.source.clone();
         let Source { logs, store, limits, there } = &*source;
-        let mut away = Ok(());
-        let mut skip = |name: OsString, error: Error, report: &mut dyn FnMut(&str)| {
+        let stored = store.entry()?.map(|_| store.list()).transpose()?.unwrap_or_default();
+        let stored: HashSet<_> = stored.into_iter().map(|entry| entry.name).collect();
+        let mut failed = Vec::new();
+        let mut skip = |log: Later, error: Error, report: &mut dyn FnMut(&str)| {
             if is_away(&error) {
-                self.later.push(name);
-                if away.is_ok() {
-                    away = Err(error);
-                }
+                failed.push((log, error));
             } else {
-                report(&format!("skipped {}: {error:#}", name.to_string_lossy()));
+                report(&format!("skipped {}: {error:#}", log.name.to_string_lossy()));
             }
         };
         let mut found = Vec::new();
         let misses = Misses::new(AT_ONCE);
-        let logs = at_once(names, |name| misses.count(|| EventLog::find(logs.join(name))));
-        for (name, log) in logs {
+        let logs = at_once(names, |old| misses.count(|| EventLog::find(logs.join(&old.name))));
+        for (old, log) in logs {
             match log {
-                Ok(log) => found.push((Reverse(log.modified), name, log)),
-                Err(error) => skip(name, error, report),
+                Ok(log) => found.push((old, log)),
+                Err(error) => skip(old, error, report),
             }
         }
         // Spark starts with the newest log. When two have the same attempt, the last one stays, and
-        // the last one also gives the application its name.
-        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        let stored = store.entry()?.map(|_| store.list()).transpose()?.unwrap_or_default();
-        let stored: HashSet<_> = stored.into_iter().map(|entry| entry.name).collect();
+        // the last one also gives the application its name. Those that failed before must not keep us
+        // from the others.
+        found.sort_by(|(a, a_log), (b, b_log)| {
+            let modified = b_log.modified.cmp(&a_log.modified);
+            a.tried.cmp(&b.tried).then(modified).then_with(|| a.name.cmp(&b.name))
+        });
         let misses = Misses::new(AT_ONCE);
-        let found = at_once(found, |(_, name, log)| match stored.contains(name) {
-            true => misses.count(|| open_stored(log, &store.join(name))),
+        let found = at_once(found, |(old, log)| match stored.contains(&old.name) {
+            true => misses.count(|| open_stored(log, &store.join(&old.name))),
             false => Ok(None),
         });
-        let misses = Misses::new(FAILED_CONVERSIONS);
-        for ((_, name, log), app) in found {
+        let (mut away, mut waited) = (None, Duration::ZERO);
+        for ((old, log), app) in found {
             let opened = app.and_then(|app| match app {
                 Some(app) => Ok((app, None)),
-                None => misses.count(|| convert_one(&log, &store.join(&name), limits)),
+                None if away.is_some() || waited > MOST_WAITED => Err(not_tried()),
+                None => {
+                    let start = Instant::now();
+                    let converted = convert_one(&log, &store.join(&old.name), limits);
+                    if converted.as_ref().is_err_and(is_away) {
+                        waited += start.elapsed();
+                        away = source.check().err();
+                    }
+                    converted
+                }
             });
             match opened {
                 Ok((mut app, stopped)) => {
                     app.settings = self.settings.clone();
-                    let mut old = name.clone();
+                    let mut old = old.name;
                     old.push(IN_PROGRESS);
                     if stored.contains(&old) && !there.contains(&old) {
                         remove_old(&store.join(&old), &app);
@@ -198,10 +232,26 @@ impl Library {
                     }
                     add(&mut self.converted, Attempt { app: Arc::new(app), log: Some(log) });
                 }
-                Err(error) => skip(name, error, report),
+                Err(error) => skip(old, error, report),
             }
         }
-        Ok(away)
+        if away.is_none() && !failed.is_empty() {
+            away = source.check().err();
+        }
+        let others_work = away.is_none() && !self.converted.is_empty();
+        for (mut log, error) in failed {
+            log.tried = !error.is::<NotTried>();
+            if !log.tried || !others_work {
+                away.get_or_insert(error);
+            } else if !log.told {
+                let name = log.name.to_string_lossy();
+                report(&format!("{name} can't be read, and is tried again: {error:#}"));
+                log.told = true;
+            }
+            self.later.push(log);
+        }
+        self.later.sort_by_key(|log| log.tried);
+        Ok(away.map_or(Ok(()), Err))
     }
 
     /// Reports a problem, but not again when it is still there. While the storage is away, each try
@@ -250,12 +300,10 @@ impl Library {
     pub fn refresh(&mut self, mut report: impl FnMut(&str)) -> Result<()> {
         let mut problem = None;
         if !self.later.is_empty() {
-            let names: Vec<_> = self.later.drain(..self.later.len().min(LOGS_AGAIN)).collect();
-            let loaded = self.load(names.clone(), &mut report);
+            let logs: Vec<_> = self.later.drain(..self.later.len().min(LOGS_AGAIN)).collect();
+            let loaded = self.load(logs.clone(), &mut report);
             if loaded.is_err() {
-                // Nothing was loaded.
-                self.later.retain(|name| !names.contains(name));
-                self.later.extend(names);
+                self.later.splice(..0, logs);
             }
             problem = loaded.and_then(|loaded| loaded).err();
         }
@@ -281,11 +329,12 @@ impl Library {
             Ok(_) => false,
             Err(error) => is_not_found(error),
         };
-        ensure!(
-            !not_there,
-            "{} is not there yet. The first job with the plugin makes it",
-            written.dir
-        );
+        if not_there {
+            let dir = &written.dir;
+            // The plugin doesn't make the folder where it could be on the wrong disk.
+            ensure!(dir.to_string().starts_with("s3a://"), "{dir} is not there. Create it");
+            bail!("{dir} is not there yet. The first job with the plugin makes it");
+        }
         let folders = folders?;
         self.scanned = scanned;
         let mut left = std::mem::take(&mut written.found);
@@ -579,6 +628,20 @@ fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(&T) -> R + Sync) -> Ve
     done.into_iter().map(|(_, both)| both).collect()
 }
 
+/// What is in the error for a file that was left out, as the storage gave no answer for others.
+#[derive(Debug)]
+struct NotTried;
+
+impl fmt::Display for NotTried {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        write!(out, "the storage gave no answer for several files, so others wait")
+    }
+}
+
+fn not_tried() -> Error {
+    Error::from(std::io::Error::from(ErrorKind::TimedOut)).context(NotTried)
+}
+
 /// Counts tries in a row to which the storage gave no answer. Each can take half a minute, so after
 /// `most` of them the others fail at once.
 struct Misses {
@@ -593,7 +656,7 @@ impl Misses {
 
     fn count<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.missed.load(Ordering::Relaxed) >= self.most {
-            return Err(std::io::Error::new(ErrorKind::TimedOut, "no answer").into());
+            return Err(not_tried());
         }
         let result = work();
         if result.as_ref().is_err_and(is_away) {

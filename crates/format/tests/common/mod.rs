@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 /// Keeps its files in a folder, and notes what it was asked for.
 pub struct Fake {
+    url: &'static str,
     pub dir: tempfile::TempDir,
     pub asked: Mutex<Vec<String>>,
     before: Mutex<Option<Before>>,
@@ -19,9 +20,13 @@ type Fail = Box<dyn Fn(&str) -> Option<std::io::Error> + Send>;
 
 impl Fake {
     pub fn new() -> (Arc<Self>, Place) {
+        Self::with_url("fake://host")
+    }
+
+    pub fn with_url(url: &'static str) -> (Arc<Self>, Place) {
         let dir = tempfile::tempdir().unwrap();
-        let fake =
-            Self { dir, asked: Mutex::default(), before: Mutex::default(), fail: Mutex::default() };
+        let (asked, before, fail) = Default::default();
+        let fake = Self { url, dir, asked, before, fail };
         let fake = Arc::new(fake);
         (fake.clone(), Place::remote(fake, ""))
     }
@@ -54,7 +59,7 @@ impl Fake {
 
 impl Remote for Fake {
     fn url(&self) -> &str {
-        "fake://host"
+        self.url
     }
 
     fn entry(&self, path: &str) -> Result<Option<Entry>> {
