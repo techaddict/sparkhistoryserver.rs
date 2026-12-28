@@ -1,6 +1,7 @@
 //! The pages of Spark's history server. `Site::get` answers a request without any network, so
 //! tests can call it directly.
 mod app;
+mod charts;
 mod description;
 mod graph;
 mod layout;
@@ -10,6 +11,7 @@ mod reports;
 mod request;
 pub mod server;
 pub mod settings;
+mod state_metrics;
 mod table;
 pub mod text;
 mod timeline;
@@ -18,7 +20,8 @@ use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
 use maud::{Markup, html};
 use pages::{
-    environment, executors, home, job, jobs, query, sql, stage, stages, storage, streaming,
+    environment, executors, home, job, jobs, query, sql, stage, stages, statistics, storage,
+    streaming,
 };
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
@@ -162,6 +165,7 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
         (Tab::Executors, "") => Ok(executors::show(page)),
         (Tab::Sql, "execution") => query::show(page),
         (Tab::Sql, "") => Ok(sql::show(page)),
+        (Tab::Streaming, "statistics") => statistics::show(page),
         (Tab::Streaming, "") => streaming::show(page),
         _ => {
             let content = html! { p { "This server does not have this page yet." } };

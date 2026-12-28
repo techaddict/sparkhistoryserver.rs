@@ -4,6 +4,9 @@ mod common;
 use common::{check, get, site};
 use std::fs;
 
+const CUSTOM_METRICS: &str = "spark.sql.streaming.ui.enabledCustomMetricList \
+    stateOnCurrentVersionSizeBytes, loadedMapCacheHitCount,FORCESNAPSHOTCOUNT\n";
+
 #[test]
 fn pages_of_small_real_applications() {
     let (site, _store) = site("api/tests/live/logs", "");
@@ -11,6 +14,10 @@ fn pages_of_small_real_applications() {
         ("sql", "local-1798141814918/SQL/"),
         ("query", "local-1798141814918/SQL/execution/?id=3"),
         ("streaming", "local-1798142190548/StreamingQuery/"),
+        (
+            "statistics",
+            "local-1798142190548/StreamingQuery/statistics/?id=adca2117-8ed2-46af-9d29-8ded8fcad743",
+        ),
     ] {
         check(&site, name, &format!("/history/{page}"));
     }
@@ -18,11 +25,12 @@ fn pages_of_small_real_applications() {
 
 #[test]
 fn pages_of_an_application_with_odd_names_and_numbers() {
-    let (site, _store) = site("web/tests/pages/logs", "");
+    let (site, _store) = site("web/tests/pages/logs", CUSTOM_METRICS);
     for (name, page) in [
         ("odd-query", "SQL/execution/?id=3"),
         ("odd-query-with-parent", "SQL/execution/?id=12"),
         ("odd-streaming", "StreamingQuery/?completed.sort=Avg+Input+%2Fsec&completed.pageSize=3"),
+        ("odd-statistics", "StreamingQuery/statistics/?id=13f38870-4fec-0f40-9efa-c2922f65ab4e"),
     ] {
         check(&site, name, &format!("/history/app-odd/{page}"));
     }
@@ -40,11 +48,25 @@ fn a_setting_shows_queries_below_the_one_that_started_them() {
 }
 
 #[test]
+fn a_setting_limits_the_reports_of_a_streaming_query() {
+    let address =
+        "/history/app-odd/StreamingQuery/statistics/?id=13f38870-4fec-0f40-9efa-c2922f65ab4e";
+    let batches = |properties: &str| {
+        let (site, _store) = site("web/tests/pages/logs", properties);
+        get(&site, address).matches("formattedTimeTipStrings[").count()
+    };
+    assert_eq!(batches(""), 12);
+    assert_eq!(batches("spark.sql.streaming.ui.retainedProgressUpdates 5"), 5);
+}
+
+#[test]
 fn wrong_parameters_get_sparks_answers() {
     let (site, _store) = site("web/tests/pages/logs", "");
     for (page, answer) in [
         ("SQL/execution/", "400 requirement failed: Missing execution id parameter"),
         ("SQL/execution/?id=x", "400 For input string: \"x\""),
+        ("StreamingQuery/statistics/", "400 requirement failed: Missing id parameter"),
+        ("StreamingQuery/statistics/?id=x", "400 Failed to find streaming query x"),
     ] {
         assert_eq!(get(&site, &format!("/history/app-odd/{page}")), answer, "{page}");
     }
@@ -60,7 +82,11 @@ fn wrong_parameters_get_sparks_answers() {
 #[test]
 fn every_script_and_style_that_these_pages_name_is_there() {
     let (site, _store) = site("web/tests/pages/logs", "");
-    for page in ["SQL/", "SQL/execution/?id=3"] {
+    for page in [
+        "SQL/",
+        "SQL/execution/?id=3",
+        "StreamingQuery/statistics/?id=13f38870-4fec-0f40-9efa-c2922f65ab4e",
+    ] {
         let page = get(&site, &format!("/history/app-odd/{page}"));
         for link in page.split('"').filter(|text| text.starts_with("/static/")) {
             assert!(!get(&site, link).starts_with("404"), "{link}");
@@ -75,7 +101,7 @@ fn runs(page: &str) -> Vec<&str> {
 }
 
 #[test]
-fn queries_of_the_same_time_come_by_their_keys() {
+fn queries_and_reports_of_the_same_time_come_by_their_keys() {
     let folder = tempfile::tempdir().unwrap();
     let logs = folder.path().join("logs");
     fs::create_dir(&logs).unwrap();
@@ -104,4 +130,8 @@ fn queries_of_the_same_time_come_by_their_keys() {
     // Those without a report have no rate, which comes after all numbers.
     assert_eq!(runs(&list("Avg+Input+%2Fsec")), ["r1", "r4", "r2", "r3"]);
     assert_eq!(runs(&list("Avg+Input+%2Fsec&completed.desc=true")), ["r2", "r3", "r1", "r4"]);
+    let page = get(&site, "/history/a/StreamingQuery/statistics/?id=r1");
+    let [tenth, ninth] = ["'batch 10 (", "'batch 9 ("].map(|batch| page.find(batch).unwrap());
+    assert!(tenth < ninth);
+    assert!(page.contains("Infinity") && !page.contains("inf.0"), "{page}");
 }

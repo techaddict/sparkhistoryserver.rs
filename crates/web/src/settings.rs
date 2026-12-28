@@ -14,8 +14,10 @@ pub struct Settings {
     pub timeline_executors: i32,
     /// Whether the table of SQL queries puts those that another query started below that one.
     pub group_queries: bool,
-    /// How many reports of a streaming query count.
+    /// How many reports the page of a streaming query shows.
     pub streaming_reports: i32,
+    /// More charts for that page, by the names of the metrics in small letters.
+    pub streaming_metrics: Vec<String>,
     /// The path under which a proxy shows this server, whatever a request says.
     pub proxy_base: Option<String>,
 }
@@ -32,6 +34,7 @@ impl Default for Settings {
             timeline_executors: 250,
             group_queries: true,
             streaming_reports: 100,
+            streaming_metrics: Vec::new(),
             proxy_base: None,
         }
     }
@@ -61,6 +64,10 @@ impl Settings {
                 "spark.sql.streaming.ui.retainedProgressUpdates",
                 default.streaming_reports,
             )?,
+            streaming_metrics: properties
+                .text("spark.sql.streaming.ui.enabledCustomMetricList")
+                .map(|names| names.split(',').map(|name| name.trim().to_lowercase()).collect())
+                .unwrap_or_default(),
             proxy_base: properties.text("spark.ui.proxyBase").map(str::to_owned),
         })
     }
@@ -83,8 +90,10 @@ mod tests {
         let odd = Settings::from_properties(odd).unwrap();
         assert_eq!((odd.timeline, odd.timeline_tasks, odd.max_applications), (true, -1, -1));
         let queries = "spark.ui.groupSQLSubExecutionEnabled false\n\
-                       spark.sql.streaming.ui.retainedProgressUpdates 5\n";
+                       spark.sql.streaming.ui.retainedProgressUpdates 5\n\
+                       spark.sql.streaming.ui.enabledCustomMetricList oneCount, Two\n";
         let queries = Settings::from_properties(queries).unwrap();
         assert_eq!((queries.group_queries, queries.streaming_reports), (false, 5));
+        assert_eq!(queries.streaming_metrics, ["onecount", "two"]);
     }
 }

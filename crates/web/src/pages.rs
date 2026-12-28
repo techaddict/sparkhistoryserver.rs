@@ -9,5 +9,6 @@ pub mod sql;
 pub mod stage;
 pub mod stage_table;
 pub mod stages;
+pub mod statistics;
 pub mod storage;
 pub mod streaming;

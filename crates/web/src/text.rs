@@ -84,6 +84,12 @@ pub fn java_order(a: &str, b: &str) -> Ordering {
 
 /// Java's `Double.toString`.
 pub fn double(value: f64) -> String {
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    if value.is_nan() {
+        return "NaN".into();
+    }
     if value != 0.0 && !(1e-3..1e7).contains(&value.abs()) {
         let text = format!("{value:E}");
         let (digits, exponent) = text.split_once('E').unwrap_or((&text, "0"));
@@ -157,6 +163,13 @@ impl Clock {
         format!("{sign}{year:04}{}", time.strftime("/%m/%d %H:%M:%S"))
     }
 
+    /// `16:43:07.191`.
+    pub fn time(&self, ms: i64) -> String {
+        let date = self.date(ms);
+        let (_, time) = date.split_once(' ').unwrap_or_default();
+        format!("{time}.{:03}", ms.rem_euclid(1000))
+    }
+
     /// Minutes ahead of UTC now.
     pub fn offset(&self) -> i32 {
         self.0.to_offset(Timestamp::now()).seconds() / 60
@@ -192,6 +205,9 @@ mod tests {
             (-12.5, "-12.5"),
             (-1.5e-5, "-1.5E-5"),
             (-1e7, "-1.0E7"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (-f64::NAN, "NaN"),
         ] {
             assert_eq!(double(value), text);
         }
