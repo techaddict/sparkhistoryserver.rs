@@ -38,6 +38,8 @@ fn pages_of_an_application_with_failures() {
         ("job-with-skipped-stage", "jobs/job/?id=4"),
         ("stages", "stages/"),
         ("stage-with-failures", "stages/stage/?id=8&attempt=0&task.eventTimelinePageSize=5"),
+        ("storage", "storage/"),
+        ("rdd", "storage/rdd/?id=1&block.sort=Block+Name&block.desc=true"),
         ("executors", "executors/"),
         ("environment", "environment/"),
     ] {

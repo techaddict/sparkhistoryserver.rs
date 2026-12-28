@@ -7,3 +7,4 @@ pub mod jobs;
 pub mod stage;
 pub mod stage_table;
 pub mod stages;
+pub mod storage;

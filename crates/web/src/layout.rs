@@ -317,3 +317,28 @@ pub fn details(class: &str, content: Markup) -> Markup {
         ." collapsed".(class) { (content) }
     }
 }
+
+pub struct Header<'a> {
+    pub name: &'a str,
+    pub tooltip: Option<&'a str>,
+}
+
+/// A table that the browser sorts, or nobody.
+pub fn listing_table(id: &str, sortable: bool, headers: &[Header], rows: Markup) -> Markup {
+    html! {
+        .table-responsive {
+            table #(id)."table table-bordered table-hover table-sm table-striped"
+                .sortable[sortable] {
+                thead { @for header in headers {
+                    th width="" class="" {
+                        @match header.tooltip {
+                            Some(tooltip) => (tooltip_span(html! { (header.name) }, tooltip)),
+                            None => (header.name),
+                        }
+                    }
+                } }
+                tbody { (rows) }
+            }
+        }
+    }
+}

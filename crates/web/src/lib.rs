@@ -15,7 +15,7 @@ mod timeline;
 use app::{AppPage, Tab, app_path};
 use include_dir::{Dir, include_dir};
 use maud::{Markup, html};
-use pages::{environment, executors, home, job, jobs, stage, stages};
+use pages::{environment, executors, home, job, jobs, stage, stages, storage};
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
 pub use request::{Site, Visit};
@@ -147,6 +147,8 @@ fn show(page: &AppPage, tab: Tab, name: &str) -> Result<Markup> {
             }))
         }
         (Tab::Stages, "") => stages::show(page),
+        (Tab::Storage, "rdd") => storage::rdd(page),
+        (Tab::Storage, "") => storage::show(page),
         (Tab::Environment, "") => Ok(environment::show(page)),
         (Tab::Executors, "") => Ok(executors::show(page)),
         _ => {
