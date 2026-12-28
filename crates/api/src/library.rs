@@ -7,7 +7,7 @@ use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
 use crate::settings::Settings;
 use anyhow::{Context, Result};
 use serde::Serialize;
-use shs_format::container::FILE_NAME;
+use shs_format::container::{FILE_NAME, INDEX_NAME};
 use shs_format::json::date;
 use shs_format::proto::App;
 use shs_replay::convert::convert;
@@ -15,24 +15,55 @@ use shs_replay::limits::Limits;
 use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Application {
     name: String,
     /// The newest is first.
     attempts: Vec<Attempt>,
 }
 
+#[derive(Clone)]
 struct Attempt {
-    app: OpenApp,
-    log: EventLog,
+    app: Arc<OpenApp>,
+    /// `None` when our Spark plugin wrote the history file.
+    log: Option<EventLog>,
 }
 
+/// The folder in which our Spark plugin writes, with a folder for each application attempt.
+#[derive(Clone)]
+struct Written {
+    dir: PathBuf,
+    /// By the name of the folder.
+    found: BTreeMap<OsString, Found>,
+}
+
+#[derive(Clone, Default)]
+struct Found {
+    version: Option<Version>,
+    /// The last one that could be read.
+    app: Option<Arc<OpenApp>>,
+    /// Why it could not be read the last time.
+    problem: Option<String>,
+}
+
+/// Which file a folder has, with its size and when it last changed.
+#[derive(Clone, PartialEq)]
+struct Version(&'static str, u64, SystemTime);
+
+#[derive(Clone)]
 pub struct Library {
     /// By application ID.
     apps: BTreeMap<String, Application>,
+    /// The part of `apps` that comes from event logs.
+    converted: BTreeMap<String, Application>,
+    written: Option<Written>,
+    settings: Arc<Settings>,
     /// The folder of the event logs.
     pub log_dir: String,
     /// When the folder was last looked through.
@@ -81,31 +112,96 @@ impl Library {
                     if let Some(stopped) = stopped {
                         report(&format!("the rest was not read: {stopped}"));
                     }
-                    let entry = apps.entry(app.info.id.clone()).or_default();
-                    entry.name = app.info.name.clone();
-                    entry.attempts.retain(|other| other.app.info.attempt_id != app.info.attempt_id);
-                    entry.attempts.push(Attempt { app, log });
-                    entry.attempts.sort_by_key(|attempt| Reverse(attempt.app.info.start_time));
+                    add(&mut apps, Attempt { app: Arc::new(app), log: Some(log) });
                 }
                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
             }
         }
         let log_dir = std::fs::canonicalize(logs)?.display().to_string();
-        Ok(Self { apps, log_dir, scanned })
+        let settings = Arc::default();
+        Ok(Self { converted: apps.clone(), apps, written: None, settings, log_dir, scanned })
     }
 
     /// Without this, the settings are Spark's defaults.
     pub fn with_settings(mut self, settings: Settings) -> Self {
-        let settings = Arc::new(settings);
-        for attempt in self.apps.values_mut().flat_map(|app| &mut app.attempts) {
-            attempt.app.settings = settings.clone();
+        self.settings = Arc::new(settings);
+        self.apps.clear(); // so that `converted` has the only references
+        for attempt in self.converted.values_mut().flat_map(|app| &mut app.attempts) {
+            if let Some(app) = Arc::get_mut(&mut attempt.app) {
+                app.settings = self.settings.clone();
+            }
         }
+        self.apps = self.converted.clone();
         self
+    }
+
+    /// Also shows what our Spark plugin writes in `dir`, from the next `refresh` on.
+    pub fn with_written(mut self, dir: &Path) -> Self {
+        self.written = Some(Written { dir: dir.to_owned(), found: BTreeMap::new() });
+        self
+    }
+
+    /// Looks for new and changed files of our Spark plugin. For one that can't be read, `report` is
+    /// told why, but not again when the next try fails in the same way.
+    pub fn refresh(&mut self, mut report: impl FnMut(&str)) -> Result<()> {
+        let Some(written) = &mut self.written else { return Ok(()) };
+        self.scanned = crate::now();
+        let context = || format!("open {}", written.dir.display());
+        let mut found = BTreeMap::new();
+        for entry in std::fs::read_dir(&written.dir).with_context(context)? {
+            let name = entry?.file_name();
+            let dir = written.dir.join(&name);
+            let version = version(&dir);
+            if matches!(version, Ok(None)) {
+                continue; // another file, or an application that has not started yet
+            }
+            let old = written.found.remove(&name).unwrap_or_default();
+            // After an error it is tried again, as the storage can have been away.
+            if old.problem.is_none() && version.as_ref().is_ok_and(|new| *new == old.version) {
+                found.insert(name, old);
+                continue;
+            }
+            let opened = version.and_then(|version| Ok((version, OpenApp::open(&dir)?)));
+            let new = match opened {
+                Ok((version, mut app)) => {
+                    app.settings = self.settings.clone();
+                    if app.info.completed && app.info.dropped_events > 0 {
+                        let (id, dropped) = (&app.info.id, app.info.dropped_events);
+                        report(&format!("{id} lacks {dropped} events that Spark dropped"));
+                    }
+                    Found { version, app: Some(Arc::new(app)), problem: None }
+                }
+                Err(error) => {
+                    let problem = Some(format!("skipped {}: {error:#}", name.to_string_lossy()));
+                    if let Some(problem) = problem.as_ref().filter(|_| problem != old.problem) {
+                        report(problem);
+                    }
+                    Found { problem, ..old }
+                }
+            };
+            found.insert(name, new);
+        }
+        written.found = found;
+
+        self.apps = self.converted.clone();
+        for app in written.found.values().filter_map(|found| found.app.as_ref()) {
+            let mut log = None;
+            if let Some(other) = self.apps.get(&app.info.id).and_then(|known| {
+                known.attempts.iter().find(|other| other.app.info.attempt_id == app.info.attempt_id)
+            }) {
+                if other.app.info.completed && !app.info.completed {
+                    continue;
+                }
+                log = other.log.clone();
+            }
+            add(&mut self.apps, Attempt { app: app.clone(), log });
+        }
+        Ok(())
     }
 
     /// Spark finds an attempt only by its exact ID, and one without an ID only without one.
     pub fn attempt(&self, id: &str, attempt: Option<&str>) -> Option<&OpenApp> {
-        let mut attempts = self.apps.get(id)?.attempts.iter().map(|attempt| &attempt.app);
+        let mut attempts = self.apps.get(id)?.attempts.iter().map(|attempt| &*attempt.app);
         attempts.find(|app| app.attempt() == attempt)
     }
 
@@ -176,9 +272,9 @@ impl Library {
         let suffix = attempt.map(|attempt| format!("-{attempt}")).unwrap_or_default();
         let download = Download {
             file_name: format!("eventLogs-{id}{suffix}.zip"),
-            logs: wanted.map(|attempt| attempt.log.clone()).collect(),
+            logs: wanted.filter_map(|attempt| attempt.log.clone()).collect(),
         };
-        if download.check().is_err() {
+        if download.logs.is_empty() || download.check().is_err() {
             return Err(not_found(format!("Event logs are not available for app: {id}.")));
         }
         Ok(Response {
@@ -219,6 +315,31 @@ impl Library {
             last_updated_epoch: app.last_updated,
         }
     }
+}
+
+/// Adds an attempt, or puts it in place of the one with the same ID.
+fn add(apps: &mut BTreeMap<String, Application>, attempt: Attempt) {
+    let info = &attempt.app.info;
+    let entry = apps.entry(info.id.clone()).or_default();
+    entry.name = info.name.clone();
+    entry.attempts.retain(|other| other.app.info.attempt_id != info.attempt_id);
+    entry.attempts.push(attempt);
+    entry.attempts.sort_by_key(|attempt| Reverse(attempt.app.info.start_time));
+}
+
+/// `None` when there is no history file.
+fn version(dir: &Path) -> Result<Option<Version>> {
+    // The first one again, for an application that ends between the two looks.
+    for name in [FILE_NAME, INDEX_NAME, FILE_NAME] {
+        let path = dir.join(name);
+        match std::fs::metadata(&path) {
+            Ok(meta) => return Ok(Some(Version(name, meta.len(), meta.modified()?))),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+        }
+    }
+    Ok(None)
 }
 
 /// Also returns why the conversion stopped early, if it did.

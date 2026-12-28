@@ -28,6 +28,7 @@ pub fn bad(message: impl Into<String>) -> Problem {
 }
 
 /// The parts of the server that every page can use.
+#[derive(Clone)]
 pub struct Site {
     pub library: Library,
     pub settings: Settings,

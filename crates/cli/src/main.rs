@@ -8,11 +8,16 @@ use shs_format::tasks::TaskBlock;
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
+use shs_replay::properties::Properties;
 use shs_web::Site;
+use shs_web::server::{Current, serve};
 use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// How often Spark's history server looks for new logs too.
+const REFRESH: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage:
   shs convert <event log> <output folder>
@@ -24,6 +29,7 @@ pages, such as spark.ui.retainedJobs.";
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut written = None;
     let (mut limits, mut settings) =
         (Limits::default(), (ApiSettings::default(), WebSettings::default()));
     if let ["--properties-file", file, ..] = args[..] {
@@ -31,13 +37,18 @@ fn main() -> Result<()> {
         let text = String::from_utf8_lossy(&text);
         limits = Limits::from_properties(&text)?;
         settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
+        written = Properties::parse(&text)?.text("spark.fasthistory.dir").map(str::to_owned);
         args.drain(..2);
     }
     match args[..] {
         ["convert", log, out] => run_convert(Path::new(log), Path::new(out), &limits),
         ["bench", dir] => run_bench(Path::new(dir)),
-        ["serve", logs, store] => run_serve(logs, store, "127.0.0.1:18080", &limits, settings),
-        ["serve", logs, store, address] => run_serve(logs, store, address, &limits, settings),
+        ["serve", logs, store] => {
+            run_serve(logs, store, "127.0.0.1:18080", &limits, settings, written.as_deref())
+        }
+        ["serve", logs, store, address] => {
+            run_serve(logs, store, address, &limits, settings, written.as_deref())
+        }
         _ => bail!("{USAGE}"),
     }
 }
@@ -91,19 +102,51 @@ fn run_serve(
     address: &str,
     limits: &Limits,
     (api, mut web): (ApiSettings, WebSettings),
+    written: Option<&str>,
 ) -> Result<()> {
     // Spark also takes this from the environment, where YARN puts it.
     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
     let start = Instant::now();
-    let library =
+    let mut library =
         Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?
             .with_settings(api);
+    if let Some(dir) = written {
+        library = library.with_written(Path::new(dir));
+        library.refresh(|problem| eprintln!("{problem}"))?;
+    }
     let seconds = start.elapsed().as_secs_f64();
     println!("{} applications ready in {seconds:.1} s", library.len());
+    let site = Current::new(Site { library, settings: web, clock: Clock::system() });
+    if written.is_some() {
+        let site = site.clone();
+        std::thread::spawn(move || refresh(&site));
+    }
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await?;
         println!("listening on http://{}", listener.local_addr()?);
-        shs_web::server::serve(listener, Site { library, settings: web, clock: Clock::system() })
-            .await
+        serve(listener, site).await
     })
+}
+
+/// Shows what our Spark plugin writes, also while the applications run.
+fn refresh(site: &Current) {
+    let mut last = String::new();
+    loop {
+        std::thread::sleep(REFRESH);
+        let mut next = Site::clone(&site.get());
+        match next.library.refresh(|problem| eprintln!("{problem}")) {
+            Ok(()) => {
+                last.clear();
+                site.set(next);
+            }
+            // The storage can be away for a while, so this says it once.
+            Err(error) => {
+                let error = format!("{error:#}");
+                if error != last {
+                    eprintln!("{error}");
+                    last = error;
+                }
+            }
+        }
+    }
 }

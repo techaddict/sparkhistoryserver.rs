@@ -17,7 +17,7 @@ fn serve(site: Site) -> SocketAddr {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             send.send(listener.local_addr().unwrap()).unwrap();
-            shs_web::server::serve(listener, site).await
+            shs_web::server::serve(listener, shs_web::server::Current::new(site)).await
         })
     });
     receive.recv().unwrap()

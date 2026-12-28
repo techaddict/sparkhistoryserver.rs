@@ -131,6 +131,7 @@ pub fn long_duration(ms: i64) -> String {
 }
 
 /// Dates in the time zone of this server, as in Spark.
+#[derive(Clone)]
 pub struct Clock(TimeZone);
 
 impl Clock {

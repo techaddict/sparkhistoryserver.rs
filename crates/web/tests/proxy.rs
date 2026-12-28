@@ -12,7 +12,7 @@ fn style(properties: &str) -> String {
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            shs_web::server::serve(listener, site).await
+            shs_web::server::serve(listener, shs_web::server::Current::new(site)).await
         })
     });
     let mut stream = std::net::TcpStream::connect(address).unwrap();

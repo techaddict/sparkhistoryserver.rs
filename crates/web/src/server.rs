@@ -14,7 +14,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use shs_api::response::Response;
 use std::io::{ErrorKind, IoSlice};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -44,12 +44,30 @@ const PATIENCE: Patience =
 /// The longest address. In Spark's web server it is the limit for all of a request's head.
 const MAX_ADDRESS: usize = 8192;
 
+/// The site that new requests get. Those that have started keep theirs.
+#[derive(Clone)]
+pub struct Current(Arc<RwLock<Arc<Site>>>);
+
+impl Current {
+    pub fn new(site: Site) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(site))))
+    }
+
+    pub fn get(&self) -> Arc<Site> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub fn set(&self, site: Site) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(site);
+    }
+}
+
 /// Serves until the process ends.
-pub async fn serve(listener: TcpListener, site: Site) -> Result<()> {
+pub async fn serve(listener: TcpListener, site: Current) -> Result<()> {
     let router = Router::new()
         .fallback(axum::routing::get(answer).fallback(other_method))
         .layer(CompressionLayer::new())
-        .with_state(Arc::new(site));
+        .with_state(site);
     serve_router(listener, router, PATIENCE).await
 }
 
@@ -131,7 +149,8 @@ impl AsyncWrite for Client {
     }
 }
 
-async fn answer(State(site): State<Arc<Site>>, uri: Uri, headers: HeaderMap) -> HttpResponse {
+async fn answer(State(site): State<Current>, uri: Uri, headers: HeaderMap) -> HttpResponse {
+    let site = site.get();
     // Knox, a proxy for Hadoop clusters, sends its own path along.
     let root = headers.get("X-Forwarded-Context").and_then(|root| root.to_str().ok());
     let mut visit = Visit::new(root.unwrap_or_default());
