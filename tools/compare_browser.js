@@ -72,12 +72,13 @@ async function visit(browser, origin, path) {
   page.on("console", (message) => message.type() === "error" && problems.push(clean(message.text(), origin)));
   page.on("pageerror", (error) => problems.push(clean(String(error), origin)));
   const steps = [];
+  let failed;
   const record = async (name, withPicture = true) => {
-    // Tables wait before they search, and timelines draw in steps.
+    // Tables wait before they search, and timelines draw in steps. A folded one does not draw.
     for (let [before, now] = [null, ""]; before !== now; ) {
       await page.waitForTimeout(60);
       await page.waitForLoadState("networkidle");
-      await page.waitForFunction(() => ![...document.querySelectorAll(".vis-timeline")].some((one) => one.style.visibility === "hidden"));
+      await page.waitForFunction(() => ![...document.querySelectorAll(".vis-timeline")].some((one) => one.offsetParent && one.style.visibility === "hidden"));
       [before, now] = [now, await page.evaluate(shown)];
     }
     // The server's clock is on the list of applications.
@@ -122,10 +123,10 @@ async function visit(browser, origin, path) {
       }
     }
   } catch (error) {
-    problems.push(String(error).split("\n")[0].replaceAll(origin, ""));
+    failed = String(error).split("\n")[0].replaceAll(origin, "");
   }
   await context.close();
-  return { steps, problems };
+  return { steps, problems, failed };
 }
 
 /** Whether two pictures look the same. The edges of shapes can have slightly other shades. */
@@ -143,6 +144,7 @@ async function alike(canvas, pictures) {
 }
 
 async function difference(canvas, path, theirs, our) {
+  if (theirs.failed || our.failed) return `could not be used: ${theirs.failed}  /  ${our.failed}`;
   if (JSON.stringify(theirs.problems.sort()) !== JSON.stringify(our.problems.sort())) {
     return `errors: ${theirs.problems.slice(0, 3)}  /  ${our.problems.slice(0, 3)}`;
   }
