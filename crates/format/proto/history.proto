@@ -38,6 +38,11 @@ message ColumnMeta {
 message TaskHeader {
   uint32 rows = 1;
   repeated ColumnMeta columns = 2;
+  // A large stage of an application that wrote its own file has more tasks in this many other blocks,
+  // and how many tasks. The parts lack the column for dropped tasks. It is here for all tasks, with
+  // those of the parts first.
+  uint32 parts = 3;
+  uint32 part_rows = 4;
 }
 
 message Dictionary {

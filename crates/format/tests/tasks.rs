@@ -1,4 +1,6 @@
-use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode, merge};
+use shs_format::columns::{DROPPED, HOST, TASK_ID};
+use shs_format::container::{BlockKind, Writer, task_part};
+use shs_format::tasks::{Column, StrBuilder, TaskBlock, encode, encode_last, merge};
 
 #[test]
 fn columns_round_trip_at_every_width() {
@@ -76,4 +78,45 @@ fn merging_uneven_or_missing_columns_is_an_error() {
     assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5])], 1, None).is_err());
     assert!(merge(&old, vec![ints(1, &[3, 2]), ints(2, &[5, 6, 7])], 1, None).is_err());
     assert!(merge(&old, vec![ints(1, &[3, 2])], 1, None).is_err());
+}
+
+#[test]
+fn the_tasks_of_all_parts_are_read_as_one_block() {
+    let columns = |ids: &[i64], dropped: Option<&[i64]>| {
+        let mut hosts = StrBuilder::default();
+        ids.iter().for_each(|id| hosts.push(&format!("host {}", id % 3)));
+        let mut columns = vec![(TASK_ID, Column::Int(ids.to_vec())), (HOST, hosts.finish())];
+        columns.extend(dropped.map(|dropped| (DROPPED, Column::Int(dropped.to_vec()))));
+        columns
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(dir.path()).unwrap();
+    for (part, ids) in [[0, 5], [3, 1]].iter().enumerate() {
+        let part = task_part(1, part as u32);
+        let block = encode(2, &columns(ids, None)).unwrap();
+        writer.add(BlockKind::TaskPart, 7, part, &block).unwrap();
+    }
+    let last = encode_last(1, &columns(&[2], Some(&[1, 0, 0, 1, 0])), 2, 4).unwrap();
+    writer.add(BlockKind::Tasks, 7, 1, &last).unwrap();
+    let check = |writer: &mut Writer, ids: &[i64], dropped: &[i64]| {
+        let block = TaskBlock::read(|kind, a, b| writer.read(kind, a, b), 7, 1).unwrap().unwrap();
+        assert_eq!(block.rows(), ids.len());
+        assert_eq!(block.ints(TASK_ID).unwrap(), ids);
+        assert_eq!(block.ints(DROPPED).unwrap(), dropped);
+        let Column::Str { dict, codes } = block.column(HOST).unwrap() else { panic!("not text") };
+        let hosts: Vec<_> = codes.iter().map(|&code| dict[code as usize].clone()).collect();
+        assert_eq!(hosts, ids.iter().map(|id| format!("host {}", id % 3)).collect::<Vec<_>>());
+    };
+    check(&mut writer, &[0, 1, 2, 3, 5], &[1, 1, 0, 0, 0]);
+
+    // The stage started over. Its old tasks are dropped.
+    let old = TaskBlock::parse(last).unwrap();
+    let new = columns(&[6, 4], Some(&[0, 1]));
+    let merged = merge(&old, new, TASK_ID, Some((DROPPED, 1))).unwrap();
+    writer.replace(BlockKind::Tasks, 7, 1, &merged).unwrap();
+    check(&mut writer, &[0, 1, 2, 3, 4, 5, 6], &[1, 1, 1, 1, 1, 1, 0]);
+
+    writer.forget(BlockKind::TaskPart, 7, task_part(1, 1)..=task_part(1, u32::MAX));
+    let read = TaskBlock::read(|kind, a, b| writer.read(kind, a, b), 7, 1);
+    assert!(format!("{:#}", read.err().unwrap()).contains("missing"));
 }

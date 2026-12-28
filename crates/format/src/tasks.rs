@@ -1,5 +1,6 @@
 //! One stage's tasks, stored by column so a page decodes only the columns it needs.
-use crate::container::{compress, decompress};
+use crate::columns::{DROPPED, TASK_ID};
+use crate::container::{BlockKind, compress, decompress, task_part};
 use crate::proto::{ColumnMeta, Dictionary, TaskHeader};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
@@ -9,6 +10,32 @@ use std::collections::HashMap;
 pub enum Column {
     Int(Vec<i64>),
     Str { dict: Vec<String>, codes: Vec<i64> },
+}
+
+impl Column {
+    fn values(&mut self) -> &mut Vec<i64> {
+        let (Self::Int(values) | Self::Str { codes: values, .. }) = self;
+        values
+    }
+
+    fn len(&self) -> usize {
+        let (Self::Int(values) | Self::Str { codes: values, .. }) = self;
+        values.len()
+    }
+
+    /// Adds the rows of another column of the same type.
+    fn append(&mut self, more: Self) -> Result<()> {
+        match (self, more) {
+            (Self::Int(values), Self::Int(more)) => values.extend(more),
+            (Self::Str { dict, codes }, Self::Str { dict: more, codes: rows }) => {
+                let first = dict.len() as i64;
+                dict.extend(more);
+                codes.extend(rows.into_iter().map(|code| first + code));
+            }
+            _ => bail!("a task column changed its type"),
+        }
+        Ok(())
+    }
 }
 
 /// Builds a string column, keeping each distinct value once.
@@ -40,6 +67,17 @@ impl StrBuilder {
 
 /// Layout: header length (u32), header, then the compressed columns.
 pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
+    encode_last(rows, columns, 0, 0)
+}
+
+/// The block of a stage that has `part_rows` more tasks in `parts` other blocks. The other blocks
+/// lack the column `DROPPED`, and in this one it starts with their tasks.
+pub fn encode_last(
+    rows: usize,
+    columns: &[(u32, Column)],
+    parts: u32,
+    part_rows: usize,
+) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     let mut metas = Vec::with_capacity(columns.len());
     for (id, column) in columns {
@@ -47,6 +85,7 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
             Column::Int(values) => (values, None),
             Column::Str { dict, codes } => (codes, Some(dict)),
         };
+        let rows = if *id == DROPPED { part_rows + rows } else { rows };
         ensure!(values.len() == rows, "column {id} has {} rows, expected {rows}", values.len());
         let (base, width, raw) = pack(values);
         let packed = compress(&raw)?;
@@ -68,7 +107,9 @@ pub fn encode(rows: usize, columns: &[(u32, Column)]) -> Result<Vec<u8>> {
             dict_len: body.len() as u64 - dict_offset,
         });
     }
-    let header = TaskHeader { rows: rows as u32, columns: metas }.encode_to_vec();
+    let header =
+        TaskHeader { rows: rows as u32, columns: metas, parts, part_rows: part_rows as u32 };
+    let header = header.encode_to_vec();
     let mut out = Vec::with_capacity(4 + header.len() + body.len());
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(&header);
@@ -88,23 +129,18 @@ pub fn merge(
     ensure!(missing.is_none(), "task column {missing:?} is missing");
     let mut columns = Vec::with_capacity(new.len());
     for (id, new) in new {
-        let column = match (old.column(id)?, new) {
-            (Column::Int(mut values), Column::Int(more)) => {
-                if let Some((_, value)) = mark.filter(|(column, _)| *column == id) {
-                    values.fill(value);
-                }
-                values.extend(more);
-                Column::Int(values)
-            }
-            (Column::Str { mut dict, mut codes }, Column::Str { dict: more, codes: rows }) => {
-                let first = dict.len() as i64;
-                dict.extend(more);
-                codes.extend(rows.into_iter().map(|code| first + code));
-                Column::Str { dict, codes }
-            }
-            _ => bail!("task column {id} changed its type"),
-        };
+        let mut column = old.own_column(id)?;
+        if let Some((_, value)) = mark.filter(|(column, _)| *column == id) {
+            column.values().fill(value);
+        }
+        column.append(new).with_context(|| format!("task column {id}"))?;
         columns.push((id, column));
+    }
+    // With tasks in other blocks, only a reader can sort all.
+    if old.header.parts > 0 {
+        let rows = columns.iter().find(|(id, _)| *id == sort).map(|(_, column)| column.len());
+        let (parts, part_rows) = (old.header.parts, old.header.part_rows as usize);
+        return encode_last(rows.unwrap_or_default(), &columns, parts, part_rows);
     }
     let keys = columns.iter().find_map(|(id, column)| match column {
         Column::Int(keys) if *id == sort => Some(keys),
@@ -114,7 +150,7 @@ pub fn merge(
     let mut order: Vec<usize> = (0..keys.len()).collect();
     order.sort_by_key(|&row| keys[row]);
     for (id, column) in &mut columns {
-        let (Column::Int(values) | Column::Str { codes: values, .. }) = column;
+        let values = column.values();
         ensure!(values.len() == order.len(), "column {id} has {} rows", values.len());
         *values = order.iter().map(|&row| values[row]).collect();
     }
@@ -125,6 +161,9 @@ pub struct TaskBlock {
     bytes: Vec<u8>,
     body: usize,
     header: TaskHeader,
+    /// The other blocks of a large stage, and the order of all rows by task ID.
+    parts: Vec<TaskBlock>,
+    order: Vec<usize>,
 }
 
 impl TaskBlock {
@@ -132,20 +171,63 @@ impl TaskBlock {
         let len = bytes.first_chunk::<4>().context("task block is too short")?;
         let body = 4 + u32::from_le_bytes(*len) as usize;
         let header = TaskHeader::decode(bytes.get(4..body).context("task header is cut off")?)?;
-        Ok(Self { bytes, body, header })
+        Ok(Self { bytes, body, header, parts: Vec::new(), order: Vec::new() })
+    }
+
+    /// Reads the tasks of a stage. `read` finds a block.
+    pub fn read(
+        mut read: impl FnMut(BlockKind, u64, u64) -> Result<Option<Vec<u8>>>,
+        stage: u64,
+        attempt: u64,
+    ) -> Result<Option<Self>> {
+        let Some(bytes) = read(BlockKind::Tasks, stage, attempt)? else { return Ok(None) };
+        let mut block = Self::parse(bytes)?;
+        for part in 0..block.header.parts {
+            let bytes = read(BlockKind::TaskPart, stage, task_part(attempt, part))?;
+            block.parts.push(Self::parse(bytes.context("a part of the tasks is missing")?)?);
+        }
+        if !block.parts.is_empty() {
+            let rows: usize = block.parts.iter().map(|part| part.header.rows as usize).sum();
+            ensure!(rows == block.header.part_rows as usize, "the parts have {rows} tasks");
+            let ids = block.ints(TASK_ID)?;
+            let mut order: Vec<usize> = (0..ids.len()).collect();
+            order.sort_by_key(|&row| ids[row]);
+            block.order = order;
+        }
+        Ok(Some(block))
     }
 
     pub fn rows(&self) -> usize {
-        self.header.rows as usize
+        self.header.part_rows as usize + self.header.rows as usize
     }
 
     pub fn column(&self, id: u32) -> Result<Column> {
+        let own = self.own_column(id)?;
+        let mut blocks = self.parts.iter().filter(|_| id != DROPPED);
+        let Some(first) = blocks.next() else { return Ok(self.in_order(own)) };
+        let mut column = first.own_column(id)?;
+        blocks.try_for_each(|block| column.append(block.own_column(id)?))?;
+        column.append(own)?;
+        Ok(self.in_order(column))
+    }
+
+    fn in_order(&self, mut column: Column) -> Column {
+        if !self.order.is_empty() {
+            let values = column.values();
+            *values = self.order.iter().map(|&row| values[row]).collect();
+        }
+        column
+    }
+
+    /// Without the tasks of other blocks.
+    fn own_column(&self, id: u32) -> Result<Column> {
+        let rows = if id == DROPPED { self.rows() } else { self.header.rows as usize };
         let meta = self.header.columns.iter().find(|c| c.id == id);
         let meta = meta.with_context(|| format!("no task column {id}"))?;
         let packed = self.part(meta.offset, meta.len)?;
         ensure!(meta.width <= 8, "column {id} has the wrong width");
-        let raw = decompress(packed, self.rows() * meta.width as usize)?;
-        let values = unpack(meta.base, meta.width, &raw, self.rows())?;
+        let raw = decompress(packed, rows * meta.width as usize)?;
+        let values = unpack(meta.base, meta.width, &raw, rows)?;
         if !meta.text {
             return Ok(Column::Int(values));
         }

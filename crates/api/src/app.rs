@@ -104,8 +104,8 @@ impl OpenApp {
         if self.dropped_tasks.contains(&(stage, attempt)) {
             return Ok(None);
         }
-        let bytes = self.reader.read(BlockKind::Tasks, stage as u64, attempt as u64)?;
-        bytes.map(TaskBlock::parse).transpose()
+        let read = |kind, a, b| self.reader.read(kind, a, b);
+        TaskBlock::read(read, stage as u64, attempt as u64)
     }
 
     pub fn executors(&self) -> Result<Executors> {

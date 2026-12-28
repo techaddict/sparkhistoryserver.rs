@@ -84,8 +84,8 @@ fn run_bench(dir: &Path) -> Result<()> {
     let stage = stages.stages.iter().max_by_key(|s| s.num_complete_tasks).context("no stages")?;
     let start = Instant::now();
     let (id, attempt) = (stage.stage_id as u64, stage.attempt_id as u64);
-    let bytes = reader.read(BlockKind::Tasks, id, attempt)?.context("no tasks")?;
-    let block = TaskBlock::parse(bytes)?;
+    let block = TaskBlock::read(|kind, a, b| reader.read(kind, a, b), id, attempt)?;
+    let block = block.context("no tasks")?;
     ensure!(block.rows() > 0, "the largest stage has no tasks");
     let rows = block.page(METRICS + metric::GC_TIME as u32, TASK_ID, true, 0, 20)?;
     for column in block.column_ids() {

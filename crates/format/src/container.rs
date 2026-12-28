@@ -3,10 +3,11 @@ use crate::proto::{BlockRef, Index, SharedBlock};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::fs::{File, Permissions};
 use std::io::{BufWriter, ErrorKind, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zstd::bulk::{Compressor, Decompressor};
@@ -51,6 +52,13 @@ pub enum BlockKind {
     ClientTexts = 16,
     /// Key: RDD ID. Several share a block, which is a `SharedBlock`.
     Rdd = 17,
+    /// The first tasks of a large stage. Keys: stage ID, and `task_part`.
+    TaskPart = 18,
+}
+
+/// The second key of a part of the stage's tasks.
+pub fn task_part(attempt: u64, part: u32) -> u64 {
+    attempt << 32 | u64::from(part)
 }
 
 /// The key of one `StreamingProgress` of a streaming query.
@@ -68,10 +76,28 @@ pub struct Writer {
     name: &'static str,
     dir: PathBuf,
     offset: u64,
-    blocks: HashMap<(u32, u64, u64), BlockRef>,
-    /// What blocks before those in `out` are read from.
+    /// A long application has millions, and this grows without copying all of them.
+    blocks: BTreeMap<(u32, u64, u64), Place>,
+    /// For a save: the index of the blocks before those in `out`, and what they are read from.
+    before: Vec<u8>,
     part: Option<File>,
     finished: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    file: u32,
+    crc32c: u32,
+    offset: u64,
+    len: u64,
+}
+
+/// Several of these after another are one index.
+fn add_to_index(index: &mut Vec<u8>, (kind, key_a, key_b): (u32, u64, u64), place: &Place) {
+    let Place { file, crc32c, offset, len } = *place;
+    let block = BlockRef { kind, key_a, key_b, file, offset, len, crc32c };
+    let one = Index { files: Vec::new(), blocks: vec![block] };
+    one.encode(index).expect("a vector grows");
 }
 
 impl Drop for Writer {
@@ -122,7 +148,8 @@ impl Writer {
             name,
             dir: dir.to_owned(),
             offset: HEADER_LEN,
-            blocks: HashMap::new(),
+            blocks: BTreeMap::new(),
+            before: Vec::new(),
             part: None,
             finished: false,
         })
@@ -130,13 +157,27 @@ impl Writer {
 
     /// A writer for what the application has at this moment. Its `finish` makes the folder readable
     /// while this writer goes on. The blocks written so far stay where they are, and the new ones go
-    /// into `index.shs`, which replaces the one from the last time.
+    /// into `index.shs`, which replaces the one from the last time. It only waits for the disk in its
+    /// `finish`, which another thread can call.
     pub fn save(&mut self) -> Result<Self> {
+        let mut save = self.save_with([])?;
+        save.blocks = self.blocks.clone();
+        Ok(save)
+    }
+
+    /// Like `save`, but of the blocks so far it can only read those in `readable`. A long
+    /// application has too many to copy.
+    pub fn save_with(
+        &mut self,
+        readable: impl IntoIterator<Item = (BlockKind, u64, u64)>,
+    ) -> Result<Self> {
         self.out.flush()?;
-        self.out.get_ref().sync_data()?;
         let mut save = Self::start(&self.dir, INDEX_TEMP_NAME)?;
         save.file = 1;
-        save.blocks = self.blocks.clone();
+        save.before.reserve(32 * self.blocks.len());
+        self.blocks.iter().for_each(|(key, place)| add_to_index(&mut save.before, *key, place));
+        let readable = readable.into_iter().map(|(kind, a, b)| (kind as u32, a, b));
+        save.blocks = readable.filter_map(|key| Some((key, *self.blocks.get(&key)?))).collect();
         save.part = Some(self.out.get_ref().try_clone()?);
         Ok(save)
     }
@@ -162,22 +203,33 @@ impl Writer {
         keys: &[(u64, u64)],
         bytes: &[u8],
     ) -> Result<()> {
-        self.out.write_all(bytes)?;
-        let crc32c = crc32c::crc32c(bytes);
-        for &(key_a, key_b) in keys {
-            let block = BlockRef {
-                kind: kind as u32,
-                key_a,
-                key_b,
-                file: self.file,
-                offset: self.offset,
-                len: bytes.len() as u64,
-                crc32c,
-            };
-            self.blocks.insert((kind as u32, key_a, key_b), block);
+        self.write(kind, keys, &[bytes])
+    }
+
+    /// Adds the only block of its kind, in pieces.
+    pub fn add_pieces(&mut self, kind: BlockKind, pieces: &[&[u8]]) -> Result<()> {
+        self.write(kind, &[(0, 0)], pieces)
+    }
+
+    fn write(&mut self, kind: BlockKind, keys: &[(u64, u64)], pieces: &[&[u8]]) -> Result<()> {
+        let mut place = Place { file: self.file, crc32c: 0, offset: self.offset, len: 0 };
+        for bytes in pieces {
+            self.out.write_all(bytes)?;
+            place.crc32c = crc32c::crc32c_append(place.crc32c, bytes);
+            place.len += bytes.len() as u64;
         }
-        self.offset += bytes.len() as u64;
+        self.blocks.extend(keys.iter().map(|&(a, b)| ((kind as u32, a, b), place)));
+        self.offset += place.len;
         Ok(())
+    }
+
+    /// Leaves blocks out of the index. Their bytes stay in the file as unused space.
+    pub fn forget(&mut self, kind: BlockKind, key_a: u64, keys_b: RangeInclusive<u64>) {
+        let (kind, first, last) = (kind as u32, *keys_b.start(), *keys_b.end());
+        let found = self.blocks.range((kind, key_a, first)..=(kind, key_a, last));
+        for key in found.map(|(key, _)| *key).collect::<Vec<_>>() {
+            self.blocks.remove(&key);
+        }
     }
 
     /// Reads back a block added earlier.
@@ -196,14 +248,20 @@ impl Writer {
     }
 
     pub fn finish(mut self) -> Result<()> {
-        let mut blocks: Vec<_> = std::mem::take(&mut self.blocks).into_values().collect();
-        blocks.sort_unstable_by_key(|block| (block.file, block.offset));
+        if let Some(part) = &self.part {
+            part.sync_data()?;
+        }
+        let mut blocks: Vec<_> = std::mem::take(&mut self.blocks).into_iter().collect();
+        blocks.sort_by_key(|(_, place)| (place.file, place.offset));
         let saved = self.file == 1;
         let files = match saved {
             true => vec![PART_NAME.into(), INDEX_NAME.into()],
             false => vec![FILE_NAME.into()],
         };
-        let index = Index { files, blocks }.encode_to_vec();
+        // Where a block is there twice, the later one counts.
+        let mut index = std::mem::take(&mut self.before);
+        Index { files, blocks: Vec::new() }.encode(&mut index)?;
+        blocks.iter().for_each(|(key, place)| add_to_index(&mut index, *key, place));
         let index_len = u32::try_from(index.len()).context("the index is over 4 GiB")?;
         self.out.write_all(&index)?;
         self.out.write_all(&index_len.to_le_bytes())?;
