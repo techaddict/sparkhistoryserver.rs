@@ -76,7 +76,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 **Layout on storage**
 
 - A converted job has one file, `app.shs`, with the index at its end.
-- While a job with the plugin runs, its blocks are in `app.shs.tmp`, and a separate `index.shs` has the newest state and says where the blocks are. The server reads this layout too. At the end of the job both become one `app.shs`.
+- While a job with the plugin runs, its blocks are in `app.shs.tmp`, and a separate `index.shs` has the newest state and says where the blocks are. The server reads this layout too. At the end of the job both become one `app.shs`. On S3 and HDFS, `app.shs.tmp` is in several `part-<start>.shs` files.
 - `index.shs` is replaced as a whole with each save, so it always fits the blocks written before it. After a crash, the last save counts.
 
 **Encoding**
@@ -132,7 +132,7 @@ Spark 4.0 to 4.4 has no setting for a custom event log writer, so a plugin is th
 
 - The program saves every 5 seconds, and the interval can be set. For large jobs it saves less often, so that saving takes at most a twentieth of the time.
 - On disk, it adds to `app.shs.tmp` and replaces `index.shs`.
-- S3 and HDFS come after the first version of the plugin. On S3, files can’t be added to, so each save has to be a new small file, and many small files have to be merged into one. A 12-hour job should stay under about 200 files.
+- On S3 and HDFS, the program writes to a temporary folder, and the plugin uploads from there with the job’s own access. Files on S3 can’t be added to, so each upload is a new file, `part-<start>.shs`. Ten of them are merged into one, and later ten of those, so a 12-hour job stays under 50 files.
 
 **It never fails a job.** A save that fails is tried again. When the history file itself can’t be written, the program stops, the driver logs the problem, and the job goes on. If Spark’s queue overflows and drops events, the number dropped is saved in the file and the server logs a warning.
 

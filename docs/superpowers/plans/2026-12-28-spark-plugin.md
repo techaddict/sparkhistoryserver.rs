@@ -2,21 +2,25 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A plugin for Spark 4.0 to 4.4 writes our history file while a job runs, so the job needs no event log, and `shs serve` shows the job seconds later.
+**Goal:** A plugin for Spark 4.0 to 4.4 writes our history file while a job runs, so the job needs no event log, and `shs serve` shows the job seconds later. Event logs, history files and the plugin's files can be on a disk, on S3 or on HDFS.
 
-**Architecture:** The plugin starts our Rust program `shs-writer` next to the driver. It passes every event to Spark's own `EventLoggingListener`, whose output goes to the program instead of a file. So the events have the same form as in an event log, and the program applies the same rules as the converter. Every few seconds it saves what it has, and the server reads that too.
+**Architecture:** The plugin starts our Rust program `shs-writer` next to the driver. It passes every event to Spark's own `EventLoggingListener`, whose output goes to the program instead of a file. So the events have the same form as in an event log, and the program applies the same rules as the converter. Every few seconds it saves what it has, and the server reads that too. On S3 and HDFS, the plugin uploads what was saved, and the server reads only the parts that a page needs.
 
 ```mermaid
 flowchart LR
     subgraph container["Container of the driver"]
         spark["Spark driver<br/>with our plugin"] -- "events, as in an event log" --> writer["shs-writer<br/>(Rust)"]
+        writer -- "every 5 s, and at the end" --> temp["Temporary folder"]
+        temp -- "new parts" --> upload["Upload by the plugin,<br/>with the job's own access"]
     end
-    writer -- "every 5 s, and at the end" --> files["Shared folder<br/>one folder per job"]
+    upload --> files["S3 or HDFS<br/>one folder per job"]
+    writer -. "or directly" .-> disk["Shared disk"]
     files -- "looks every 10 s" --> server["shs serve"]
-    logs["Event logs of older jobs"] -- "converted once" --> server
+    disk --> server
+    logs["Event logs of older jobs,<br/>on any of the three"] -- "converted once" --> server
 ```
 
-**Tech Stack:** Rust (edition 2024) with one new crate, `signal-hook`. Scala 2.13 and Maven for the plugin. `cargo-zigbuild` builds the program for Linux on Intel and ARM without any library, so it runs in every image.
+**Tech Stack:** Rust (edition 2024). New crates are `signal-hook` for the program, and `object_store` (S3) and `hdfs-native` (HDFS, without Java) for the server. Scala 2.13 and Maven for the plugin. `cargo-zigbuild` builds the program for Linux on Intel and ARM without any library, so it runs in every image.
 
 **Spec:** [`docs/superpowers/specs/2026-12-23-fast-spark-history-server-design.md`](../specs/2026-12-23-fast-spark-history-server-design.md). This plan is step 4 of its build order. Its section "Spark plugin" has changed with this plan: the rules run in our program, not in Spark's listeners.
 
@@ -29,13 +33,21 @@ The spec wanted to run Spark's own listeners in the driver. Two things speak aga
 
 The price is a second process in the container of the driver, of 24 to 58 MB in our tests.
 
+## How S3 and HDFS work
+
+- **The driver uploads, not our program.** The program writes to a temporary folder in the container. The plugin copies that with Hadoop's own classes, as Spark does with event logs. So it uses the access that the job already has, and no key is passed to another process. The jar stays at 2.8 MB.
+- **Files on S3 can't grow.** So what is new since the last save becomes a new file, whose name says where it starts. Ten such files become one, and later ten of those, so there are never many. At the end there is only `app.shs`.
+- **The server reads S3 and HDFS directly from Rust.** It uses Hadoop's settings from `HADOOP_CONF_DIR` and `spark.hadoop.*`, like Spark's history server. It reads files in pieces of 1 MB and keeps up to 256 MB of them in memory.
+- **HDFS without Kerberos**, as decided in the spec.
+
 ## Global Constraints
 
 - The behavior to match is Spark `branch-4.4` at commit `972cdf7a`.
 - The plugin works with Spark 4.0, 4.1, 4.2, 4.3 and 4.4, from one jar.
 - "Losing the last few seconds on a crash is accepted."
-- A problem with the history file must never stop or fail a job, or hold it up for longer than `spark.fasthistory.stopTimeout`.
-- The files hide the same secrets as an event log. Only the owner and group can read them.
+- A problem with the history file must never stop or fail a job, or hold it up at its end for longer than `spark.fasthistory.stopTimeout`, also when the storage doesn't answer.
+- The files hide the same secrets as an event log. On a disk and on HDFS, only the owner and group can read them.
+- No key for S3 is in a command line, a log or a history file of ours.
 - The server never changes or deletes what the plugin wrote.
 - "We keep every row and mark the ones Spark would drop."
 - License: Apache-2.0. The server still builds without `protoc`, Node, Java or Maven.
@@ -43,7 +55,7 @@ The price is a second process in the container of the driver, of 24 to 58 MB in 
 
 ## How to read the code blocks
 
-A path marked "(new)" is followed by the whole file. Every other path is followed by a diff against the state after the task before. Save the diff to a file and run `git apply <file>`, or make the edits by hand. `Cargo.lock` is not shown: cargo updates it on the next build, and it is part of the commit of task 2. `plugin/build.sh` and `tools/compare_plugin.sh` must be executable.
+A path marked "(new)" is followed by the whole file. Every other path is followed by a diff against the state after the task before. Save the diff to a file and run `git apply <file>`, or make the edits by hand. `Cargo.lock` is not shown: cargo updates it on the next build, and it is part of the commits of tasks 2 and 5. `plugin/build.sh` and `tools/compare_plugin.sh` must be executable.
 
 The code was tried out as a whole with real Spark versions before this plan was split into tasks. After each task, all tests pass.
 
@@ -52,8 +64,8 @@ The code was tried out as a whole with real Spark versions before this plan was 
 | Plan | Delivers | Done when |
 | --- | --- | --- |
 | 1 to 5 (done) | File format, the whole replay, the REST API, and all pages of an application | the comparisons find no difference that is not listed |
-| 6 (this one) | The Spark plugin for 4.0 to 4.4, and running jobs in the server | its files hold the same data as converted logs |
-| 7 | S3 and HDFS for the server and the plugin, conversion in the background, the progress page, new event logs while running, the server log page | the same results from S3 and HDFS as from a disk |
+| 6 (this one) | The Spark plugin for 4.0 to 4.4, running jobs in the server, and S3 and HDFS for both | the plugin's files hold the same data as converted logs, from a disk, S3 and HDFS |
+| 7 | Conversion in the background, the progress page, new event logs while running, the server log page | the server answers while it converts |
 | 8 | Full match run and the targets | 100% match, apart from the reviewed list |
 
 What we measured with the trial code. Each job wrote an event log and used the plugin, and we compared what the server shows for the two:
@@ -61,19 +73,27 @@ What we measured with the trial code. Each job wrote an event log and used the p
 | Test | Result |
 | --- | --- |
 | A mixed job on 4.0.5, 4.1.4, 4.2.1, 4.3.0 and 4.4, 4,750 pages each | the same, except for the folder of the logs on the first page |
+| The same with event logs, converted files and the plugin's files all on S3, and all on HDFS: 10 runs, 47,500 pages | the same |
 | REST API for these jobs, 2,746 requests each | the same, except for the values listed below |
 | Connect server (2,612 pages) and JDBC/ODBC server (764 pages) of 4.3.0 | the same. The JDBC client ran into its time limit, so this run may have no statements. |
 | 40,000 tasks in 14.5 s, twice each: no log, event log, plugin | 14.6 and 14.2 s, 15.2 and 14.3 s, 15.4 and 14.5 s |
 | CPU of the driver in these runs | 43.1 and 42.6 s, 46.3 and 43.2 s, 46.7 and 43.8 s |
-| CPU and memory of the program in these runs | 0.6 s, 24 to 31 MB, and no lost events |
+| The same job with the plugin on a disk, on S3 and on HDFS | 16.5 s; 16.3 and 15.8 s; 15.8 and 16.0 s, with 48 to 50 s of CPU. The end takes 0.2 to 0.5 s. |
+| CPU and memory of the program in these runs | 0.6 to 0.8 s, 24 to 43 MB, and no lost events |
 | 1.4 million tasks at full speed, saved every second | 22 s and 58 MB |
 | The Python process killed | a complete file |
 | Driver and program killed at once | the last save can be read, and the job shows as incomplete |
 | Program killed or halted | the job goes on, and the driver's log says the file is not complete |
-| Disk full, folder missing, S3 address, program that can't start | the job goes on, and the driver's log says why |
+| Disk full, folder missing, storage without a Hadoop class, program that can't start | the job goes on, and the driver's log says why |
+| Driver and program killed at once, on S3 and HDFS | the last upload can be read, and the job shows as incomplete. On S3, Spark's own event log of the same job had no events at all. |
+| S3 away for 12 s during a job | a complete file |
+| S3 away from the start, or from the middle to the end | the job ends after `stopTimeout` at the latest, and the driver's log says the file is not complete. What was uploaded can be read. |
+| Converting a log of 34 GB (0.76 GB compressed) from a disk, S3 and HDFS | 35.2 s, 35.1 s and 33.7 s, with 109 to 165 MB of memory |
+| Pages of that job from S3, with 30 ms added to each request | 0.04 s for a stage that nobody opened yet, one request. 0.003 to 0.008 s for others |
+| Starting with 1,500 jobs on S3, with the same delay | 3.4 s and 3,000 requests, then 4 requests every 10 s |
 | A job watched while it ran | it shows up within 10 s, and later as completed |
 
-These runs are on one machine in local mode, so they say nothing yet about a cluster. The ARM program ran in an emulator, not on a real ARM machine.
+These runs are on one machine in local mode, so they say nothing yet about a cluster. S3 was MinIO, which has the same interface, and HDFS was Hadoop 3.4.1 with one name node and one data node. Amazon's S3, a high-availability HDFS and access by the role of a machine are not tried yet. The ARM program ran in an emulator, not on a real ARM machine.
 
 What differs from an event log of the same job:
 
@@ -82,10 +102,15 @@ What differs from an event log of the same job:
 
 Limits that we accept:
 
-- Only folders on a local or shared disk work. S3 and HDFS come with plan 7.
+- Only a disk, S3 and HDFS work. The plugin itself could write to any storage that Hadoop knows, but the server could not read it.
+- The temporary folder of the driver needs room for the whole history file, 124 MB for the job of 34 GB.
+- With a slow connection, the plugin uploads less often than every 5 seconds, so that uploading takes at most a twentieth of the time. More can be lost then.
+- The server finds a key for S3 in Hadoop's settings, in the environment, or from the role of the machine or pod. It doesn't read `~/.aws`, and doesn't know other classes in `fs.s3a.aws.credentials.provider` than the anonymous one.
+- An event log on HDFS that is still written, or whose driver was killed less than an hour ago, can only be read up to its last full block. A small one is left out. The files of the plugin don't have this problem.
+- When HDFS doesn't answer, a page fails after about 30 s.
 - The jar has programs for Linux on Intel and ARM. Other systems need `spark.fasthistory.writer`.
 - Limits such as `spark.ui.retainedJobs` come from the settings of the job. For event logs they come from the server.
-- When a driver and its program are both killed, `app.shs.tmp` and `index.shs` stay as they are. The server reads them like a finished file.
+- When a driver and its program are both killed, the files of the last save stay as they are. The server reads them like a finished file.
 - After an error while writing the history file itself, such as a full disk, the program ends and the rest of the job is missing. Saves that fail are tried again.
 - Spark closes plugins before the last listeners. Events that come after that are missing.
 - When the events come faster than the program reads them, Spark drops some, as it does for its own event logs. The server then says in its log how many.
@@ -98,11 +123,15 @@ Limits that we accept:
 | `crates/replay/src/follow.rs` | Reads events as they come, and saves every few seconds |
 | `crates/replay/src/state/` | Changed: the state can be copied, so that a save doesn't end it |
 | `crates/writer/` | The program `shs-writer` |
+| `crates/format/src/place.rs` | A file or folder on a disk, or on storage that another crate reaches |
+| `crates/storage/` | S3 and HDFS for the server, and the memory for what it has read. The program doesn't need it. |
+| `crates/replay/src/log.rs`, `crates/api/src/download.rs` | Changed: event logs can be on other storage |
 | `crates/api/src/library.rs` | Changed: finds the files of the plugin, and opens them again when they change |
 | `crates/web/src/server.rs`, `crates/cli/src/main.rs` | Changed: new requests get the newest state |
 | `plugin/src/main/scala/org/apache/spark/fasthistory/FastHistoryPlugin.scala` | The class for `spark.plugins`, and the settings |
 | `plugin/src/main/scala/org/apache/spark/fasthistory/EventForwarder.scala` | Passes events on to Spark's `EventLoggingListener`, and ends in the right order |
 | `plugin/src/main/scala/org/apache/spark/fasthistory/WriterProcess.scala` | Starts the program, shows its messages, and waits for its end |
+| `plugin/src/main/scala/org/apache/spark/fasthistory/Upload.scala` | Copies the history file to S3 or HDFS while it grows |
 | `plugin/src/main/scala/org/apache/spark/fasthistory/PipeFileSystem.scala` | Lets Spark write its event log into the program |
 | `plugin/pom.xml`, `plugin/build.sh` | Build the programs and the jar |
 | `tools/plugin_job.py`, `tools/compare_plugin.sh` | Run a job on several Spark versions and compare the plugin with an event log |
@@ -111,7 +140,8 @@ The layout of a job's folder:
 
 | State | Files |
 | --- | --- |
-| Running, or killed | `app.shs.tmp` with the blocks so far, and `index.shs` with the newest state. Each save replaces `index.shs`. |
+| Running, or killed, on a disk | `app.shs.tmp` with the blocks so far, and `index.shs` with the newest state. Each save replaces `index.shs`. |
+| Running, or killed, on S3 or HDFS | `part-<start>.shs` files, which together are `app.shs.tmp`, and `index.shs` |
 | Ended | `app.shs` |
 
 ---
@@ -2472,7 +2502,8 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
       // The application has its ID by the time of the first event.
       started = true
       try start() catch {
-        case NonFatal(error) => logWarning("No history file is written.", error)
+        // The second is what a Spark version that we don't know can give. Spark would stop for it.
+        case error @ (NonFatal(_) | _: LinkageError) => logWarning("No history file is written.", error)
       }
     }
     if (process.exists(_.isAlive)) {
@@ -2777,7 +2808,2928 @@ git add -A && git commit -m "feat: add a Spark plugin that writes history files"
 ```
 
 
-### Task 5: Compare it on every Spark version, and write it down
+### Task 5: S3 and HDFS in the server
+
+**Files:**
+- Modify: `Cargo.toml`
+- Modify: `crates/api/Cargo.toml`
+- Modify: `crates/api/src/app.rs`
+- Modify: `crates/api/src/download.rs`
+- Modify: `crates/api/src/library.rs`
+- Modify: `crates/api/tests/library.rs`
+- Modify: `crates/cli/Cargo.toml`
+- Modify: `crates/cli/src/main.rs`
+- Modify: `crates/format/src/container.rs`
+- Modify: `crates/format/src/lib.rs`
+- Create: `crates/format/src/place.rs`
+- Create: `crates/format/tests/common/mod.rs`
+- Modify: `crates/format/tests/container.rs`
+- Modify: `crates/replay/src/convert.rs`
+- Modify: `crates/replay/src/follow.rs`
+- Modify: `crates/replay/src/log.rs`
+- Modify: `crates/replay/src/properties.rs`
+- Modify: `crates/replay/tests/log.rs`
+- Create: `crates/storage/Cargo.toml`
+- Create: `crates/storage/src/cache.rs`
+- Create: `crates/storage/src/hdfs.rs`
+- Create: `crates/storage/src/lib.rs`
+- Create: `crates/storage/src/s3.rs`
+- Create: `crates/storage/src/stream.rs`
+- Create: `crates/storage/tests/remote.rs`
+
+**Interfaces:**
+- Consumes: `Reader::open`, `Library::refresh` and `spark.fasthistory.dir` of tasks 1 and 3
+- Produces: `shs_format::place::{Place, Entry, Remote}`; `shs_storage::Storage::new(settings)` and `Storage::place(address) -> Result<Place>`; `Reader::open`, `OpenApp::open`, `EventLog::find`, `Library::open` and `Library::with_written` take a `Place` or a path; the names `part-<start, 16 digits>.shs` for the parts of `app.shs.tmp`; `Properties::under(prefix)`
+
+- [ ] **Step 1: Write the tests**
+
+`crates/api/tests/library.rs`:
+
+````diff
+--- a/crates/api/tests/library.rs
++++ b/crates/api/tests/library.rs
+@@ -1,4 +1,8 @@
+ //! Which logs are converted again when the server starts, and what is left of old ones.
++#[path = "../../format/tests/common/mod.rs"]
++mod common;
++
++use common::Fake;
+ use serde_json::Value;
+ use shs_api::get;
+ use shs_api::library::Library;
+@@ -166,3 +170,41 @@ fn an_application_with_both_files_is_shown_once() {
+         assert_eq!(get(&library, "/api/v1/applications/app/logs", "").status, 200);
+     }
+ }
++
++#[test]
++fn logs_and_history_files_can_be_on_other_storage() {
++    let (fake, base) = Fake::new();
++    let (logs, store, plugin) = (base.join("logs"), base.join("store"), base.join("plugin"));
++    let dir = tempfile::tempdir().unwrap();
++    let file = dir.path().join("file");
++    let open =
++        || Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}")).unwrap();
++
++    fs::write(&file, [START, ENVIRONMENT].concat()).unwrap();
++    logs.join("app.inprogress").put(&file).unwrap();
++    assert!(open().has_any(false));
++    logs.join("app.inprogress").remove().unwrap();
++    fs::write(&file, [START, ENVIRONMENT, END].concat()).unwrap();
++    logs.join("app").put(&file).unwrap();
++    let library = open();
++    assert!(library.has_any(true) && !library.has_any(false));
++    assert_eq!(library.log_dir, "fake://host/logs");
++    assert_eq!(get(&library, "/api/v1/applications/app/jobs", "").status, 200);
++    let download = get(&library, "/api/v1/applications/app/logs", "").download.unwrap();
++    assert!(download.parts().all(|part| part.is_ok()));
++    let stored = store.list().unwrap();
++    assert_eq!(stored.iter().map(|entry| &entry.name).collect::<Vec<_>>(), ["app"]);
++
++    // The next time, the log is not read, and a folder of the plugin is not looked at twice.
++    fake.asked.lock().unwrap().clear();
++    written(dir.path(), "other", &[&START.replace("\"app\"", "\"other\""), END], true);
++    plugin.join("other/app.shs").put(&dir.path().join("other/app.shs")).unwrap();
++    let mut library = open().with_written(&plugin);
++    library.refresh(|text| panic!("{text}")).unwrap();
++    assert_eq!(library.len(), 2);
++    let asked = std::mem::take(&mut *fake.asked.lock().unwrap());
++    assert!(!asked.iter().any(|asked| asked.starts_with("open ")), "{asked:?}");
++    library.refresh(|text| panic!("{text}")).unwrap();
++    assert_eq!(library.len(), 2);
++    assert_eq!(*fake.asked.lock().unwrap(), ["folders /plugin"]);
++}
+````
+
+`crates/format/tests/common/mod.rs` (new):
+
+````rust
+//! Storage that is not a disk, for tests.
+use anyhow::{Context, Result};
+use shs_format::place::{Entry, Listed, Place, Remote};
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// Keeps its files in a folder, and notes what it was asked for.
+pub struct Fake {
+    dir: tempfile::TempDir,
+    pub asked: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    pub fn new() -> (Arc<Self>, Place) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(Self { dir, asked: Mutex::default() });
+        (fake.clone(), Place::remote(fake, ""))
+    }
+
+    fn at(&self, what: &str, path: &str) -> Place {
+        assert!(path.starts_with('/'), "{path}");
+        self.asked.lock().unwrap().push(format!("{what} {path}"));
+        Place::from(&self.dir.path().join(&path[1..]))
+    }
+}
+
+impl Remote for Fake {
+    fn url(&self) -> &str {
+        "fake://host"
+    }
+
+    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+        self.at("entry", path).entry()
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        self.at("list", path).list()
+    }
+
+    fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        let mut folders = self.at("folders", path).folders(known)?;
+        for (folder, files) in &mut folders {
+            if known(folder) {
+                *files = None;
+            }
+        }
+        Ok(folders)
+    }
+
+    fn read(&self, path: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.at("read", path).open()?.read_to_end(&mut bytes)?;
+        let part = bytes.get(offset as usize..offset as usize + len);
+        Ok(part.context("this is past the end of the file")?.to_vec())
+    }
+
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        self.at("open", path).open()
+    }
+
+    fn put(&self, path: &str, from: &Path) -> Result<()> {
+        let place = self.at("put", path);
+        std::fs::create_dir_all(place.local().unwrap().parent().unwrap())?;
+        place.put(from)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        self.at("remove", path).remove()
+    }
+}
+````
+
+`crates/format/tests/container.rs`:
+
+````diff
+--- a/crates/format/tests/container.rs
++++ b/crates/format/tests/container.rs
+@@ -1,3 +1,6 @@
++mod common;
++
++use common::Fake;
+ use shs_format::container::{BlockKind, Reader, Writer};
+ use std::fs;
+ 
+@@ -145,3 +148,76 @@ fn what_was_saved_stays_when_the_writer_is_gone() {
+     let error = Reader::open(dir.path()).err().unwrap().to_string();
+     assert!(error.contains("damaged index"), "{error}");
+ }
++
++/// As our plugin does it: new parts, a longer first part, and then the whole file.
++#[test]
++fn a_history_file_on_other_storage_can_be_read_while_it_grows() {
++    let (dir, (_, base)) = (tempfile::tempdir().unwrap(), Fake::new());
++    let base = base.join("app");
++    let part = |start: usize, end: usize| {
++        let bytes = std::fs::read(dir.path().join("app.shs.tmp")).unwrap();
++        let end = if end == 0 { bytes.len() } else { end };
++        std::fs::write(dir.path().join("part"), &bytes[start..end]).unwrap();
++        base.join(format!("part-{start:016}.shs")).put(&dir.path().join("part")).unwrap();
++        end
++    };
++    let index = || base.join("index.shs").put(&dir.path().join("index.shs")).unwrap();
++    let check = |reader: &Reader, tasks: u64, app: &[u8]| {
++        for stage in 0..tasks {
++            let bytes = reader.read(BlockKind::Tasks, stage, 0).unwrap().unwrap();
++            assert_eq!(bytes, vec![stage as u8; 1000]);
++        }
++        assert_eq!(reader.read(BlockKind::App, 0, 0).unwrap().unwrap(), app);
++    };
++    let mut writer = Writer::create(dir.path()).unwrap();
++    let (mut start, mut readers) = (0, Vec::new());
++    for stage in 0..4 {
++        writer.add(BlockKind::Tasks, stage, 0, &[stage as u8; 1000]).unwrap();
++        let mut save = writer.save().unwrap();
++        save.add(BlockKind::App, 0, 0, format!("save {stage}").as_bytes()).unwrap();
++        save.finish().unwrap();
++        // The end of a part can be anywhere, except in the last one.
++        start = if stage == 3 {
++            part(start, 0)
++        } else {
++            part(start, 1100 * (stage as usize + 1) - 700)
++        };
++        if stage < 3 {
++            start = part(start, 0);
++        }
++        index();
++        readers.push(Reader::open(&base).unwrap());
++    }
++    for (at, reader) in readers.iter().enumerate() {
++        check(reader, at as u64 + 1, format!("save {at}").as_bytes());
++    }
++    let unused = Reader::open(&base).unwrap();
++    part(0, 0);
++    for entry in base.list().unwrap() {
++        if entry
++            .name
++            .to_str()
++            .is_some_and(|name| name.starts_with("part-") && !name.contains("00000000."))
++        {
++            base.join(entry.name).remove().unwrap();
++        }
++    }
++    assert_eq!(base.list().unwrap().len(), 2);
++    check(&readers[3], 4, b"save 3");
++    check(&Reader::open(&base).unwrap(), 4, b"save 3");
++
++    writer.add(BlockKind::App, 0, 0, b"done").unwrap();
++    writer.finish().unwrap();
++    base.join("app.shs").put(&dir.path().join("app.shs")).unwrap();
++    check(&Reader::open(&base).unwrap(), 4, b"done");
++    for entry in base.list().unwrap() {
++        if entry.name != "app.shs" {
++            base.join(entry.name).remove().unwrap();
++        }
++    }
++    for reader in [&unused, &readers[3]] {
++        check(reader, 4, b"save 3");
++    }
++    base.join("app.shs").remove().unwrap();
++    assert!(Reader::open(&base).is_err());
++}
+````
+
+`crates/replay/tests/log.rs`:
+
+````diff
+--- a/crates/replay/tests/log.rs
++++ b/crates/replay/tests/log.rs
+@@ -1,8 +1,9 @@
+ use lz4_flex::block::compress;
++use shs_format::place::Place;
+ use shs_replay::log::{self, EventLog};
+ use std::fs;
+ use std::io::{ErrorKind, Read};
+-use std::path::{Path, PathBuf};
++use std::path::Path;
+ 
+ fn folder(names: &[&str]) -> tempfile::TempDir {
+     let dir = tempfile::tempdir().unwrap();
+@@ -12,8 +13,8 @@ fn folder(names: &[&str]) -> tempfile::TempDir {
+     dir
+ }
+ 
+-fn names(files: &[PathBuf]) -> Vec<&str> {
+-    files.iter().map(|path| path.file_name().unwrap().to_str().unwrap()).collect()
++fn names(files: &[Place]) -> Vec<String> {
++    files.iter().map(|path| path.name().into_owned()).collect()
+ }
+ 
+ #[test]
+@@ -62,7 +63,7 @@ fn rejects_folders_with_missing_files() {
+ 
+ fn read(path: &Path, cut_off_is_end: bool) -> std::io::Result<Vec<u8>> {
+     let mut text = Vec::new();
+-    log::open(path, cut_off_is_end).unwrap().read_to_end(&mut text)?;
++    log::open(&path.into(), cut_off_is_end).unwrap().read_to_end(&mut text)?;
+     Ok(text)
+ }
+ 
+@@ -114,7 +115,8 @@ fn unpacks_every_codec_of_spark() {
+         assert!(start.len() >= 18 && text.starts_with(&start), "{codec}: {start:?}");
+     }
+     fs::write(dir.path().join("app.br"), "").unwrap();
+-    let error = log::open(&dir.path().join("app.br"), false).err().unwrap().to_string();
++    let error =
++        log::open(&Place::from(&dir.path().join("app.br")), false).err().unwrap().to_string();
+     assert!(error.contains("unknown event log codec br"), "{error}");
+ }
+ 
+````
+
+`crates/storage/tests/remote.rs` (new):
+
+````rust
+//! Needs an empty folder on real storage, and the settings to reach it:
+//! `SHS_TEST_FOLDER=s3a://bucket/test SHS_TEST_SETTINGS='fs.s3a.endpoint=http://127.0.0.1:9000 ...'
+//! cargo test -p shs-storage -- --ignored`
+use shs_format::place::{Entry, Place};
+use shs_storage::Storage;
+use std::ffi::OsStr;
+use std::io::Read;
+
+fn folder() -> Place {
+    let settings = std::env::var("SHS_TEST_SETTINGS").unwrap_or_default();
+    let settings = settings.split_whitespace().filter_map(|setting| setting.split_once('='));
+    let settings = settings.map(|(name, value)| (name.to_owned(), value.to_owned())).collect();
+    let folder = std::env::var("SHS_TEST_FOLDER").expect("SHS_TEST_FOLDER is set");
+    Storage::new(settings).place(&folder).unwrap()
+}
+
+fn names(found: &[Entry]) -> Vec<&OsStr> {
+    let mut names: Vec<_> = found.iter().map(|entry| &*entry.name).collect();
+    names.sort();
+    names
+}
+
+#[test]
+#[ignore = "needs S3 or HDFS"]
+fn files_come_back_as_they_were() {
+    let (dir, base) = (tempfile::tempdir().unwrap(), folder().join("files"));
+    let from = dir.path().join("file");
+    for (name, size) in [("empty", 0), ("a b=c%20é+", 5), ("large", (40 << 20) + 3)] {
+        let bytes: Vec<u8> = (0..size).map(|at: usize| (at / 251 + at) as u8).collect();
+        std::fs::write(&from, &bytes).unwrap();
+        let place = base.join("one").join(name);
+        assert!(place.entry().unwrap().is_none(), "{place} is there from another run");
+        place.put(&from).unwrap();
+        place.put(&from).unwrap(); // in place of the other
+        let entry = place.entry().unwrap().unwrap();
+        assert_eq!(
+            (entry.name.to_str(), entry.folder, entry.size),
+            (Some(name), false, size as u64)
+        );
+        let mut read = Vec::new();
+        place.open().unwrap().read_to_end(&mut read).unwrap();
+        assert!(read == bytes, "{name}");
+    }
+    let one = base.join("one").list().unwrap();
+    assert_eq!(names(&one), ["a b=c%20é+", "empty", "large"]);
+    assert!(base.join("one").entry().unwrap().unwrap().folder);
+    let folders = base.folders(&|_| false).unwrap();
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].0.name, "one");
+    assert_eq!(names(folders[0].1.as_ref().unwrap()), names(&one));
+    assert!(base.join("none").open().is_err());
+    for entry in one {
+        base.join("one").join(entry.name).remove().unwrap();
+    }
+    assert!(base.join("one").list().is_ok_and(|left| left.is_empty()));
+}
+````
+
+- [ ] **Step 2: See them fail**
+
+Run: `cargo test -p shs-format --test container`
+Expected: it doesn't compile, because there is no `shs_format::place`
+
+- [ ] **Step 3: Write the code**
+
+`Cargo.toml`:
+
+````diff
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver = "3"
+-members = ["crates/format", "crates/replay", "crates/api", "crates/web", "crates/writer", "crates/cli"]
++members = ["crates/format", "crates/storage", "crates/replay", "crates/api", "crates/web", "crates/writer", "crates/cli"]
+ 
+ [workspace.package]
+ version = "0.1.0"
+@@ -11,15 +11,20 @@ license = "Apache-2.0"
+ anyhow = "1"
+ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+ base64 = "0.22"
++bytes = "1"
+ crc32c = "0.6"
+ fancy-regex = "0.22"
+ form_urlencoded = "1"
++futures-util = "0.3"
++hadoop-native = "0.2"
++hdfs-native = "0.16"
+ hyper = { version = "1", features = ["http1", "server"] }
+ hyper-util = { version = "0.1", features = ["service", "tokio"] }
+ include_dir = "0.7"
+ jiff = "0.2"
+ lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
+ maud = "0.27"
++object_store = { version = "0.14", default-features = false, features = ["aws"] }
+ percent-encoding = "2"
+ prost = "0.14"
+ prost-build = "0.14"
+````
+
+`crates/api/Cargo.toml`:
+
+````diff
+--- a/crates/api/Cargo.toml
++++ b/crates/api/Cargo.toml
+@@ -15,9 +15,7 @@ serde.workspace = true
+ serde_json.workspace = true
+ shs-format = { path = "../format" }
+ shs-replay = { path = "../replay" }
++tempfile.workspace = true
+ tokio.workspace = true
+ tokio-stream.workspace = true
+ zip.workspace = true
+-
+-[dev-dependencies]
+-tempfile.workspace = true
+````
+
+`crates/api/src/app.rs`:
+
+````diff
+--- a/crates/api/src/app.rs
++++ b/crates/api/src/app.rs
+@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
+ use serde::Serialize;
+ use shs_format::container::{BlockKind, Reader};
+ use shs_format::peaks;
++use shs_format::place::Place;
+ use shs_format::proto::{
+     App, Clients, Environment, ExecutorSummary, Executors, JobData, Jobs, RddGraph, RddStorageInfo,
+     Rdds, ResourceProfileInfo, ResourceProfiles, RuntimeInfo, SqlExecutions, StageData,
+@@ -15,7 +16,6 @@ use shs_format::proto::{
+ };
+ use shs_format::tasks::TaskBlock;
+ use std::collections::HashSet;
+-use std::path::Path;
+ use std::sync::{Arc, OnceLock};
+ 
+ const JOB_STATUSES: [&str; 4] = ["RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"];
+@@ -42,7 +42,7 @@ pub struct Sections {
+ }
+ 
+ impl OpenApp {
+-    pub fn open(dir: &Path) -> Result<Self> {
++    pub fn open(dir: impl Into<Place>) -> Result<Self> {
+         let reader = Reader::open(dir)?;
+         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
+         let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
+````
+
+`crates/api/src/download.rs`:
+
+````diff
+--- a/crates/api/src/download.rs
++++ b/crates/api/src/download.rs
+@@ -2,10 +2,9 @@
+ use anyhow::{Context, Result};
+ use axum::body::{Body, Bytes};
+ use shs_format::json::civil;
++use shs_format::place::Place;
+ use shs_replay::log::EventLog;
+-use std::fs::File;
+ use std::io::{Read, Take, Write};
+-use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
+ use std::vec::IntoIter;
+ use tokio::sync::Semaphore;
+@@ -31,9 +30,7 @@ impl Download {
+     /// `Err` when a log is gone.
+     pub fn check(&self) -> Result<()> {
+         for log in &self.logs {
+-            for file in log.all_files()? {
+-                std::fs::metadata(file)?;
+-            }
++            log.all_files()?;
+         }
+         Ok(())
+     }
+@@ -94,9 +91,9 @@ struct Parts {
+     zip: Option<ZipWriter<StreamWriter<Output>>>,
+     output: Output,
+     logs: IntoIter<EventLog>,
+-    /// The files left in the current log, with their names in the zip file.
+-    files: IntoIter<(String, PathBuf)>,
+-    file: Option<(PathBuf, Take<File>)>,
++    /// The files left in the current log, with their names in the zip file and their sizes.
++    files: IntoIter<(String, Place, u64)>,
++    file: Option<(Place, Take<Box<dyn Read + Send>>)>,
+ }
+ 
+ impl Iterator for Parts {
+@@ -125,15 +122,14 @@ impl Parts {
+         let mut buffer = vec![0; PART];
+         while self.output.0.lock().unwrap().len() < PART {
+             if let Some((path, file)) = &mut self.file {
+-                let read = file.read(&mut buffer).with_context(|| path.display().to_string())?;
++                let read = file.read(&mut buffer).with_context(|| path.to_string())?;
+                 zip.write_all(&buffer[..read])?;
+                 if read == 0 {
+                     self.file = None;
+                 }
+-            } else if let Some((name, path)) = self.files.next() {
+-                let file = File::open(&path).with_context(|| path.display().to_string())?;
+-                // A log that is still written grows, so take what is there now.
+-                let size = file.metadata()?.len();
++            } else if let Some((name, path, size)) = self.files.next() {
++                // A log that is still written grows, so take what was there before.
++                let file = path.open()?;
+                 zip.start_file(name, options().large_file(is_large(size)))?;
+                 self.file = Some((path, file.take(size)));
+             } else if let Some(log) = self.logs.next() {
+@@ -143,10 +139,10 @@ impl Parts {
+                     zip.start_file(folder, options().unix_permissions(0o755))?;
+                 }
+                 let folder = folder.unwrap_or_default();
+-                let named = log.all_files()?.into_iter().map(|path| {
+-                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+-                    (format!("{folder}{name}"), path)
+-                });
++                let named = log
++                    .all_files()?
++                    .into_iter()
++                    .map(|(path, size)| (format!("{folder}{}", path.name()), path, size));
+                 self.files = named.collect::<Vec<_>>().into_iter();
+             } else {
+                 return Ok(false);
+````
+
+`crates/api/src/library.rs`:
+
+````diff
+--- a/crates/api/src/library.rs
++++ b/crates/api/src/library.rs
+@@ -5,20 +5,22 @@ use crate::download::Download;
+ use crate::query::Query;
+ use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
+ use crate::settings::Settings;
+-use anyhow::{Context, Result};
++use anyhow::Result;
+ use serde::Serialize;
+ use shs_format::container::{FILE_NAME, INDEX_NAME};
+ use shs_format::json::date;
++use shs_format::place::{Entry, Place};
+ use shs_format::proto::App;
+ use shs_replay::convert::convert;
+ use shs_replay::limits::Limits;
+ use shs_replay::log::{EventLog, IN_PROGRESS};
+ use std::cmp::Reverse;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashSet};
+ use std::ffi::OsString;
+-use std::path::{Path, PathBuf};
+-use std::sync::Arc;
+-use std::time::SystemTime;
++use std::sync::{Arc, Mutex, PoisonError};
++
++/// How many files are opened at once. On S3 and HDFS this is mostly waiting.
++const AT_ONCE: usize = 32;
+ 
+ #[derive(Default, Clone)]
+ struct Application {
+@@ -37,14 +39,19 @@ struct Attempt {
+ /// The folder in which our Spark plugin writes, with a folder for each application attempt.
+ #[derive(Clone)]
+ struct Written {
+-    dir: PathBuf,
+-    /// By the name of the folder. `None` when it can't be read.
+-    found: BTreeMap<OsString, (Version, Option<Arc<OpenApp>>)>,
++    dir: Place,
++    /// By the name of the folder.
++    found: BTreeMap<OsString, Found>,
+ }
+ 
+-/// Which file a folder has, with its size and when it last changed.
+-#[derive(Clone, PartialEq)]
+-struct Version(&'static str, u64, SystemTime);
++#[derive(Clone)]
++struct Found {
++    /// When the folder last changed.
++    modified: i64,
++    file: Entry,
++    /// `None` when it can't be read.
++    app: Option<Arc<OpenApp>>,
++}
+ 
+ #[derive(Clone)]
+ pub struct Library {
+@@ -64,26 +71,27 @@ impl Library {
+     /// Converts the logs that are new or changed since the last time, then opens all of them.
+     /// A log that can't be read is skipped, and `report` is told why.
+     pub fn open(
+-        logs: &Path,
+-        store: &Path,
++        logs: impl Into<Place>,
++        store: impl Into<Place>,
+         limits: &Limits,
+         mut report: impl FnMut(&str),
+     ) -> Result<Self> {
++        let (logs, store) = (logs.into(), store.into());
+         let scanned = crate::now();
+         let mut apps: BTreeMap<String, Application> = BTreeMap::new();
+-        let entries =
+-            std::fs::read_dir(logs).with_context(|| format!("open {}", logs.display()))?;
+-        let mut found = Vec::new();
+-        for entry in entries {
+-            let name = entry?.file_name();
+-            if name.to_string_lossy().starts_with(['.', '_']) {
+-                continue; // Spark skips hidden files too
++        let mut there: HashSet<OsString> = HashSet::new();
++        for entry in logs.list()? {
++            let name = entry.name.to_string_lossy();
++            // Spark skips hidden files too.
++            if !name.starts_with(['.', '_']) && (!entry.folder || name.starts_with("eventlog_v2_"))
++            {
++                there.insert(entry.name);
+             }
+-            let path = logs.join(&name);
+-            if path.is_dir() && !name.to_string_lossy().starts_with("eventlog_v2_") {
+-                continue;
+-            }
+-            match EventLog::find(&path) {
++        }
++        let names = there.iter().cloned().collect();
++        let mut found = Vec::new();
++        for (name, log) in at_once(names, |name| EventLog::find(logs.join(name))) {
++            match log {
+                 Ok(log) => found.push((Reverse(log.modified), name, log)),
+                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
+             }
+@@ -91,12 +99,21 @@ impl Library {
+         // Spark starts with the newest log. When two have the same attempt, the last one stays, and
+         // the last one also gives the application its name.
+         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+-        for (_, name, log) in found {
+-            match open_one(&log, &store.join(&name), limits) {
++        let stored = store.entry()?.map(|_| store.list()).transpose()?.unwrap_or_default();
++        let stored: HashSet<_> = stored.into_iter().map(|entry| entry.name).collect();
++        let found = at_once(found, |(_, name, log)| {
++            stored.contains(name).then(|| open_stored(log, &store.join(name))).flatten()
++        });
++        for ((_, name, log), app) in found {
++            let opened = match app {
++                Some(app) => Ok((app, None)),
++                None => convert_one(&log, &store.join(&name), limits),
++            };
++            match opened {
+                 Ok((app, stopped)) => {
+                     let mut old = name.clone();
+                     old.push(IN_PROGRESS);
+-                    if matches!(logs.join(&old).try_exists(), Ok(false)) {
++                    if stored.contains(&old) && !there.contains(&old) {
+                         remove_old(&store.join(&old), &app);
+                     }
+                     if let Some(stopped) = stopped {
+@@ -107,7 +124,10 @@ impl Library {
+                 Err(error) => report(&format!("skipped {}: {error:#}", name.to_string_lossy())),
+             }
+         }
+-        let log_dir = std::fs::canonicalize(logs)?.display().to_string();
++        let log_dir = match logs.local() {
++            Some(path) => std::fs::canonicalize(path)?.display().to_string(),
++            None => logs.to_string(),
++        };
+         let settings = Arc::default();
+         Ok(Self { converted: apps.clone(), apps, written: None, settings, log_dir, scanned })
+     }
+@@ -126,8 +146,8 @@ impl Library {
+     }
+ 
+     /// Also shows what our Spark plugin writes in `dir`, from the next `refresh` on.
+-    pub fn with_written(mut self, dir: &Path) -> Self {
+-        self.written = Some(Written { dir: dir.to_owned(), found: BTreeMap::new() });
++    pub fn with_written(mut self, dir: impl Into<Place>) -> Self {
++        self.written = Some(Written { dir: dir.into(), found: BTreeMap::new() });
+         self
+     }
+ 
+@@ -135,39 +155,50 @@ impl Library {
+     /// until it changes, and `report` is told why.
+     pub fn refresh(&mut self, mut report: impl FnMut(&str)) -> Result<()> {
+         let Some(written) = &mut self.written else { return Ok(()) };
+-        self.scanned = crate::now();
+-        let context = || format!("open {}", written.dir.display());
+-        let mut found = BTreeMap::new();
+-        for entry in std::fs::read_dir(&written.dir).with_context(context)? {
+-            let name = entry?.file_name();
+-            let dir = written.dir.join(&name);
+-            // Other files, and applications that have not started yet.
+-            let Some(version) = version(&dir) else { continue };
+-            let old = written.found.remove(&name);
+-            let app = match old {
+-                Some((old, app)) if old == version => app,
+-                old => match OpenApp::open(&dir) {
+-                    Ok(mut app) => {
+-                        app.settings = self.settings.clone();
+-                        if app.info.completed && app.info.dropped_events > 0 {
+-                            let (id, dropped) = (&app.info.id, app.info.dropped_events);
+-                            report(&format!("{id} lacks {dropped} events that Spark dropped"));
+-                        }
+-                        Some(Arc::new(app))
+-                    }
+-                    Err(error) => {
+-                        report(&format!("skipped {}: {error:#}", name.to_string_lossy()));
+-                        old.and_then(|(_, app)| app)
+-                    }
+-                },
++        let scanned = crate::now();
++        let folders = written.dir.folders(&|folder| {
++            written.found.get(&folder.name).is_some_and(|old| old.modified == folder.modified)
++        })?;
++        self.scanned = scanned;
++        let (mut found, mut changed) = (BTreeMap::new(), Vec::new());
++        for (folder, files) in folders {
++            let old = written.found.remove(&folder.name);
++            // Other folders, and applications that have not started yet, have no such file.
++            let file = match files {
++                Some(files) => history_file(files),
++                None => old.as_ref().map(|old| old.file.clone()),
+             };
+-            found.insert(name, (version, app));
++            let Some(file) = file else { continue };
++            let same = old.as_ref().is_some_and(|old| old.file == file);
++            let new = Found { modified: folder.modified, file, app: old.and_then(|old| old.app) };
++            if same {
++                found.insert(folder.name, new);
++            } else {
++                changed.push((folder.name, new));
++            }
++        }
++        for ((name, mut new), app) in
++            at_once(changed, |(name, _)| OpenApp::open(written.dir.join(name)))
++        {
++            match app {
++                Ok(mut app) => {
++                    app.settings = self.settings.clone();
++                    if app.info.completed && app.info.dropped_events > 0 {
++                        let (id, dropped) = (&app.info.id, app.info.dropped_events);
++                        report(&format!("{id} lacks {dropped} events that Spark dropped"));
++                    }
++                    new.app = Some(Arc::new(app));
++                }
++                Err(error) => {
++                    report(&format!("skipped {}: {error:#}", name.to_string_lossy()));
++                }
++            }
++            found.insert(name, new);
+         }
+         written.found = found;
+ 
+         self.apps = self.converted.clone();
+-        for (_, app) in written.found.values() {
+-            let Some(app) = app else { continue };
++        for app in written.found.values().filter_map(|found| found.app.as_ref()) {
+             let mut log = None;
+             if let Some(other) = self.apps.get(&app.info.id).and_then(|known| {
+                 known.attempts.iter().find(|other| other.app.info.attempt_id == app.info.attempt_id)
+@@ -310,33 +341,64 @@ fn add(apps: &mut BTreeMap<String, Application>, attempt: Attempt) {
+     entry.attempts.sort_by_key(|attempt| Reverse(attempt.app.info.start_time));
+ }
+ 
+-fn version(dir: &Path) -> Option<Version> {
+-    [FILE_NAME, INDEX_NAME].into_iter().find_map(|name| {
+-        let meta = std::fs::metadata(dir.join(name)).ok()?;
+-        Some(Version(name, meta.len(), meta.modified().ok()?))
+-    })
++/// The file that tells when the history of an application changed.
++fn history_file(files: Vec<Entry>) -> Option<Entry> {
++    let find = |name| files.iter().find(|file: &&Entry| file.name == name);
++    find(FILE_NAME).or_else(|| find(INDEX_NAME)).cloned()
++}
++
++/// Does the same with each item, for many of them at once, and gives them back in their order.
++fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(&T) -> R + Sync) -> Vec<(T, R)> {
++    let workers = items.len().min(AT_ONCE);
++    let (left, done) = (Mutex::new(items.into_iter().enumerate()), Mutex::new(Vec::new()));
++    std::thread::scope(|scope| {
++        for _ in 0..workers {
++            scope.spawn(|| {
++                loop {
++                    let next = left.lock().unwrap_or_else(PoisonError::into_inner).next();
++                    let Some((at, item)) = next else { return };
++                    let result = work(&item);
++                    let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
++                    done.push((at, (item, result)));
++                }
++            });
++        }
++    });
++    let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
++    done.sort_unstable_by_key(|(at, _)| *at);
++    done.into_iter().map(|(_, both)| both).collect()
++}
++
++/// `None` when the log has to be converted again.
++fn open_stored(log: &EventLog, dir: &Place) -> Option<OpenApp> {
++    let app = OpenApp::open(dir).ok()?;
++    let same = (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed);
++    same.then_some(app)
+ }
+ 
+ /// Also returns why the conversion stopped early, if it did.
+-fn open_one(log: &EventLog, dir: &Path, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
+-    if let Ok(app) = OpenApp::open(dir)
+-        && (app.info.log_modified, app.info.log_completed) == (log.modified, log.completed)
+-    {
+-        return Ok((app, None));
+-    }
+-    let stats = convert(log, dir, limits)?;
++fn convert_one(log: &EventLog, dir: &Place, limits: &Limits) -> Result<(OpenApp, Option<String>)> {
++    let stats = match dir.local() {
++        Some(dir) => convert(log, dir, limits)?,
++        None => {
++            let temp = tempfile::tempdir()?;
++            let stats = convert(log, temp.path(), limits)?;
++            dir.join(FILE_NAME).put(&temp.path().join(FILE_NAME))?;
++            stats
++        }
++    };
+     Ok((OpenApp::open(dir)?, stats.stopped))
+ }
+ 
+ /// Spark takes the end off a log's name when the application ends. Removes the history file that
+ /// was made before that, if there is one. A file that is not of the same application attempt is not
+ /// ours, so it stays, and so does a folder with other files.
+-fn remove_old(dir: &Path, app: &OpenApp) {
++fn remove_old(dir: &Place, app: &OpenApp) {
+     if let Ok(old) = OpenApp::open(dir)
+         && (&old.info.id, old.attempt()) == (&app.info.id, app.attempt())
+-        && std::fs::remove_file(dir.join(FILE_NAME)).is_ok()
++        && dir.join(FILE_NAME).remove().is_ok()
+     {
+-        let _ = std::fs::remove_dir(dir);
++        let _ = dir.remove();
+     }
+ }
+ 
+````
+
+`crates/cli/Cargo.toml`:
+
+````diff
+--- a/crates/cli/Cargo.toml
++++ b/crates/cli/Cargo.toml
+@@ -9,5 +9,6 @@ anyhow.workspace = true
+ shs-api = { path = "../api" }
+ shs-format = { path = "../format" }
+ shs-replay = { path = "../replay" }
++shs-storage = { path = "../storage" }
+ shs-web = { path = "../web" }
+ tokio.workspace = true
+````
+
+`crates/cli/src/main.rs`:
+
+````diff
+--- a/crates/cli/src/main.rs
++++ b/crates/cli/src/main.rs
+@@ -3,16 +3,19 @@ use shs_api::library::Library;
+ use shs_api::settings::Settings as ApiSettings;
+ use shs_format::columns::{METRICS, TASK_ID, metric};
+ use shs_format::container::{BlockKind, FILE_NAME, Reader};
++use shs_format::place::Place;
+ use shs_format::proto::{App, Stages};
+ use shs_format::tasks::TaskBlock;
+ use shs_replay::convert::convert;
+ use shs_replay::limits::Limits;
+ use shs_replay::log::EventLog;
+ use shs_replay::properties::Properties;
++use shs_storage::Storage;
+ use shs_web::Site;
+ use shs_web::server::{Current, serve};
+ use shs_web::settings::Settings as WebSettings;
+ use shs_web::text::Clock;
++use std::collections::HashMap;
+ use std::path::Path;
+ use std::time::{Duration, Instant};
+ 
+@@ -24,12 +27,14 @@ const USAGE: &str = "usage:
+   shs bench <output folder>
+   shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]
+ Put --properties-file <file> first to use the settings of Spark's history server for its limits and
+-pages, such as spark.ui.retainedJobs.";
++pages, such as spark.ui.retainedJobs, and to reach S3, such as spark.hadoop.fs.s3a.endpoint. Event
++logs and history files can be on a disk, on S3 (s3a://bucket/folder), or on HDFS. For HDFS, set
++HADOOP_CONF_DIR.";
+ 
+ fn main() -> Result<()> {
+     let args: Vec<String> = std::env::args().skip(1).collect();
+     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
+-    let mut written = None;
++    let (mut written, mut hadoop) = (None, HashMap::new());
+     let (mut limits, mut settings) =
+         (Limits::default(), (ApiSettings::default(), WebSettings::default()));
+     if let ["--properties-file", file, ..] = args[..] {
+@@ -37,23 +42,26 @@ fn main() -> Result<()> {
+         let text = String::from_utf8_lossy(&text);
+         limits = Limits::from_properties(&text)?;
+         settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
+-        written = Properties::parse(&text)?.text("spark.fasthistory.dir").map(str::to_owned);
++        let all = Properties::parse(&text)?;
++        written = all.text("spark.fasthistory.dir").map(str::to_owned);
++        hadoop = all.under("spark.hadoop.");
+         args.drain(..2);
+     }
++    let storage = Storage::new(hadoop);
++    let written = written.map(|dir| storage.place(&dir)).transpose()?;
+     match args[..] {
+-        ["convert", log, out] => run_convert(Path::new(log), Path::new(out), &limits),
+-        ["bench", dir] => run_bench(Path::new(dir)),
+-        ["serve", logs, store] => {
+-            run_serve(logs, store, "127.0.0.1:18080", &limits, settings, written.as_deref())
+-        }
+-        ["serve", logs, store, address] => {
+-            run_serve(logs, store, address, &limits, settings, written.as_deref())
++        ["convert", log, out] => run_convert(&storage.place(log)?, Path::new(out), &limits),
++        ["bench", dir] => run_bench(&storage.place(dir)?),
++        ["serve", logs, store, ref address @ ..] if address.len() < 2 => {
++            let address = address.first().unwrap_or(&"127.0.0.1:18080");
++            let (logs, store) = (storage.place(logs)?, storage.place(store)?);
++            run_serve(&logs, &store, address, &limits, settings, written)
+         }
+         _ => bail!("{USAGE}"),
+     }
+ }
+ 
+-fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
++fn run_convert(log: &Place, out: &Path, limits: &Limits) -> Result<()> {
+     let start = Instant::now();
+     let stats = convert(&EventLog::find(log)?, out, limits)?;
+     if let Some(stopped) = &stats.stopped {
+@@ -73,7 +81,7 @@ fn run_convert(log: &Path, out: &Path, limits: &Limits) -> Result<()> {
+ }
+ 
+ /// Times what a page needs: opening the job, then one sorted page of its largest stage.
+-fn run_bench(dir: &Path) -> Result<()> {
++fn run_bench(dir: &Place) -> Result<()> {
+     let start = Instant::now();
+     let reader = Reader::open(dir)?;
+     let app: App = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
+@@ -97,27 +105,27 @@ fn run_bench(dir: &Path) -> Result<()> {
+ }
+ 
+ fn run_serve(
+-    logs: &str,
+-    store: &str,
++    logs: &Place,
++    store: &Place,
+     address: &str,
+     limits: &Limits,
+     (api, mut web): (ApiSettings, WebSettings),
+-    written: Option<&str>,
++    written: Option<Place>,
+ ) -> Result<()> {
+     // Spark also takes this from the environment, where YARN puts it.
+     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
+     let start = Instant::now();
+     let mut library =
+-        Library::open(Path::new(logs), Path::new(store), limits, |problem| eprintln!("{problem}"))?
+-            .with_settings(api);
++        Library::open(logs, store, limits, |problem| eprintln!("{problem}"))?.with_settings(api);
++    let watched = written.is_some();
+     if let Some(dir) = written {
+-        library = library.with_written(Path::new(dir));
++        library = library.with_written(&dir);
+         library.refresh(|problem| eprintln!("{problem}"))?;
+     }
+     let seconds = start.elapsed().as_secs_f64();
+     println!("{} applications ready in {seconds:.1} s", library.len());
+     let site = Current::new(Site { library, settings: web, clock: Clock::system() });
+-    if written.is_some() {
++    if watched {
+         let site = site.clone();
+         std::thread::spawn(move || refresh(&site));
+     }
+````
+
+`crates/format/src/container.rs`:
+
+````diff
+--- a/crates/format/src/container.rs
++++ b/crates/format/src/container.rs
+@@ -1,13 +1,17 @@
+ //! File layout: MAGIC, version, blocks, index, index length, index checksum, MAGIC.
++use crate::place::{Entry, Place};
+ use crate::proto::{BlockRef, Index, SharedBlock};
+ use anyhow::{Context, Result, bail, ensure};
+ use prost::Message;
+ use std::cell::RefCell;
+ use std::collections::HashMap;
++use std::ffi::OsStr;
++use std::fmt::Display;
+ use std::fs::{File, Permissions};
+-use std::io::{BufWriter, ErrorKind, Write};
++use std::io::{BufWriter, ErrorKind, Read, Write};
+ use std::os::unix::fs::{FileExt, PermissionsExt};
+ use std::path::{Path, PathBuf};
++use std::sync::{PoisonError, RwLock};
+ use zstd::bulk::{Compressor, Decompressor};
+ 
+ const MAGIC: &[u8; 4] = b"SHSF";
+@@ -19,6 +23,9 @@ pub const FILE_NAME: &str = "app.shs";
+ pub const PART_NAME: &str = "app.shs.tmp";
+ /// What `app.shs.tmp` lacks to be read while the application runs, or after it was killed.
+ pub const INDEX_NAME: &str = "index.shs";
++/// Other storage than a disk has `app.shs.tmp` in parts, as most of it can't add to a file. The name
++/// of a part has the position at which it starts. It can grow, and then replaces those after it.
++const PART_START: &str = "part-";
+ const INDEX_TEMP_NAME: &str = "index.shs.tmp";
+ const ZSTD_LEVEL: i32 = 3;
+ 
+@@ -208,17 +215,33 @@ impl Writer {
+ 
+ /// Reads single blocks by key. Opening reads only the index.
+ pub struct Reader {
+-    path: PathBuf,
+-    /// The files of an application that was saved while it ran. They stay open, because the writer
+-    /// replaces them. `app.shs` is opened again for each read, because a server can have more
+-    /// readers than it may have open files.
+-    saved: Option<[File; 2]>,
++    files: Files,
+     blocks: HashMap<(u32, u64, u64), BlockRef>,
+ }
+ 
++enum Files {
++    /// `app.shs`, which is opened again for each read, because a server can have more readers than
++    /// it may have open files.
++    Done(PathBuf),
++    /// The files of an application that was saved while it ran. They stay open, because the writer
++    /// replaces them.
++    Saved(PathBuf, [File; 2]),
++    /// `index.shs` is in memory, for the same reason. It is empty when there is an `app.shs`.
++    Remote { dir: Place, parts: RwLock<Vec<Part>>, index: Vec<u8> },
++}
++
++/// A file on other storage that has a part of `app.shs` or all of it.
++#[derive(Clone)]
++struct Part {
++    start: u64,
++    entry: Entry,
++}
++
+ impl Reader {
+     /// Opens `app.shs`, or what was saved while the application ran.
+-    pub fn open(dir: &Path) -> Result<Self> {
++    pub fn open(dir: impl Into<Place>) -> Result<Self> {
++        let place = dir.into();
++        let Some(dir) = place.local() else { return Self::open_remote(place) };
+         let path = dir.join(FILE_NAME);
+         match File::open(&path) {
+             Err(error) if error.kind() == ErrorKind::NotFound && dir.join(INDEX_NAME).exists() => {
+@@ -229,39 +252,86 @@ impl Reader {
+                 let path = dir.join(INDEX_NAME);
+                 let file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+                 let sizes = [part.metadata()?.len(), file.metadata()?.len()];
+-                let blocks = read_index(&file, &path, &sizes)?;
+-                Ok(Self { path, saved: Some([part, file]), blocks })
++                let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
++                Ok(Self { files: Files::Saved(path, [part, file]), blocks })
+             }
+             file => {
+                 let file = file.with_context(|| format!("open {}", path.display()))?;
+-                let blocks = read_index(&file, &path, &[file.metadata()?.len()])?;
+-                Ok(Self { path, saved: None, blocks })
++                let sizes = [file.metadata()?.len()];
++                let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
++                Ok(Self { files: Files::Done(path), blocks })
+             }
+         }
+     }
+ 
++    fn open_remote(dir: Place) -> Result<Self> {
++        let (mut index, mut parts) = (Vec::new(), parts(&dir)?);
++        let mut path = dir.join(FILE_NAME);
++        if !is_done(&parts) {
++            path = dir.join(INDEX_NAME);
++            path.open()?.read_to_end(&mut index).with_context(|| format!("read {path}"))?;
++            // The parts that an index needs are there before it.
++            parts = self::parts(&dir)?;
++        }
++        let end = parts.iter().map(|part| part.start + part.entry.size).max().unwrap_or(0);
++        let blocks = match index.is_empty() {
++            true => read_index(&path, &[end], |at, len| path.read(&parts[0].entry, at, len))?,
++            false => read_index(&path, &[end, index.len() as u64], |at, len| {
++                Ok(index[at as usize..][..len].to_vec())
++            })?,
++        };
++        Ok(Self { files: Files::Remote { dir, parts: RwLock::new(parts), index }, blocks })
++    }
++
+     /// Returns `None` when the job has no such block.
+     pub fn read(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
+         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+-        let opened;
+-        let file = match &self.saved {
+-            Some(files) => &files[block.file as usize],
+-            None => {
+-                opened = File::open(&self.path)
+-                    .with_context(|| format!("open {}", self.path.display()))?;
+-                &opened
++        let len = block.len as usize;
++        let bytes = match &self.files {
++            Files::Done(path) => {
++                let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
++                read(&file, block.offset, len)?
++            }
++            Files::Saved(_, files) => read(&files[block.file as usize], block.offset, len)?,
++            Files::Remote { index, .. } if block.file == 1 => {
++                index[block.offset as usize..][..len].to_vec()
++            }
++            Files::Remote { dir, parts, .. } => {
++                let known = parts.read().unwrap_or_else(PoisonError::into_inner).clone();
++                match read_parts(dir, &known, block.offset, len) {
++                    Ok(bytes) => bytes,
++                    // They can have been replaced by a longer one, or by `app.shs`.
++                    Err(error) => {
++                        let now = self::parts(dir)?;
++                        if now
++                            .iter()
++                            .map(|part| &part.entry)
++                            .eq(known.iter().map(|part| &part.entry))
++                        {
++                            return Err(error);
++                        }
++                        let bytes = read_parts(dir, &now, block.offset, len)?;
++                        *parts.write().unwrap_or_else(PoisonError::into_inner) = now;
++                        bytes
++                    }
++                }
+             }
+         };
+-        let mut bytes = vec![0; block.len as usize];
+-        file.read_exact_at(&mut bytes, block.offset)?;
+         ensure!(
+             crc32c::crc32c(&bytes) == block.crc32c,
+             "{kind:?} block {key_a}/{key_b} of {} is damaged. Delete this file and restart the server to convert the event log again",
+-            self.path.display()
++            self.path()
+         );
+         Ok(Some(bytes))
+     }
+ 
++    fn path(&self) -> String {
++        match &self.files {
++            Files::Done(path) | Files::Saved(path, _) => path.display().to_string(),
++            Files::Remote { dir, .. } => dir.join(FILE_NAME).to_string(),
++        }
++    }
++
+     pub fn message<M: Message + Default>(
+         &self,
+         kind: BlockKind,
+@@ -295,39 +365,78 @@ impl Reader {
+     }
+ }
+ 
+-/// Reads the index at the end of `file`, the last of the files that it is for.
++fn read(file: &File, offset: u64, len: usize) -> Result<Vec<u8>> {
++    let mut bytes = vec![0; len];
++    file.read_exact_at(&mut bytes, offset)?;
++    Ok(bytes)
++}
++
++/// The files that have what the writer has in `app.shs.tmp` or `app.shs`, in their order.
++fn parts(dir: &Place) -> Result<Vec<Part>> {
++    let found = dir.list()?;
++    if let Some(entry) = found.iter().find(|entry| entry.name == FILE_NAME) {
++        return Ok(vec![Part { start: 0, entry: entry.clone() }]);
++    }
++    let start = |name: &OsStr| {
++        name.to_str()?.strip_prefix(PART_START)?.strip_suffix(".shs")?.parse::<u64>().ok()
++    };
++    let part = |entry: Entry| Some(Part { start: start(&entry.name)?, entry });
++    let mut parts: Vec<_> = found.into_iter().filter_map(part).collect();
++    parts.sort_by_key(|part| part.start);
++    Ok(parts)
++}
++
++fn is_done(parts: &[Part]) -> bool {
++    matches!(parts, [part] if part.entry.name == FILE_NAME)
++}
++
++/// A block can be in several parts, and several parts can have it.
++fn read_parts(dir: &Place, parts: &[Part], offset: u64, len: usize) -> Result<Vec<u8>> {
++    let (mut at, end) = (offset, offset + len as u64);
++    let mut bytes = Vec::with_capacity(len);
++    while at < end {
++        let has = |part: &&Part| (part.start..part.start + part.entry.size).contains(&at);
++        let part = parts.iter().find(has);
++        let part = part.with_context(|| format!("{dir} lacks a part"))?;
++        let until = end.min(part.start + part.entry.size);
++        let file = dir.join(&part.entry.name);
++        bytes.extend(file.read(&part.entry, at - part.start, (until - at) as usize)?);
++        at = until;
++    }
++    Ok(bytes)
++}
++
++/// Reads the index at the end of the last of the files that it is for.
+ fn read_index(
+-    file: &File,
+-    path: &Path,
++    path: &dyn Display,
+     sizes: &[u64],
++    read: impl Fn(u64, usize) -> Result<Vec<u8>>,
+ ) -> Result<HashMap<(u32, u64, u64), BlockRef>> {
+     let size = sizes[sizes.len() - 1];
+-    ensure!(size >= HEADER_LEN + TRAILER_LEN, "{} is too short", path.display());
++    ensure!(size >= HEADER_LEN + TRAILER_LEN, "{path} is too short");
+ 
+-    let mut header = [0; HEADER_LEN as usize];
+-    file.read_exact_at(&mut header, 0)?;
+-    ensure!(&header[..4] == MAGIC, "{} is not a history file", path.display());
++    // The end first, because other storage reads some more before it, and keeps that.
++    let trailer = read(size - TRAILER_LEN, TRAILER_LEN as usize)?;
++    let header = read(0, HEADER_LEN as usize)?;
++    ensure!(&header[..4] == MAGIC, "{path} is not a history file");
+     let version = u16::from_le_bytes([header[4], header[5]]);
+     if version != VERSION {
+-        bail!("{} has format version {version}, this server reads {VERSION}", path.display());
++        bail!("{path} has format version {version}, this server reads {VERSION}");
+     }
+ 
+-    let mut trailer = [0; TRAILER_LEN as usize];
+-    file.read_exact_at(&mut trailer, size - TRAILER_LEN)?;
+-    ensure!(&trailer[8..] == MAGIC, "{} is incomplete", path.display());
++    ensure!(&trailer[8..] == MAGIC, "{path} is incomplete");
+     let len = u32::from_le_bytes(trailer[..4].try_into()?) as u64;
+     let crc = u32::from_le_bytes(trailer[4..8].try_into()?);
+-    ensure!(len <= size - HEADER_LEN - TRAILER_LEN, "{} has a damaged index", path.display());
+-    let mut index = vec![0; len as usize];
+-    file.read_exact_at(&mut index, size - TRAILER_LEN - len)?;
+-    ensure!(crc32c::crc32c(&index) == crc, "{} has a damaged index", path.display());
++    ensure!(len <= size - HEADER_LEN - TRAILER_LEN, "{path} has a damaged index");
++    let index = read(size - TRAILER_LEN - len, len as usize)?;
++    ensure!(crc32c::crc32c(&index) == crc, "{path} has a damaged index");
+ 
+     let index = Index::decode(index.as_slice())?;
+     let fits = |block: &BlockRef| {
+         let end = block.offset.checked_add(block.len);
+         sizes.get(block.file as usize).zip(end).is_some_and(|(size, end)| end <= *size)
+     };
+-    ensure!(index.blocks.iter().all(fits), "{} has a damaged index", path.display());
++    ensure!(index.blocks.iter().all(fits), "{path} has a damaged index");
+     Ok(index.blocks.into_iter().map(|b| ((b.kind, b.key_a, b.key_b), b)).collect())
+ }
+ 
+````
+
+`crates/format/src/lib.rs`:
+
+````diff
+--- a/crates/format/src/lib.rs
++++ b/crates/format/src/lib.rs
+@@ -3,6 +3,7 @@ pub mod columns;
+ pub mod container;
+ pub mod json;
+ pub mod peaks;
++pub mod place;
+ pub mod tasks;
+ pub mod text;
+ 
+````
+
+`crates/format/src/place.rs` (new):
+
+````rust
+//! Files and folders on a disk, or on storage that the crate `shs-storage` reaches.
+use anyhow::{Context, Result};
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{File, Metadata};
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+/// What storage knows about a file or folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: OsString,
+    pub folder: bool,
+    pub size: u64,
+    /// In milliseconds since 1970. 0 when the storage doesn't have it, as S3 for a folder.
+    pub modified: i64,
+}
+
+/// A folder and what is in it. `None` when the caller of `Place::folders` knows that already, or when
+/// it can't be read.
+pub type Listed = (Entry, Option<Vec<Entry>>);
+
+/// Storage that is not a disk. A path starts with a slash and has no other at its end.
+pub trait Remote: Send + Sync {
+    /// What all paths follow, such as `s3a://bucket`.
+    fn url(&self) -> &str;
+    fn entry(&self, path: &str) -> Result<Option<Entry>>;
+    /// A folder that is not there may be an error or empty.
+    fn list(&self, path: &str) -> Result<Vec<Entry>>;
+    fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>>;
+    /// Reads a part of the file that `entry` is of. It may keep it for the next time.
+    fn read(&self, path: &str, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Reads the file from its start.
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>>;
+    /// Copies a file from the disk. Others see it when it is complete, or not at all.
+    fn put(&self, path: &str, from: &Path) -> Result<()>;
+    /// Deletes a file, or a folder that is empty.
+    fn remove(&self, path: &str) -> Result<()>;
+}
+
+#[derive(Clone)]
+pub struct Place {
+    remote: Option<Arc<dyn Remote>>,
+    path: PathBuf,
+}
+
+impl<P: AsRef<Path> + ?Sized> From<&P> for Place {
+    fn from(path: &P) -> Self {
+        Self { remote: None, path: path.as_ref().to_owned() }
+    }
+}
+
+impl From<&Place> for Place {
+    fn from(place: &Place) -> Self {
+        place.clone()
+    }
+}
+
+impl fmt::Display for Place {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            out,
+            "{}{}",
+            self.remote.as_ref().map_or("", |remote| remote.url()),
+            self.path.display()
+        )
+    }
+}
+
+impl fmt::Debug for Place {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        write!(out, "{self}")
+    }
+}
+
+impl PartialEq for Place {
+    fn eq(&self, other: &Self) -> bool {
+        let url = |place: &Self| place.remote.as_ref().map(|remote| remote.url().to_owned());
+        self.path == other.path && url(self) == url(other)
+    }
+}
+
+impl Place {
+    pub fn remote(remote: Arc<dyn Remote>, path: &str) -> Self {
+        let path = format!("/{}", path.trim_matches('/'));
+        Self { remote: Some(remote), path: path.into() }
+    }
+
+    /// The path, if this is on a disk.
+    pub fn local(&self) -> Option<&Path> {
+        self.remote.is_none().then_some(&self.path)
+    }
+
+    pub fn join(&self, name: impl AsRef<Path>) -> Self {
+        Self { remote: self.remote.clone(), path: self.path.join(name) }
+    }
+
+    pub fn name(&self) -> std::borrow::Cow<'_, str> {
+        self.path.file_name().unwrap_or_default().to_string_lossy()
+    }
+
+    /// `None` when it doesn't exist.
+    pub fn entry(&self) -> Result<Option<Entry>> {
+        let found = match &self.remote {
+            Some(remote) => remote.entry(&self.text()),
+            None => match std::fs::metadata(&self.path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                found => found
+                    .map_err(Into::into)
+                    .and_then(|meta| entry(self.path.file_name().unwrap_or_default().into(), &meta))
+                    .map(Some),
+            },
+        };
+        found.with_context(|| format!("open {self}"))
+    }
+
+    pub fn list(&self) -> Result<Vec<Entry>> {
+        let found = match &self.remote {
+            Some(remote) => remote.list(&self.text()),
+            None => list(&self.path),
+        };
+        found.with_context(|| format!("open {self}"))
+    }
+
+    /// The folders in this one, with what is in them. May leave that out for those that are `known`,
+    /// where asking for it takes long.
+    pub fn folders(&self, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        let found = match &self.remote {
+            Some(remote) => remote.folders(&self.text(), known),
+            None => list(&self.path).map(|all| {
+                let folders = all.into_iter().filter(|entry| entry.folder);
+                let listed = |entry: Entry| {
+                    let files = list(&self.path.join(&entry.name)).ok();
+                    (entry, files)
+                };
+                folders.map(listed).collect()
+            }),
+        };
+        found.with_context(|| format!("open {self}"))
+    }
+
+    /// Reads a file from its start.
+    pub fn open(&self) -> Result<Box<dyn Read + Send>> {
+        let opened = match &self.remote {
+            Some(remote) => remote.open(&self.text()),
+            None => File::open(&self.path).map(|file| Box::new(file) as _).map_err(Into::into),
+        };
+        opened.with_context(|| format!("open {self}"))
+    }
+
+    /// Copies a file from the disk. Others see it when it is complete, or not at all.
+    pub fn put(&self, from: &Path) -> Result<()> {
+        let done = match &self.remote {
+            Some(remote) => remote.put(&self.text(), from),
+            None => std::fs::copy(from, &self.path).map(drop).map_err(Into::into),
+        };
+        done.with_context(|| format!("write {self}"))
+    }
+
+    /// Deletes a file, or a folder that is empty.
+    pub fn remove(&self) -> Result<()> {
+        let done = match &self.remote {
+            Some(remote) => remote.remove(&self.text()),
+            None if self.path.is_dir() => std::fs::remove_dir(&self.path).map_err(Into::into),
+            None => std::fs::remove_file(&self.path).map_err(Into::into),
+        };
+        done.with_context(|| format!("delete {self}"))
+    }
+
+    /// Reads a part of a file that is not on a disk.
+    pub(crate) fn read(&self, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let remote = self.remote.as_ref().context("this file is on a disk")?;
+        remote.read(&self.text(), entry, offset, len).with_context(|| format!("read {self}"))
+    }
+
+    /// The paths of other storage are texts, as they were made from some.
+    fn text(&self) -> std::borrow::Cow<'_, str> {
+        self.path.to_string_lossy()
+    }
+}
+
+fn list(folder: &Path) -> Result<Vec<Entry>> {
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(folder)? {
+        let file = file?;
+        // This follows links. What is gone by now, or is a link to nothing, is left out.
+        if let Ok(meta) = std::fs::metadata(file.path()) {
+            found.push(entry(file.file_name(), &meta)?);
+        }
+    }
+    Ok(found)
+}
+
+fn entry(name: OsString, meta: &Metadata) -> Result<Entry> {
+    let modified = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Ok(Entry {
+        name,
+        folder: meta.is_dir(),
+        size: meta.len(),
+        modified: modified.as_millis() as i64,
+    })
+}
+````
+
+`crates/replay/src/convert.rs`:
+
+````diff
+--- a/crates/replay/src/convert.rs
++++ b/crates/replay/src/convert.rs
+@@ -7,8 +7,9 @@ use anyhow::{Context, Result};
+ use rayon::prelude::*;
+ use serde_json::error::Category;
+ use shs_format::container::Writer;
++use shs_format::place::Place;
+ use std::io::Read;
+-use std::path::{Path, PathBuf};
++use std::path::Path;
+ use std::sync::Arc;
+ use std::sync::mpsc::{SyncSender, sync_channel};
+ 
+@@ -33,7 +34,7 @@ pub struct Stats {
+ 
+ /// Whole lines from one log file.
+ pub(crate) struct Chunk {
+-    pub path: Arc<PathBuf>,
++    pub path: Arc<Place>,
+     pub text: Vec<u8>,
+ }
+ 
+@@ -80,7 +81,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
+             }
+         });
+         let parsed = parsed; // dropped on return, which stops the other two
+-        let (mut file, mut lines_before) = (Arc::new(PathBuf::new()), 0);
++        let (mut file, mut lines_before) = (Arc::new(Place::from("")), 0);
+         let mut broken_end: Option<anyhow::Error> = None;
+         for batch in &parsed {
+             for chunk in batch? {
+@@ -97,7 +98,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
+                 }
+                 if let Some(problem) = chunk.problem {
+                     let line = lines_before + chunk.lines + 1;
+-                    let error = problem.error.context(format!("{}, line {line}", file.display()));
++                    let error = problem.error.context(format!("{file}, line {line}"));
+                     match problem.kind {
+                         Kind::Unexpected => {
+                             stats.stopped = Some(format!("{error:#}"));
+@@ -132,7 +133,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
+ fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
+     let mut end = None;
+     if let Some(last) = log.files.last() {
+-        let size = std::fs::metadata(last)?.len();
++        let size = last.entry()?.with_context(|| format!("{last} is gone"))?.size;
+         last_end(last, size.saturating_sub(LIST_TAIL_BYTES), &mut end)?;
+     }
+     if end.is_none() {
+@@ -147,9 +148,9 @@ fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
+ 
+ /// Looks only at the events that Spark's list needs. Returns false if one of them is bad, as Spark
+ /// then reads no further.
+-fn last_end(path: &Path, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
++fn last_end(path: &Place, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
+     let mut input = log::open(path, false)?;
+-    let context = || format!("read {}", path.display());
++    let context = || format!("read {path}");
+     std::io::copy(&mut (&mut input).take(skip), &mut std::io::sink()).with_context(context)?;
+     let (mut carry, mut text) = (Vec::new(), Vec::new());
+     while log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
+@@ -170,14 +171,14 @@ fn last_end(path: &Path, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
+     Ok(true)
+ }
+ 
+-fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
+-    let path = Arc::new(path.to_owned());
++fn read_file(path: &Place, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
++    let path = Arc::new(path.clone());
+     let mut input = log::open(&path, cut_off_is_end)?;
+     let mut carry = Vec::new();
+     loop {
+         let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
+         let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
+-            .with_context(|| format!("read {}", path.display()))?;
++            .with_context(|| format!("read {path}"))?;
+         if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
+             return Ok(());
+         }
+@@ -185,7 +186,7 @@ fn read_file(path: &Path, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>
+ }
+ 
+ pub(crate) struct Parsed {
+-    path: Arc<PathBuf>,
++    path: Arc<Place>,
+     bytes: u64,
+     pub events: Vec<Event>,
+     /// All lines, or how many come before the problem.
+````
+
+`crates/replay/src/follow.rs`:
+
+````diff
+--- a/crates/replay/src/follow.rs
++++ b/crates/replay/src/follow.rs
+@@ -5,8 +5,9 @@ use crate::limits::Limits;
+ use crate::state::State;
+ use anyhow::{Context, Result};
+ use shs_format::container::Writer;
++use shs_format::place::Place;
+ use std::io::{ErrorKind, Read};
+-use std::path::{Path, PathBuf};
++use std::path::Path;
+ use std::sync::Arc;
+ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+ use std::time::{Duration, Instant};
+@@ -33,7 +34,7 @@ pub fn follow(
+     let (send, lines) = sync_channel(WAITING);
+     std::thread::spawn(move || read_lines(input, &send));
+ 
+-    let path = Arc::new(PathBuf::from("the events"));
++    let path = Arc::new(Place::from("the events"));
+     let mut save_at = Instant::now() + interval;
+     let (mut changed, mut stopped) = (false, false);
+     while let Some(text) = next(&lines, changed.then_some(save_at)) {
+````
+
+`crates/replay/src/log.rs`:
+
+````diff
+--- a/crates/replay/src/log.rs
++++ b/crates/replay/src/log.rs
+@@ -1,10 +1,8 @@
+ //! Finds an event log's files and opens each as a stream of lines.
+ use crate::codecs::Blocks;
+ use anyhow::{Context, Result, bail, ensure};
+-use std::fs::File;
++use shs_format::place::{Entry, Place};
+ use std::io::{BufReader, ErrorKind, Read};
+-use std::path::{Path, PathBuf};
+-use std::time::UNIX_EPOCH;
+ 
+ const COMPACTED: &str = ".compact";
+ /// The end of the name of a log that the application still writes.
+@@ -14,11 +12,11 @@ pub const IN_PROGRESS: &str = ".inprogress";
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct EventLog {
+     /// The file or folder.
+-    pub path: PathBuf,
++    pub path: Place,
+     /// The folder's name. `None` for a single file.
+     pub folder: Option<String>,
+     /// The files to read, in write order.
+-    pub files: Vec<PathBuf>,
++    pub files: Vec<Place>,
+     /// False while the application writes the log, and for good if it was killed. Then the end of
+     /// a file can be missing.
+     pub completed: bool,
+@@ -27,86 +25,80 @@ pub struct EventLog {
+ }
+ 
+ impl EventLog {
+-    pub fn find(path: &Path) -> Result<Self> {
+-        if !path.is_dir() {
+-            let files = vec![path.to_owned()];
+-            let completed = !name(path).trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
+-            let modified = modified(path)?;
+-            return Ok(Self { path: path.to_owned(), folder: None, files, completed, modified });
++    pub fn find(path: impl Into<Place>) -> Result<Self> {
++        let path = path.into();
++        let entry = path.entry()?.with_context(|| format!("{path} is not there"))?;
++        if !entry.folder {
++            let completed = !path.name().trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
++            let (files, modified) = (vec![path.clone()], entry.modified);
++            return Ok(Self { path, folder: None, files, completed, modified });
+         }
+-        let all_files = list(path)?;
+-        let status = all_files.iter().find(|path| name(path).starts_with("appstatus_"));
+-        let status = status.with_context(|| format!("{} has no appstatus file", path.display()))?;
+-        let completed = !name(status).ends_with(IN_PROGRESS);
++        let all_files = list(&path)?;
++        let status = all_files.iter().map(name).find(|name| name.starts_with("appstatus_"));
++        let status = status.with_context(|| format!("{path} has no appstatus file"))?;
++        let completed = !status.ends_with(IN_PROGRESS);
+ 
+         let mut parts = Vec::new();
+-        for path in &all_files {
+-            let name = name(path);
++        for entry in &all_files {
++            let name = name(entry);
+             if let Some(rest) = name.strip_prefix("events_") {
+                 let number = rest.split('_').next().unwrap_or_default();
+                 let number: u64 =
+                     number.parse().with_context(|| format!("bad log file name {name}"))?;
+-                parts.push((number, name.ends_with(COMPACTED), path.clone()));
++                parts.push((number, name.ends_with(COMPACTED), entry));
+             }
+         }
+-        parts.sort();
++        parts.sort_by(|a, b| (a.0, a.1, &a.2.name).cmp(&(b.0, b.1, &b.2.name)));
+         // A compacted file holds what still matters of all files up to its number.
+         if let Some(last) = parts.iter().rposition(|(_, compacted, _)| *compacted) {
+             parts.drain(..last);
+         }
+         for pair in parts.windows(2) {
+             let (last, next) = (pair[0].0, pair[1].0);
+-            ensure!(next == last + 1, "{}: events_{next} follows events_{last}", path.display());
++            ensure!(next == last + 1, "{path}: events_{next} follows events_{last}");
+         }
+-        let files: Vec<_> = parts.into_iter().map(|(_, _, path)| path).collect();
+-        let last =
+-            files.last().with_context(|| format!("{} has no event files", path.display()))?;
+-        let modified = modified(last)?;
+-        let folder = Some(name(path).into_owned());
+-        Ok(Self { path: path.to_owned(), folder, files, completed, modified })
++        let last = parts.last().with_context(|| format!("{path} has no event files"))?;
++        let modified = last.2.modified;
++        let files = parts.iter().map(|(_, _, entry)| path.join(&entry.name)).collect();
++        let folder = Some(path.name().into_owned());
++        Ok(Self { path, folder, files, completed, modified })
+     }
+ 
+-    /// All files that are there now, for a download. While the application runs, files are added
+-    /// and renamed.
+-    pub fn all_files(&self) -> Result<Vec<PathBuf>> {
++    /// All files that are there now and their sizes, for a download. While the application runs,
++    /// files are added and renamed.
++    pub fn all_files(&self) -> Result<Vec<(Place, u64)>> {
+         if self.folder.is_none() {
+-            return Ok(vec![self.path.clone()]);
++            let entry = self.path.entry()?.with_context(|| format!("{} is gone", self.path))?;
++            return Ok(vec![(self.path.clone(), entry.size)]);
+         }
+         let files = list(&self.path)?;
+         for start in ["appstatus_", "events_"] {
+-            let found = files.iter().any(|path| name(path).starts_with(start));
+-            ensure!(found, "{} has no {start} file", self.path.display());
++            let found = files.iter().any(|entry| name(entry).starts_with(start));
++            ensure!(found, "{} has no {start} file", self.path);
+         }
+-        Ok(files)
++        Ok(files.into_iter().map(|entry| (self.path.join(entry.name), entry.size)).collect())
+     }
+ }
+ 
+-fn list(folder: &Path) -> Result<Vec<PathBuf>> {
+-    let entries =
+-        std::fs::read_dir(folder).with_context(|| format!("open {}", folder.display()))?;
+-    let mut files = entries.map(|entry| Ok(entry?.path())).collect::<Result<Vec<PathBuf>>>()?;
++fn list(folder: &Place) -> Result<Vec<Entry>> {
++    let mut files = folder.list()?;
+     // Hadoop's checksums of local files, which Spark doesn't see.
+-    files.retain(|path| !(name(path).starts_with('.') && name(path).ends_with(".crc")));
+-    files.sort();
++    files.retain(|entry| !(name(entry).starts_with('.') && name(entry).ends_with(".crc")));
++    files.sort_by(|a, b| a.name.cmp(&b.name));
+     Ok(files)
+ }
+ 
+-fn name(path: &Path) -> std::borrow::Cow<'_, str> {
+-    path.file_name().unwrap_or_default().to_string_lossy()
+-}
+-
+-fn modified(path: &Path) -> Result<i64> {
+-    let meta = std::fs::metadata(path).with_context(|| format!("open {}", path.display()))?;
+-    Ok(meta.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as i64)
++fn name(entry: &Entry) -> std::borrow::Cow<'_, str> {
++    entry.name.to_string_lossy()
+ }
+ 
+ /// With `cut_off_is_end`, a compressed file without its end is read as far as it goes.
+-pub fn open(path: &Path, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
+-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+-    let name = name(path);
++pub fn open(path: &Place, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
++    let file = path.open()?;
++    let name = path.name();
+     let name = name.trim_end_matches(COMPACTED).trim_end_matches(IN_PROGRESS);
+     let input: Box<dyn Read + Send> = match name.rsplit_once('.') {
+-        None => return Ok(Box::new(file)),
++        None => return Ok(file),
+         Some((_, "zstd")) => Box::new(zstd::Decoder::new(file)?),
+         Some((_, codec)) => match Blocks::new(codec, BufReader::new(file)) {
+             Some(blocks) => Box::new(blocks),
+````
+
+`crates/replay/src/properties.rs`:
+
+````diff
+--- a/crates/replay/src/properties.rs
++++ b/crates/replay/src/properties.rs
+@@ -1,6 +1,6 @@
+ //! The settings in a properties file, such as `spark-defaults.conf`, as Spark reads them.
+ use anyhow::{Context, Result};
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ 
+ pub struct Properties(BTreeMap<String, String>);
+ 
+@@ -13,6 +13,14 @@ impl Properties {
+         self.0.get(name).map(String::as_str)
+     }
+ 
++    /// The settings whose names start with `prefix`, without it.
++    pub fn under(&self, prefix: &str) -> HashMap<String, String> {
++        let own = self.0.iter().filter_map(|(name, value)| {
++            Some((name.strip_prefix(prefix)?.to_owned(), value.clone()))
++        });
++        own.collect()
++    }
++
+     pub fn number(&self, name: &str, default: i32) -> Result<i32> {
+         let Some(value) = self.text(name) else { return Ok(default) };
+         value.trim().parse().with_context(|| format!("{name} is {value:?}"))
+````
+
+`crates/storage/Cargo.toml` (new):
+
+````toml
+[package]
+name = "shs-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hadoop-native.workspace = true
+hdfs-native.workspace = true
+object_store.workspace = true
+shs-format = { path = "../format" }
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+````
+
+`crates/storage/src/cache.rs` (new):
+
+````rust
+//! Keeps parts of files in memory. A page makes several small reads of a history file, and each
+//! would be a request.
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use shs_format::place::{Entry, Listed, Remote};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Files are read and kept in pieces of this size, so that most history files are one piece.
+const PIECE: u64 = 1 << 20;
+
+/// The address of a file, its size, when it changed, and which piece of it.
+type Key = (Arc<str>, u64, i64, u64);
+
+pub struct Cache {
+    limit: usize,
+    kept: Mutex<Kept>,
+}
+
+#[derive(Default)]
+struct Kept {
+    pieces: HashMap<Key, (Bytes, u64)>,
+    /// By when they were last used.
+    order: BTreeMap<u64, Key>,
+    size: usize,
+    clock: u64,
+}
+
+impl Cache {
+    pub fn new(limit: usize) -> Self {
+        Self { limit, kept: Mutex::default() }
+    }
+
+    fn get(&self, key: &Key) -> Option<Bytes> {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        let Kept { pieces, order, clock, .. } = &mut *kept;
+        let (bytes, used) = pieces.get_mut(key)?;
+        *clock += 1;
+        order.remove(used);
+        order.insert(*clock, key.clone());
+        *used = *clock;
+        Some(bytes.clone())
+    }
+
+    fn put(&self, key: Key, bytes: Bytes) {
+        let mut kept = self.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.clock += 1;
+        let clock = kept.clock;
+        kept.size += bytes.len();
+        if let Some((old, used)) = kept.pieces.insert(key.clone(), (bytes, clock)) {
+            kept.size -= old.len();
+            kept.order.remove(&used);
+        }
+        kept.order.insert(clock, key);
+        while kept.size > self.limit
+            && let Some((_, oldest)) = kept.order.pop_first()
+            && let Some((old, _)) = kept.pieces.remove(&oldest)
+        {
+            kept.size -= old.len();
+        }
+    }
+}
+
+/// Storage whose reads go through a cache.
+pub struct Cached<R> {
+    remote: R,
+    cache: Arc<Cache>,
+}
+
+impl<R: Remote> Cached<R> {
+    pub fn new(remote: R, cache: Arc<Cache>) -> Self {
+        Self { remote, cache }
+    }
+}
+
+impl<R: Remote> Remote for Cached<R> {
+    fn url(&self) -> &str {
+        self.remote.url()
+    }
+
+    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+        self.remote.entry(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        self.remote.list(path)
+    }
+
+    fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        self.remote.folders(path, known)
+    }
+
+    fn read(&self, path: &str, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let end = offset.checked_add(len as u64).filter(|end| *end <= entry.size);
+        let end = end.context("this is past the end of the file")?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let address: Arc<str> = format!("{}{path}", self.url()).into();
+        let key = |piece| (address.clone(), entry.size, entry.modified, piece);
+        let numbers = offset / PIECE..(end - 1) / PIECE + 1;
+        let mut pieces: Vec<_> = numbers.clone().map(|piece| self.cache.get(&key(piece))).collect();
+        // One request for everything from the first to the last piece that is missing.
+        if let Some(first) = pieces.iter().position(Option::is_none) {
+            let last = pieces.iter().rposition(Option::is_none).unwrap_or(first);
+            let from = (numbers.start + first as u64) * PIECE;
+            let until = ((numbers.start + last as u64 + 1) * PIECE).min(entry.size);
+            let read = self.remote.read(path, entry, from, (until - from) as usize)?;
+            ensure!(read.len() as u64 == until - from, "the file has become shorter");
+            for (at, bytes) in read.chunks(PIECE as usize).enumerate() {
+                // A copy, so that dropping a piece frees its memory.
+                let bytes = Bytes::copy_from_slice(bytes);
+                self.cache.put(key(numbers.start + (first + at) as u64), bytes.clone());
+                pieces[first + at] = Some(bytes);
+            }
+        }
+        let mut found = Vec::with_capacity(len);
+        for (number, piece) in numbers.zip(pieces) {
+            let piece = piece.context("a piece is missing")?;
+            let start = number * PIECE;
+            let from = offset.saturating_sub(start) as usize;
+            let until = ((end - start) as usize).min(piece.len());
+            found.extend_from_slice(&piece[from..until]);
+        }
+        Ok(found)
+    }
+
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        self.remote.open(path)
+    }
+
+    fn put(&self, path: &str, from: &Path) -> Result<()> {
+        self.remote.put(path, from)
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        self.remote.remove(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of 5 MiB and a bit, which counts the requests.
+    struct Numbers(Mutex<Vec<(u64, usize)>>);
+
+    const SIZE: usize = (5 << 20) + 10;
+
+    fn byte(at: usize) -> u8 {
+        (at / 1000 + at) as u8
+    }
+
+    impl Remote for Numbers {
+        fn url(&self) -> &str {
+            "test://"
+        }
+        fn entry(&self, _: &str) -> Result<Option<Entry>> {
+            unreachable!()
+        }
+        fn list(&self, _: &str) -> Result<Vec<Entry>> {
+            unreachable!()
+        }
+        fn folders(&self, _: &str, _: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+            unreachable!()
+        }
+        fn read(&self, _: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+            self.0.lock().unwrap().push((offset, len));
+            Ok((offset as usize..offset as usize + len).map(byte).collect())
+        }
+        fn open(&self, _: &str) -> Result<Box<dyn Read + Send>> {
+            unreachable!()
+        }
+        fn put(&self, _: &str, _: &Path) -> Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn reads_whole_pieces_once_and_forgets_the_oldest() {
+        const MB: usize = PIECE as usize;
+        let cache = Arc::new(Cache::new(3 * MB));
+        let file = Cached::new(Numbers(Mutex::default()), cache.clone());
+        let entry = Entry { name: "a".into(), folder: false, size: SIZE as u64, modified: 1 };
+        let read = |offset: usize, len: usize| {
+            let bytes = file.read("/a", &entry, offset as u64, len).unwrap();
+            assert!(bytes.iter().copied().eq((offset..offset + len).map(byte)), "{offset} {len}");
+            std::mem::take(&mut *file.remote.0.lock().unwrap())
+        };
+        assert_eq!(read(SIZE - 12, 12), [(4 << 20, MB + 10)]);
+        assert_eq!(read(SIZE - 100, 50), []);
+        assert_eq!(read(10, 0), []);
+        assert_eq!(read(MB - 1, 2), [(0, 2 * MB)]);
+        assert_eq!(read(5, 10), []);
+        // The last piece was used the longest ago, so it had to go.
+        assert_eq!(read(SIZE - 100, 1), []);
+        assert_eq!(read(SIZE - 1, 1), [(5 << 20, 10)]);
+        // Now it is there again in place of the second one.
+        assert_eq!(read(0, SIZE), [(1 << 20, 3 * MB)]);
+        assert!(cache.kept.lock().unwrap().size <= 3 * MB);
+        assert!(file.read("/a", &entry, SIZE as u64 - 1, 2).is_err());
+        let newer = Entry { modified: 2, ..entry.clone() };
+        file.read("/a", &newer, 0, 1).unwrap();
+        assert_eq!(file.remote.0.lock().unwrap().len(), 1);
+    }
+}
+````
+
+`crates/storage/src/hdfs.rs` (new):
+
+````rust
+//! HDFS without Kerberos. Hadoop's own files say where its servers are.
+use crate::{stream, wait};
+use anyhow::{Result, ensure};
+use bytes::Bytes;
+use hadoop_native::config::Configuration;
+use hdfs_native::client::FileStatus;
+use hdfs_native::{Client, ClientBuilder, HdfsError, WriteOptions};
+use shs_format::place::{Entry, Listed, Remote};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// How much is sent at once.
+const PIECE: usize = 1 << 20;
+/// A folder that changed this long ago has changed for the last time when its time stays the same,
+/// also if the clocks differ a little. In milliseconds.
+const SETTLED: i64 = 60_000;
+
+/// Someone may be waiting for a page. Hadoop's default of 15 can take minutes.
+const ATTEMPTS: (&str, &str) = ("dfs.client.failover.max.attempts", "5");
+
+pub struct Hdfs {
+    url: String,
+    client: Client,
+}
+
+impl Hdfs {
+    pub fn new(url: &str, host: &str, settings: &Configuration) -> Result<Self> {
+        let mut settings: HashMap<_, _> = settings.iter().collect();
+        settings.entry(ATTEMPTS.0).or_insert(ATTEMPTS.1);
+        let mut builder = ClientBuilder::new().with_config(settings);
+        if !host.is_empty() {
+            builder = builder.with_url(url); // else it is `fs.defaultFS`
+        }
+        Ok(Self { url: url.to_owned(), client: builder.build()? })
+    }
+}
+
+fn entry(status: &FileStatus) -> Entry {
+    let name = status.path.rsplit('/').next().unwrap_or_default().into();
+    let modified = status.modification_time as i64;
+    Entry { name, folder: status.isdir, size: status.length as u64, modified }
+}
+
+impl Remote for Hdfs {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+        match wait(self.client.get_file_info(path)) {
+            Ok(status) => Ok(Some(entry(&status))),
+            Err(HdfsError::FileNotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        Ok(wait(self.client.list_status(path, false))?.iter().map(entry).collect())
+    }
+
+    /// A folder has a time, which changes with each file that comes, goes or gets a new name.
+    fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+        let mut found = Vec::new();
+        for folder in self.list(path)?.into_iter().filter(|entry| entry.folder) {
+            if folder.modified < now - SETTLED && known(&folder) {
+                found.push((folder, None));
+                continue;
+            }
+            let path = format!("{}/{}", path.trim_end_matches('/'), folder.name.to_string_lossy());
+            let files = self.list(&path).ok();
+            found.push((folder, files));
+        }
+        Ok(found)
+    }
+
+    fn read(&self, path: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        wait(async {
+            let file = self.client.read(path).await?;
+            ensure!(offset as usize + len <= file.file_length(), "the file has become shorter");
+            Ok(file.read_range(offset as usize, len).await?.into())
+        })
+    }
+
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        let file = wait(self.client.read(path))?;
+        Ok(stream::read(Box::pin(file.read_range_stream(0, file.file_length()))))
+    }
+
+    fn put(&self, path: &str, from: &Path) -> Result<()> {
+        let mut input = std::fs::File::open(from)?;
+        let part = format!("{path}.tmp");
+        wait(async {
+            // As Spark does for event logs.
+            let options = WriteOptions::default().overwrite(true).permission(0o660);
+            let mut file = self.client.create(&part, options).await?;
+            let mut piece = vec![0; PIECE];
+            loop {
+                let read = input.read(&mut piece)?;
+                if read == 0 {
+                    break;
+                }
+                file.write_bytes(Bytes::copy_from_slice(&piece[..read])).await?;
+            }
+            file.close().await?;
+            self.client.rename(&part, path, true).await?;
+            Ok(())
+        })
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        wait(self.client.delete(path, false))?;
+        Ok(())
+    }
+}
+````
+
+`crates/storage/src/lib.rs` (new):
+
+````rust
+//! Files on S3 and HDFS, for the server. Hadoop's settings say how to reach them, as for Spark.
+mod cache;
+mod hdfs;
+mod s3;
+mod stream;
+
+use anyhow::{Context, Result, bail};
+use cache::Cached;
+use hadoop_native::config::Configuration;
+use shs_format::place::{Place, Remote};
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use tokio::runtime::Runtime;
+
+/// How much of the files that were read stays in memory.
+const CACHE_BYTES: usize = 256 << 20;
+
+/// Opens places by their address.
+pub struct Storage {
+    settings: HashMap<String, String>,
+    cache: Arc<cache::Cache>,
+    /// By the start of the address, such as `s3a://bucket`.
+    opened: Mutex<HashMap<String, Arc<dyn Remote>>>,
+}
+
+impl Storage {
+    /// Uses these settings of Hadoop, such as `fs.s3a.endpoint`, and those in the files of
+    /// `HADOOP_CONF_DIR`. As in Spark, a key for S3 in the environment comes before those files.
+    pub fn new(mut settings: HashMap<String, String>) -> Self {
+        let names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"];
+        if let [Ok(key), Ok(secret), token] = names.map(std::env::var)
+            && !settings.contains_key("fs.s3a.access.key")
+        {
+            settings.insert("fs.s3a.access.key".into(), key);
+            settings.insert("fs.s3a.secret.key".into(), secret);
+            settings.insert("fs.s3a.session.token".into(), token.unwrap_or_default());
+        }
+        Self { settings, cache: Arc::new(cache::Cache::new(CACHE_BYTES)), opened: Mutex::default() }
+    }
+
+    /// Finds a file or folder by an address with `s3a:`, `hdfs:` or `file:`, or by a path on a disk.
+    /// Doesn't check that it is there.
+    pub fn place(&self, address: &str) -> Result<Place> {
+        let Some((scheme, rest)) = address.split_once(":/") else {
+            return Ok(Place::from(address));
+        };
+        if scheme == "file" {
+            return Ok(Place::from(&format!("/{}", rest.trim_start_matches('/'))));
+        }
+        let rest =
+            rest.strip_prefix('/').with_context(|| format!("{address} is not an address"))?;
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let url = format!("{scheme}://{host}");
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(remote) = opened.get(&url) {
+            return Ok(Place::remote(remote.clone(), path));
+        }
+        let context = || format!("open {url}");
+        let settings = Configuration::new(None, Some(self.settings.clone()));
+        let settings = settings.context("read the files of HADOOP_CONF_DIR")?;
+        let remote: Arc<dyn Remote> = match scheme {
+            "s3a" | "s3" | "s3n" => {
+                let s3 = s3::S3::new(&url, host, &settings).with_context(context)?;
+                Arc::new(Cached::new(s3, self.cache.clone()))
+            }
+            "hdfs" => {
+                let hdfs = hdfs::Hdfs::new(&url, host, &settings).with_context(context)?;
+                Arc::new(Cached::new(hdfs, self.cache.clone()))
+            }
+            _ => bail!("{address} is on storage that is not supported. Use s3a, hdfs, or a disk."),
+        };
+        opened.insert(url, remote.clone());
+        Ok(Place::remote(remote, path))
+    }
+}
+
+/// The clients are asynchronous, and the rest of the server's work is not. This must not be called
+/// from asynchronous code.
+fn wait<T>(work: impl Future<Output = T>) -> T {
+    runtime().block_on(work)
+}
+
+fn runtime() -> &'static Runtime {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| Runtime::new().expect("the system can start threads"))
+}
+````
+
+`crates/storage/src/s3.rs` (new):
+
+````rust
+//! S3 and storage with the same interface, with the settings of Hadoop's S3A.
+use crate::{stream, wait};
+use anyhow::{Result, ensure};
+use futures_util::TryStreamExt;
+use hadoop_native::config::Configuration;
+use object_store::aws::{AmazonS3, AmazonS3Builder, resolve_bucket_region};
+use object_store::path::Path as Key;
+use object_store::{
+    ClientOptions, Error, ObjectMeta, ObjectStore, ObjectStoreExt, RetryConfig, WriteMultipart,
+};
+use shs_format::place::{Entry, Listed, Remote};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+/// Someone may be waiting for a page.
+const RETRY: Duration = Duration::from_secs(30);
+/// Above this, a file is sent in several requests.
+const PART: usize = 16 << 20;
+
+pub struct S3 {
+    url: String,
+    store: AmazonS3,
+}
+
+impl S3 {
+    pub fn new(url: &str, bucket: &str, settings: &Configuration) -> Result<Self> {
+        ensure!(!bucket.is_empty(), "the address has no bucket");
+        let get = |name: &str| {
+            let own = settings.get(&format!("fs.s3a.bucket.{bucket}.{name}"));
+            let value = own.or_else(|| settings.get(&format!("fs.s3a.{name}")));
+            value.map(str::trim).filter(|value| !value.is_empty())
+        };
+        // Without a key in the settings, this finds one in the environment, or asks the machine.
+        let mut builder = AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            .with_retry(RetryConfig { retry_timeout: RETRY, ..Default::default() });
+        if let (Some(key), Some(secret)) = (get("access.key"), get("secret.key")) {
+            builder = builder.with_access_key_id(key).with_secret_access_key(secret);
+            if let Some(token) = get("session.token") {
+                builder = builder.with_token(token);
+            }
+        }
+        let providers = get("aws.credentials.provider").unwrap_or_default();
+        if providers.ends_with("AnonymousAWSCredentialsProvider") {
+            builder = builder.with_skip_signature(true);
+        }
+        let endpoint = get("endpoint").filter(|endpoint| *endpoint != "s3.amazonaws.com");
+        if let Some(endpoint) = endpoint {
+            let plain = get("connection.ssl.enabled").is_some_and(|value| value == "false");
+            let endpoint = match endpoint.contains("://") {
+                true => endpoint.to_owned(),
+                false => format!("{}://{endpoint}", if plain { "http" } else { "https" }),
+            };
+            let by_path = get("path.style.access").is_some_and(|value| value == "true");
+            let (scheme, host) = endpoint.split_once("://").unwrap_or_default();
+            builder = builder.with_allow_http(scheme == "http");
+            builder = builder.with_virtual_hosted_style_request(!by_path);
+            builder = builder.with_endpoint(match by_path {
+                true => endpoint,
+                false => format!("{scheme}://{bucket}.{host}"),
+            });
+        }
+        let region = get("endpoint.region").map(str::to_owned).or_else(|| {
+            let known = ["AWS_REGION", "AWS_DEFAULT_REGION"].map(std::env::var);
+            if endpoint.is_some() || known.iter().any(Result::is_ok) {
+                return None;
+            }
+            // S3 tells it to anyone. If that fails, the first request says what is wrong.
+            wait(resolve_bucket_region(bucket, &ClientOptions::default())).ok()
+        });
+        if let Some(region) = region {
+            builder = builder.with_region(region);
+        }
+        Ok(Self { url: url.to_owned(), store: builder.build()? })
+    }
+}
+
+fn key(path: &str) -> Result<Key> {
+    Ok(Key::parse(path)?)
+}
+
+fn file(name: &str, meta: &ObjectMeta) -> Entry {
+    let modified = meta.last_modified.timestamp_millis();
+    Entry { name: name.into(), folder: false, size: meta.size, modified }
+}
+
+fn folder(name: &str) -> Entry {
+    Entry { name: name.into(), folder: true, size: 0, modified: 0 }
+}
+
+impl Remote for S3 {
+    fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn entry(&self, path: &str) -> Result<Option<Entry>> {
+        let key = key(path)?;
+        let name = key.filename().unwrap_or_default();
+        match wait(self.store.head(&key)) {
+            Ok(meta) => return Ok(Some(file(name, &meta))),
+            Err(Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let first = wait(self.store.list(Some(&key)).try_next())?;
+        Ok(first.map(|_| folder(name)))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        let base = key(path)?;
+        let found = wait(self.store.list_with_delimiter(Some(&base)))?;
+        let folders = found.common_prefixes.iter().filter_map(|key| key.filename()).map(folder);
+        // Hadoop makes an empty file for a folder, which has the folder's name here.
+        let files = found.objects.iter().filter(|meta| meta.location != base);
+        let files = files.filter_map(|meta| Some(file(meta.location.filename()?, meta)));
+        Ok(folders.chain(files).collect())
+    }
+
+    /// A request gives 1,000 files whichever folder they are in, so this asks for all of them.
+    fn folders(&self, path: &str, _: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>> {
+        let base = key(path)?;
+        let all: Vec<_> = wait(self.store.list(Some(&base)).try_collect())?;
+        let mut folders: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
+        for meta in &all {
+            let Some(names) = meta.location.prefix_match(&base) else { continue };
+            let names: Vec<_> = names.collect();
+            if let [folder, name] = &names[..] {
+                let files = folders.entry(folder.as_ref().to_owned()).or_default();
+                files.push(file(name.as_ref(), meta));
+            }
+        }
+        Ok(folders.into_iter().map(|(name, files)| (folder(&name), Some(files))).collect())
+    }
+
+    fn read(&self, path: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let key = key(path)?;
+        Ok(wait(self.store.get_range(&key, offset..offset + len as u64))?.into())
+    }
+
+    fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
+        let found = wait(self.store.get(&key(path)?))?;
+        Ok(stream::read(found.into_stream()))
+    }
+
+    fn put(&self, path: &str, from: &Path) -> Result<()> {
+        let key = key(path)?;
+        let mut input = std::fs::File::open(from)?;
+        if input.metadata()?.len() <= PART as u64 {
+            wait(self.store.put(&key, std::fs::read(from)?.into()))?;
+            return Ok(());
+        }
+        wait(async {
+            let upload = self.store.put_multipart(&key).await?;
+            let mut upload = WriteMultipart::new_with_chunk_size(upload, PART);
+            let mut piece = vec![0; PART];
+            loop {
+                let read = match input.read(&mut piece) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(error) => {
+                        upload.abort().await?;
+                        return Err(error.into());
+                    }
+                };
+                upload.wait_for_capacity(4).await?;
+                upload.write(&piece[..read]);
+            }
+            upload.finish().await?;
+            Ok(())
+        })
+    }
+
+    fn remove(&self, path: &str) -> Result<()> {
+        Ok(wait(self.store.delete(&key(path)?))?)
+    }
+}
+````
+
+`crates/storage/src/stream.rs` (new):
+
+````rust
+//! Reads a file from its start, some way ahead of who uses it.
+use crate::runtime;
+use bytes::{Buf, Bytes};
+use futures_util::{Stream, StreamExt};
+use std::fmt::Display;
+use std::io::{Error, Read, Result};
+use tokio::sync::mpsc::{Receiver, channel};
+
+/// How many pieces wait. The clients make them from 8 KiB to a few MiB large.
+const AHEAD: usize = 64;
+
+struct Pieces {
+    pieces: Receiver<Result<Bytes>>,
+    piece: Bytes,
+}
+
+pub fn read(
+    stream: impl Stream<Item = std::result::Result<Bytes, impl Display>> + Send + Unpin + 'static,
+) -> Box<dyn Read + Send> {
+    let (send, pieces) = channel(AHEAD);
+    let mut stream = stream.map(|piece| piece.map_err(|error| Error::other(error.to_string())));
+    runtime().spawn(async move {
+        while let Some(piece) = stream.next().await {
+            let failed = piece.is_err();
+            // Nobody is there when the reader has seen enough.
+            if send.send(piece).await.is_err() || failed {
+                return;
+            }
+        }
+    });
+    Box::new(Pieces { pieces, piece: Bytes::new() })
+}
+
+impl Read for Pieces {
+    fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        while self.piece.is_empty() {
+            match self.pieces.blocking_recv() {
+                Some(piece) => self.piece = piece?,
+                None => return Ok(0),
+            }
+        }
+        let len = buffer.len().min(self.piece.len());
+        self.piece.copy_to_slice(&mut buffer[..len]);
+        Ok(len)
+    }
+}
+````
+
+- [ ] **Step 4: Run `cargo test --workspace`**
+
+Expected: PASS, 209 tests, and one is ignored. Then `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass too.
+
+- [ ] **Step 5: Run the ignored test on real storage**
+
+For S3, start MinIO with a bucket `shs`. For HDFS, start a name node and a data node, for example `MiniDFSCluster` from `hadoop-client-minicluster` 3.4.1. Then run, each with an empty folder:
+
+```bash
+SHS_TEST_FOLDER=s3a://shs/test SHS_TEST_SETTINGS='fs.s3a.endpoint=http://127.0.0.1:9000 fs.s3a.path.style.access=true fs.s3a.access.key=<key> fs.s3a.secret.key=<secret>' \
+  cargo test -p shs-storage -- --ignored
+SHS_TEST_FOLDER=hdfs://localhost:9000/test cargo test -p shs-storage -- --ignored
+```
+
+Expected: PASS for both.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add -A && git commit -m "feat: read and write on S3 and HDFS"
+```
+
+
+### Task 6: The plugin uploads to S3 and HDFS
+
+**Files:**
+- Modify: `plugin/src/main/scala/org/apache/spark/fasthistory/EventForwarder.scala`
+- Create: `plugin/src/main/scala/org/apache/spark/fasthistory/Upload.scala`
+- Modify: `plugin/src/main/scala/org/apache/spark/fasthistory/WriterProcess.scala`
+
+**Interfaces:**
+- Consumes: the plugin of task 4, and the names of parts of task 5
+- Produces: `spark.fasthistory.dir` can be any address that Hadoop knows; `Upload(local, target, conf)` with `start()` and `finish(complete, end)`
+
+- [ ] **Step 1: Write the code**
+
+`plugin/src/main/scala/org/apache/spark/fasthistory/EventForwarder.scala`:
+
+````diff
+--- a/plugin/src/main/scala/org/apache/spark/fasthistory/EventForwarder.scala
++++ b/plugin/src/main/scala/org/apache/spark/fasthistory/EventForwarder.scala
+@@ -2,11 +2,13 @@ package org.apache.spark.fasthistory
+ 
+ import java.io.IOException
+ import java.net.URI
++import java.nio.file.Files
+ import java.util.concurrent.TimeUnit
+ 
+ import scala.util.control.NonFatal
+ 
+ import org.apache.hadoop.conf.Configuration
++import org.apache.hadoop.fs.Path
+ 
+ import org.apache.spark.{SparkContext, SparkFirehoseListener}
+ import org.apache.spark.internal.Logging
+@@ -24,6 +26,8 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
+ 
+   private val timeout = sc.conf.getTimeAsSeconds(FastHistory.StopTimeout, "60s")
+   @volatile private var process: Option[WriterProcess] = None
++  /** Set when the history file goes to other storage than a disk. */
++  private var upload: Option[Upload] = None
+   private var logger: Option[EventLoggingListener] = None
+   private var started = false
+ 
+@@ -43,7 +47,17 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
+ 
+   private def start(): Unit = {
+     val name = Utils.nameForAppAndAttempt(sc.applicationId, sc.applicationAttemptId)
+-    val writer = WriterProcess.start(sc.conf, dir, name, timeout)
++    val folder = Folders.local(dir) match {
++      case Some(base) => Folders.create(base, dir, name)
++      case None =>
++        val folder = Files.createTempDirectory("fast-history")
++        val upload = new Upload(folder, new Path(dir, name), sc.hadoopConfiguration)
++        // Storage that doesn't answer must not hold up the events, so it has a thread of its own.
++        upload.start()
++        this.upload = Some(upload)
++        folder
++    }
++    val writer = WriterProcess.start(sc.conf, folder, s"$dir/$name")
+     process = Some(writer)
+     val conf = sc.conf.clone().set(EVENT_LOG_ENABLE_ROLLING, false).set(EVENT_LOG_COMPRESS, false)
+     val hadoopConf = new Configuration(sc.hadoopConfiguration)
+@@ -61,7 +75,7 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
+       }
+     logger = Some(events)
+     Dispatcher.addListener(events)
+-    logInfo(s"Writing the history file in ${writer.folder}")
++    logInfo(s"Writing the history file in ${writer.target}")
+   }
+ 
+   def stop(): Unit = {
+@@ -82,7 +96,16 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
+       try logger.foreach(_.stop()) catch {
+         case _: IOException => // the program ended before, which the next line reports
+       }
+-      process.finish(metrics.counter(s"queue.${FastHistory.Queue}.numDroppedEvents").getCount)
++      val dropped = metrics.counter(s"queue.${FastHistory.Queue}.numDroppedEvents").getCount
++      val written = process.finish(dropped, end)
++      val uploaded = upload.forall(_.finish(written, end))
++      if (written && uploaded) {
++        logInfo(s"Wrote the history file in ${process.target}")
++      } else {
++        val reason = if (written) " It could not be uploaded in time." else ""
++        logWarning(s"The history file in ${process.target} is not complete.$reason")
++      }
++      if (upload.nonEmpty) Folders.delete(process.folder)
+     }
+   }
+ }
+````
+
+`plugin/src/main/scala/org/apache/spark/fasthistory/Upload.scala` (new):
+
+````scala
+package org.apache.spark.fasthistory
+
+import java.io.{ByteArrayInputStream, InputStream, IOException, UncheckedIOException}
+import java.nio.channels.{Channels, FileChannel}
+import java.nio.file.{Files, NoSuchFileException, Path}
+import java.nio.file.attribute.FileTime
+import java.util.concurrent.TimeUnit
+
+import scala.util.control.NonFatal
+
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.{CommonPathCapabilities, FileContext, FileSystem, Options, Path => HPath, StreamCapabilities}
+import org.apache.hadoop.fs.permission.FsPermission
+
+import org.apache.spark.internal.Logging
+
+/**
+ * Copies the history file from the driver's disk to `target`, with the access to storage that the
+ * application has. Most storage can't add to a file, so what is new since the last time becomes a
+ * new file, whose name says where it starts. Ten of them become one, and later ten of those.
+ * In the end there is one file with everything.
+ */
+private class Upload(local: Path, target: HPath, conf: Configuration)
+  extends Thread("fast-history-upload") with Logging {
+  import Upload._
+
+  private lazy val fs = target.getFileSystem(conf)
+  // Object stores show a file when it is complete, and take long to rename one. Others are the
+  // opposite in both, and can add to files.
+  private lazy val renames = fs.hasPathCapability(target, CommonPathCapabilities.FS_APPEND)
+  private lazy val files = FileContext.getFileContext(target.toUri, conf)
+
+  /** Where each part starts, and how often it was made from others. */
+  private var parts = Vector.empty[(Long, Int)]
+  private var uploaded = 0L
+  private var lastSave: Option[FileTime] = None
+  /** Whether the file is complete, once the program has ended. */
+  private var ended: Option[Boolean] = None
+  private var prepared = false
+  private var failed = false
+  @volatile private var done = false
+
+  setDaemon(true)
+
+  override def run(): Unit = {
+    try {
+      var next = System.nanoTime()
+      while (waitForEnd().isEmpty) {
+        if (System.nanoTime() >= next) {
+          // The first contact can take long, and doesn't come again.
+          if (!prepared) tryTo(())
+          val start = System.nanoTime()
+          tryTo(save())
+          // At most this part of the time, so that a large application is saved less often.
+          val end = System.nanoTime()
+          next = end + (end - start) * SaveShare
+        }
+      }
+      done = tryTo(if (ended.contains(true)) finishAll() else save())
+      // The application waits for this, so not when the storage never worked.
+      while (!done && prepared) {
+        Thread.sleep(PollMillis)
+        done = tryTo(if (ended.contains(true)) finishAll() else save())
+      }
+    } catch {
+      case error: Throwable => logWarning(s"No history file is written in $target.", error)
+    }
+  }
+
+  /** Storage can be away for a while, so this says it once and lets the caller try again. */
+  private def tryTo(work: => Unit): Boolean = {
+    try {
+      if (!prepared) prepare()
+      prepared = true
+      work
+      failed = false
+    } catch {
+      case error @ (_: IOException | _: UncheckedIOException) =>
+        if (!failed) logWarning(s"Could not write in $target, will try again.", error)
+        failed = true
+    }
+    !failed
+  }
+
+  private def prepare(): Unit = {
+    for (name <- Seq(Done, Index)) {
+      require(!fs.exists(new HPath(target, name)), s"$target already has a history file")
+    }
+    // As Spark does for event logs, whatever the umask is.
+    FileSystem.mkdirs(fs, target, new FsPermission("770"))
+  }
+
+  /** Waits until `end` for the last upload. Returns whether all of the file is there. */
+  def finish(complete: Boolean, end: Long): Boolean = {
+    synchronized {
+      ended = Some(complete)
+      notifyAll()
+    }
+    // 0 would be without a limit.
+    join(math.max(TimeUnit.NANOSECONDS.toMillis(end - System.nanoTime()), 1))
+    done && complete
+  }
+
+  private def waitForEnd(): Option[Boolean] = synchronized {
+    if (ended.isEmpty) wait(PollMillis)
+    ended
+  }
+
+  /** Copies what the program has saved since the last time. */
+  private def save(): Unit = {
+    try {
+      val index = local.resolve(Index)
+      val time = Files.getLastModifiedTime(index)
+      if (!lastSave.contains(time)) {
+        // The program replaces this file as a whole. What it needs is in the other one before that.
+        val bytes = Files.readAllBytes(index)
+        val end = Files.size(local.resolve(Part))
+        if (end > uploaded) {
+          putPart(uploaded, end)
+          parts :+= ((uploaded, 0))
+          uploaded = end
+        }
+        put(Index, new ByteArrayInputStream(bytes))
+        lastSave = Some(time)
+        merge()
+      }
+    } catch {
+      case _: NoSuchFileException => // not saved yet, or complete by now
+    }
+  }
+
+  /** Who has the old index finds the same bytes in the longer part. */
+  private def merge(): Unit = {
+    val last = parts.takeRight(MergeParts)
+    if (last.size == MergeParts && last.forall(_._2 == last.head._2)) {
+      val (start, level) = last.head
+      putPart(start, uploaded)
+      parts = parts.dropRight(MergeParts) :+ ((start, level + 1))
+      last.tail.foreach { case (start, _) => delete(partName(start)) }
+      merge()
+    }
+  }
+
+  private def finishAll(): Unit = {
+    val input = Files.newInputStream(local.resolve(Done))
+    try put(Done, input) finally input.close()
+    (Index +: parts.map { case (start, _) => partName(start) }).foreach(delete)
+  }
+
+  private def putPart(start: Long, end: Long): Unit = {
+    val channel = FileChannel.open(local.resolve(Part))
+    try {
+      channel.position(start)
+      put(partName(start), Channels.newInputStream(channel), end - start)
+    } finally {
+      channel.close()
+    }
+  }
+
+  private def put(name: String, input: InputStream, size: Long = Long.MaxValue): Unit = {
+    val path = new HPath(target, name)
+    val to = if (renames) path.suffix(".tmp") else path
+    val output = fs.create(to, true)
+    try {
+      val buffer = new Array[Byte](1 << 16)
+      var left = size
+      var read = 0
+      while (left > 0 && read >= 0) {
+        output.write(buffer, 0, read)
+        left -= read
+        read = input.read(buffer, 0, math.min(left, buffer.length).toInt)
+      }
+    } catch {
+      case error: Throwable =>
+        // Closing it would make a file of what is there.
+        if (output.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) output.abort()
+        throw error
+    }
+    output.close()
+    if (renames) {
+      fs.setPermission(to, new FsPermission("660"))
+      files.rename(to, path, Options.Rename.OVERWRITE)
+    }
+  }
+
+  /** What stays by mistake does no harm. */
+  private def delete(name: String): Unit =
+    try fs.delete(new HPath(target, name), false) catch {
+      case NonFatal(error) => logInfo(s"Could not delete $name in $target.", error)
+    }
+}
+
+private object Upload {
+  private val Done = "app.shs"
+  private val Part = "app.shs.tmp"
+  private val Index = "index.shs"
+  private val PollMillis = 1000L
+  private val SaveShare = 20
+  private val MergeParts = 10
+
+  private def partName(start: Long): String = f"part-$start%016d.shs"
+}
+````
+
+`plugin/src/main/scala/org/apache/spark/fasthistory/WriterProcess.scala`:
+
+````diff
+--- a/plugin/src/main/scala/org/apache/spark/fasthistory/WriterProcess.scala
++++ b/plugin/src/main/scala/org/apache/spark/fasthistory/WriterProcess.scala
+@@ -1,7 +1,6 @@
+ package org.apache.spark.fasthistory
+ 
+ import java.io.{IOException, OutputStream}
+-import java.net.URI
+ import java.nio.charset.StandardCharsets.UTF_8
+ import java.nio.file.{Files, Path, Paths, StandardCopyOption}
+ import java.nio.file.attribute.PosixFilePermissions
+@@ -12,11 +11,13 @@ import scala.io.Source
+ import scala.jdk.CollectionConverters._
+ import scala.util.control.NonFatal
+ 
++import org.apache.hadoop.fs.{Path => HPath}
++
+ import org.apache.spark.SparkConf
+ import org.apache.spark.internal.Logging
+ 
+ /** Our program, which turns events into a history file. */
+-private class WriterProcess(process: Process, val folder: Path, timeout: Long) extends Logging {
++private class WriterProcess(process: Process, val folder: Path, val target: String) extends Logging {
+   val input: OutputStream = process.getOutputStream
+ 
+   private val messages = new Thread("fast-history-messages") {
+@@ -35,30 +36,33 @@ private class WriterProcess(process: Process, val folder: Path, timeout: Long) e
+ 
+   def kill(): Unit = process.destroyForcibly()
+ 
+-  /** The program ends after its input does. */
+-  def finish(dropped: Long): Unit = {
++  /** The program ends after its input does. Returns whether it did, and all went well. */
++  def finish(dropped: Long, end: Long): Boolean = {
+     try {
+       input.write(s"""{"Event":"SparkFastHistoryEnd","Dropped Events":$dropped}\n""".getBytes(UTF_8))
+       input.close()
+     } catch {
+       case _: IOException => // it ended before, and its own message says why
+     }
+-    if (!process.waitFor(timeout, TimeUnit.SECONDS)) {
+-      logWarning(s"The history file in $folder is still being written.")
+-    } else if (process.exitValue != 0) {
+-      logWarning(s"The history file in $folder is not complete.")
++    if (process.waitFor(end - System.nanoTime(), TimeUnit.NANOSECONDS)) {
++      process.exitValue == 0
+     } else {
+-      logInfo(s"Wrote the history file in $folder")
++      kill()
++      false
+     }
+   }
+ }
+ 
+-private object WriterProcess {
+-  def start(conf: SparkConf, dir: String, name: String, timeout: Long): WriterProcess = {
+-    val uri = new URI(dir)
+-    require(uri.getScheme == null || uri.getScheme == "file",
+-      s"${FastHistory.Dir} is $dir, but only folders on a local or shared disk work so far")
+-    val base = Paths.get(if (uri.getScheme == null) dir else uri.getPath)
++private object Folders {
++  /** The folder `dir`, if it is on a disk. */
++  def local(dir: String): Option[Path] = {
++    val uri = new HPath(dir).toUri
++    if (uri.getScheme == null || uri.getScheme == "file") Some(Paths.get(uri.getPath)) else None
++  }
++
++  /** Makes the folder of one application. */
++  def create(base: Path, dir: String, name: String): Path = {
++    // Else this would write to the container's own disk when the shared one is missing.
+     require(Files.isDirectory(base), s"${FastHistory.Dir} is $dir, which is not a folder")
+     val folder = base.resolve(name)
+     for (file <- Seq("app.shs", "index.shs")) {
+@@ -67,6 +71,19 @@ private object WriterProcess {
+     Files.createDirectories(folder)
+     // As Spark does for event logs, whatever the umask is.
+     Files.setPosixFilePermissions(folder, PosixFilePermissions.fromString("rwxrwx---"))
++    folder
++  }
++
++  /** Deletes a folder that has only files. */
++  def delete(folder: Path): Unit = {
++    folder.toFile.listFiles().foreach(_.delete())
++    Files.delete(folder)
++  }
++}
++
++private object WriterProcess {
++  /** `target` is where the history file goes in the end, for messages. */
++  def start(conf: SparkConf, folder: Path, target: String): WriterProcess = {
+     val settings = conf.getAll.collect {
+       case (key, value) if key.contains(".retained") || key == "spark.fasthistory.saveSeconds" =>
+         s"$key=$value"
+@@ -77,7 +94,7 @@ private object WriterProcess {
+       val command = Seq(program.toString, folder.toString) ++ settings
+       val builder = new ProcessBuilder(command.asJava)
+       builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+-      new WriterProcess(builder.start(), folder, timeout)
++      new WriterProcess(builder.start(), folder, target)
+     } finally {
+       // A running program doesn't need its file.
+       if (own.isEmpty) Files.deleteIfExists(program)
+````
+
+- [ ] **Step 2: Run `plugin/build.sh`**
+
+Expected: a jar of about 2.8 MB
+
+- [ ] **Step 3: Run a job with it on S3 and on HDFS**
+
+Run the job of task 4 with `spark.fasthistory.dir=s3a://shs/history` and with an address on HDFS. For S3, the job needs `hadoop-aws` in the version of its Hadoop, and the settings `spark.hadoop.fs.s3a.*`.
+
+Expected: while it runs, the folder of the job has `index.shs` and at most a few dozen `part-*.shs`. At the end it has only `app.shs`. `shs serve` with the same `spark.fasthistory.dir` shows the job within about 10 seconds, first as incomplete.
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add -A && git commit -m "feat: let the Spark plugin write to S3 and HDFS"
+```
+
+
+### Task 7: Compare it on every Spark version, and write it down
 
 **Files:**
 - Modify: `README.md`
@@ -2801,7 +5753,8 @@ git add -A && git commit -m "feat: add a Spark plugin that writes history files"
 -The goal is a fast history server for Apache Spark, written in Rust. It will convert each event log once into a small indexed file, then serve Spark's UI from that file without replaying the log.
 +The goal is a fast history server for Apache Spark, written in Rust. It converts each event log once into a small indexed file, then serves Spark's UI from that file without replaying the log. New jobs can write that file themselves, with a plugin for Spark 4.0 to 4.4.
  
- The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on local disk in every compression that Spark has:
+-The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on local disk in every compression that Spark has:
++The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on a disk, S3 or HDFS, in every compression that Spark has:
  
  - converting an event log, also one that was cut off when its job died
  - serving these pages, with the same content as in Spark's history server
@@ -2810,10 +5763,25 @@ git add -A && git commit -m "feat: add a Spark plugin that writes history files"
  
  ```bash
  cargo build --release
-@@ -27,6 +28,28 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
+@@ -27,6 +28,45 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
  
  The limits count when a log is converted. To use new ones for old jobs, delete the folder for history files and start again.
  
++## S3 and HDFS
++
++The folders for event logs, for history files, and of the plugin can each be on a disk, on S3 or on HDFS:
++
++```
++target/release/shs --properties-file shs.conf serve s3a://bucket/spark-logs s3a://bucket/converted-logs
++```
++
++The server uses Hadoop's settings, from the files in `HADOOP_CONF_DIR` and from `spark.hadoop.*` in the properties file, as Spark's history server does.
++
++- S3: `fs.s3a.endpoint`, `fs.s3a.endpoint.region`, `fs.s3a.path.style.access`, `fs.s3a.connection.ssl.enabled`, `fs.s3a.access.key`, `fs.s3a.secret.key` and `fs.s3a.session.token`, also for a single bucket (`fs.s3a.bucket.<name>.`). Without a key it uses the one in the environment, or the role of the machine or pod. It doesn't read `~/.aws`.
++- HDFS: the address of the name node, or the name of a high-availability service. `HADOOP_USER_NAME` sets the user. Kerberos is not supported.
++
++It keeps up to 256 MB of what it has read in memory. An event log on HDFS that is still written can only be read up to its last full block.
++
 +## Spark plugin
 +
 +The plugin works with Spark 4.0 to 4.4 and Scala 2.13, on Linux on Intel and ARM. `plugin/build.sh` makes one jar for all of them. Add the jar to the driver, for example with `--jars`, and set:
@@ -2823,18 +5791,20 @@ git add -A && git commit -m "feat: add a Spark plugin that writes history files"
 +spark.fasthistory.dir   /shared/spark-history
 +```
 +
-+The folder must exist, on a disk that the driver and the server share. S3 and HDFS don't work yet. Give the server the same `spark.fasthistory.dir` in its properties file. It looks for changes every 10 seconds, so it also shows jobs that still run.
++The folder can be on S3 (`s3a://bucket/folder`), on HDFS (`hdfs://...`), or on a disk that the driver and the server share, where it must exist. On S3 and HDFS the driver uploads the file with the same access that the job has, so the job needs `hadoop-aws` for S3, as for any other file there. Give the server the same `spark.fasthistory.dir` in its properties file. It looks for changes every 10 seconds, so it also shows jobs that still run.
 +
 +The plugin starts a small program next to the driver and passes it the events that Spark would write to an event log, with the same secrets hidden. The program applies the same rules as the converter. If it fails, the driver's log says why, and the job goes on. More settings:
 +
 +- `spark.fasthistory.saveSeconds` (5): how often a running job is saved. This much can be lost when the driver is killed. For large jobs it takes longer, so that saving takes at most a twentieth of the time.
-+- `spark.fasthistory.stopTimeout` (60s): how long the driver waits at its end for the rest to be written.
++- `spark.fasthistory.stopTimeout` (60s): how long the driver waits at its end for the rest to be written and uploaded.
 +- `spark.fasthistory.writer`: the path of the program, for other systems, or when the driver can't run programs from its temporary folder. `cargo build --release -p shs-writer` makes it.
 +- `spark.scheduler.listenerbus.eventqueue.fasthistory.capacity` (10000): how many events can wait. Spark drops more than that, and the server's log then says how many are missing.
 +
 +The limits, such as `spark.ui.retainedJobs`, come from the settings of the job.
 +
-+`tools/compare_plugin.sh` runs a job with the plugin and an event log, and compares what the server shows for both.
++`tools/compare_plugin.sh` runs a job with the plugin and an event log, and compares what the server shows for both. To test the server's access to real storage, see `crates/storage/tests/remote.rs`.
++
++## Development
 +
  Spark's scripts, styles and images in `crates/web/assets` are unchanged copies from Spark `branch-4.4`. Their licenses are next to them.
  
@@ -2849,21 +5819,24 @@ git add -A && git commit -m "feat: add a Spark plugin that writes history files"
 # history file from the plugin with the one that is converted from the event log.
 # Usage: tools/compare_plugin.sh JAR SPARK_HOME...
 # Needs `cargo build --release`, and Python with selectolax.
+# To write on S3 or HDFS, set WRITTEN to an empty folder there, and HADOOP_CONF_DIR for how to reach it.
+# For S3, JAR can be a list with commas that also has hadoop-aws and the AWS bundle for that Spark.
 set -euo pipefail
-jar=$(realpath "$1")
+jar=$1
 shift
 tools=$(realpath "$(dirname "$0")")
 shs=${CARGO_TARGET_DIR:-$tools/../target}/release/shs
 python=${PYTHON:-python3}
 work=$(mktemp -d)
 mkdir "$work"/{logs,written,none}
+written=${WRITTEN:-$work/written}
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 
 for home in "$@"; do
   SPARK_LOCAL_IP=127.0.0.1 PYSPARK_PYTHON=python3 SPARK_HOME=$home "$home/bin/spark-submit" \
     --master 'local[2]' --jars "$jar" \
     --conf spark.plugins=org.apache.spark.fasthistory.FastHistoryPlugin \
-    --conf spark.fasthistory.dir="$work/written" --conf spark.fasthistory.saveSeconds=1 \
+    --conf spark.fasthistory.dir="$written" --conf spark.fasthistory.saveSeconds=1 \
     --conf spark.eventLog.enabled=true --conf spark.eventLog.dir="$work/logs" \
     --conf spark.ui.enabled=false "$tools/plugin_job.py" > "$work/out.txt" 2>&1 ||
     { tail -20 "$work/out.txt"; exit 1; }
@@ -2872,15 +5845,15 @@ done
 
 port=${PORT:-18401}
 urls=("http://127.0.0.1:$port" "http://127.0.0.1:$((port + 1))")
-echo "spark.fasthistory.dir $work/written" > "$work/written.conf"
+echo "spark.fasthistory.dir $written" > "$work/written.conf"
 "$shs" serve "$work/logs" "$work/converted" "127.0.0.1:$port" &
 "$shs" --properties-file "$work/written.conf" serve "$work/none" "$work/unused" "127.0.0.1:$((port + 1))" &
 sleep 3
 # These differ: when the log was last changed, how long a task ran that never ended, the folder of the
 # logs, and the download of the log.
 "$python" "$tools/compare_api.py" "${urls[@]}" | tail -1 || true
-for app in "$work"/written/*; do
-  "$python" "$tools/compare_pages.py" "${urls[@]}" 5 "$(basename "$app")" || true
+for app in "$work"/logs/*; do
+  "$python" "$tools/compare_pages.py" "${urls[@]}" 5 "${app##*/eventlog_v2_}" || true
 done
 ````
 
@@ -2926,7 +5899,7 @@ spark.stop()
 
 - [ ] **Step 2: Run `cargo build --release && tools/compare_plugin.sh plugin/target/spark-fast-history-0.1.0.jar <Spark 4.0> <4.1> <4.2> <4.3> <4.4>`**
 
-Expected: on each version, the REST API differs only in `lastUpdated`, `lastUpdatedEpoch`, `logSourceName`, `logSourceFullPath`, the `status` of the download of the event log, and `duration` for tasks that never ended. Of the pages, only the first one differs, in the folder of the logs. A Spark from PyPI needs `PYTHONPATH` with its own `pyspark` and `py4j`.
+Expected: on each version, the REST API differs only in `lastUpdated`, `lastUpdatedEpoch`, `logSourceName`, `logSourceFullPath`, the `status` of the download of the event log, and `duration` for tasks that never ended. Of the pages, only the first one differs, in the folder of the logs. A Spark from PyPI needs `PYTHONPATH` with its own `pyspark` and `py4j`. Do the same with `WRITTEN` set to a folder on S3 and on HDFS.
 
 - [ ] **Step 3: Try what can go wrong**
 
@@ -2937,16 +5910,19 @@ Do each of these with a job of some minutes, on 4.0 and 4.4:
 - `kill -9` for `shs-writer` only: the job ends well, and the driver's log says that the file is not complete.
 - `kill -STOP` for `shs-writer`: the job goes on, waits for `spark.fasthistory.stopTimeout` at its end, and its log says that the program is too slow.
 - a folder on a full disk, one that can't be written, and one that already has a file for this job
+- S3 and HDFS that are stopped and started again during the job, stopped before its end, or not there at all
+- a wrong key for S3, and an address such as `gs://bucket/folder`
+- the first two kills again with the files on S3 and on HDFS
 - the Connect server and the JDBC/ODBC server, stopped with SIGTERM. Check that the JDBC/ODBC pages do have statements.
 
-Then run a job with 40,000 short tasks three times each without a log, with an event log, and with the plugin. Compare the time, the CPU of the driver, and the dropped events in `queue.fasthistory.numDroppedEvents`.
+Then run a job with 40,000 short tasks three times each without a log, with an event log, and with the plugin on a disk and on S3. Compare the time, the CPU of the driver, and the dropped events in `queue.fasthistory.numDroppedEvents`.
 
 Expected: no job fails or takes more than 5% longer than with an event log.
 
 - [ ] **Step 4: Compare the applications of the plans before**
 
 Run `tools/compare_api.py`, and `tools/compare_pages.py` for a few applications, against a Spark 4.4 server as in plan 5.
-Expected: no new differences, because tasks 1 to 3 change code that the converter uses.
+Expected: no new differences, because tasks 1, 2, 3 and 5 change code that the converter uses.
 
 - [ ] **Step 5: Commit**
 
