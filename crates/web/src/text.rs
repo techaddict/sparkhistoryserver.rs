@@ -2,7 +2,6 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use maud::{Markup, PreEscaped};
-use shs_format::text::clock_time;
 use std::cmp::Ordering;
 use std::fmt::Write;
 
@@ -78,9 +77,9 @@ pub fn java_order(a: &str, b: &str) -> Ordering {
     a.encode_utf16().cmp(b.encode_utf16())
 }
 
-/// Java's `Double.toString`, for numbers that are not negative.
+/// Java's `Double.toString`.
 pub fn double(value: f64) -> String {
-    if value != 0.0 && !(1e-3..1e7).contains(&value) {
+    if value != 0.0 && !(1e-3..1e7).contains(&value.abs()) {
         let text = format!("{value:E}");
         let (digits, exponent) = text.split_once('E').unwrap_or((&text, "0"));
         let point = if digits.contains('.') { "" } else { ".0" };
@@ -103,11 +102,21 @@ impl Clock {
 
     /// `2015/02/03 16:43:07`.
     pub fn date(&self, ms: i64) -> String {
-        match Timestamp::from_millisecond(ms) {
-            Ok(time) => time.to_zoned(self.0.clone()).strftime("%Y/%m/%d %H:%M:%S").to_string(),
-            // Outside the years that the time zone library knows.
-            Err(_) => clock_time(ms),
-        }
+        // The calendar repeats after 400 years, and the library knows the years up to 9999.
+        const PERIOD: i64 = 146_097 * 86_400_000;
+        let (first, last) = (Timestamp::MIN.as_millisecond(), Timestamp::MAX.as_millisecond());
+        let periods = match ms {
+            ms if ms > last => (ms - last) / PERIOD + 1,
+            ms if ms < first => (ms - first) / PERIOD - 1,
+            _ => 0,
+        };
+        let time = Timestamp::from_millisecond(ms - periods * PERIOD).expect("a known year");
+        let time = time.to_zoned(self.0.clone());
+        // Java counts the years before 1 backwards, and puts a sign before more than four digits.
+        let year = i64::from(time.year()) + periods * 400;
+        let year = if year < 1 { 1 - year } else { year };
+        let sign = if year > 9999 { "+" } else { "" };
+        format!("{sign}{year:04}{}", time.strftime("/%m/%d %H:%M:%S"))
     }
 
     /// Minutes ahead of UTC now.
@@ -142,6 +151,9 @@ mod tests {
             (0.0001, "1.0E-4"),
             (1.5e-5, "1.5E-5"),
             (1e7, "1.0E7"),
+            (-12.5, "-12.5"),
+            (-1.5e-5, "-1.5E-5"),
+            (-1e7, "-1.0E7"),
         ] {
             assert_eq!(double(value), text);
         }
@@ -152,6 +164,15 @@ mod tests {
         let clock = Clock(TimeZone::fixed(jiff::tz::offset(-8)));
         assert_eq!(clock.date(1_422_981_787_191), "2015/02/03 08:43:07");
         assert_eq!(clock.offset(), -480);
-        assert_eq!(Clock::utc().date(i64::MAX), clock_time(i64::MAX));
+        for (ms, text) in [
+            (253_402_300_800_000, "9999/12/31 16:00:00"),
+            (253_402_329_600_000, "+10000/01/01 00:00:00"),
+            (-62_135_568_000_000, "0001/01/01 00:00:00"),
+            (-62_135_568_000_001, "0001/12/31 23:59:59"),
+            (i64::MAX, "+292278994/08/16 23:12:55"),
+            (i64::MIN, "+292275056/05/16 08:47:04"),
+        ] {
+            assert_eq!(clock.date(ms), text, "{ms}");
+        }
     }
 }
