@@ -2,10 +2,10 @@
 
 The goal is a fast history server for Apache Spark, written in Rust. It will convert each event log once into a small indexed file, then serve Spark's UI from that file without replaying the log.
 
-Most of the UI works: the list of applications and the pages for jobs, stages, storage, the environment and executors. The pages for SQL, Structured Streaming, Spark Connect and JDBC/ODBC are not there yet. These parts work, for event logs on local disk in every compression that Spark has:
+The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on local disk in every compression that Spark has:
 
 - converting an event log, also one that was cut off when its job died
-- serving those pages, with the same content as in Spark's history server
+- serving these pages, with the same content as in Spark's history server
 - serving Spark's REST API at `/api/v1`, with the same answers as Spark's history server
 
 ```bash
@@ -22,6 +22,8 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
 - `spark.redaction.regex`, which hides secret settings
 - `spark.history.custom.executor.log.url`, which leads to the logs of executors
 - `spark.ui.proxyBase`, the path under which a proxy shows this server
+- `spark.ui.groupSQLSubExecutionEnabled`, which shows SQL queries below the one that started them
+- `spark.sql.streaming.ui.retainedProgressUpdates` and `spark.sql.streaming.ui.enabledCustomMetricList`, for the charts of streaming queries
 
 The limits count when a log is converted. To use new ones for old jobs, delete the folder for history files and start again.
 
@@ -31,7 +33,7 @@ Three tools compare this server with a running Spark history server that reads t
 
 - `tools/compare_api.py` compares the REST API
 - `tools/compare_pages.py` follows every link and compares the HTML
-- `tools/compare_browser.js` opens pages in Chromium, sorts and searches the tables, opens the graphs and timelines, and compares what is on the screen
+- `tools/compare_browser.js` opens pages in Chromium, sorts and searches the tables, opens the graphs, plans and timelines, and compares what is on the screen
 
 - [Design](docs/superpowers/specs/2026-12-23-fast-spark-history-server-design.md)
 - [Plan 1: file format and speed test](docs/superpowers/plans/2026-12-24-history-file-format-and-speed-test.md)

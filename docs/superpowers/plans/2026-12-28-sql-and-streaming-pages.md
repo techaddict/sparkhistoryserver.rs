@@ -10,6 +10,8 @@
 
 **Spec:** [`docs/superpowers/specs/2026-12-23-fast-spark-history-server-design.md`](../specs/2026-12-23-fast-spark-history-server-design.md). This plan completes the pages in step 3 of its build order.
 
+**This plan is built, and the code has moved on.** An agent built each task and another one reviewed it, mostly by comparing strange logs and addresses with a Spark server. The fixes are in commits of their own. The code blocks below show the plan before those fixes, so read the code itself for how things work now. "What the reviews changed" lists what is different.
+
 ## Global Constraints
 
 - The behavior to match is Spark `branch-4.4` at commit `972cdf7a`.
@@ -40,12 +42,12 @@ These files are already in the repository, because they are data or tools and no
 | Plan | Delivers | Done when |
 | --- | --- | --- |
 | 1 to 4 (done) | File format, the whole replay, the REST API, and the pages for jobs, stages, storage, environment and executors | the comparisons find no difference that is not listed |
-| 5 (this one) | The pages for SQL, Structured Streaming, Spark Connect and JDBC/ODBC | the same comparisons match |
+| 5 (this one, done) | The pages for SQL, Structured Streaming, Spark Connect and JDBC/ODBC | the same comparisons match |
 | 6 | S3 and HDFS, conversion in the background, the progress page, new logs while running, the server log page | the same results from S3 and HDFS as from a disk |
 | 7 | The Spark plugin for 4.0 to 4.4 | its files hold the same data as converted logs |
 | 8 | Full match run and the targets | 100% match, apart from the reviewed list |
 
-What we measured with the trial code:
+What we measured with the trial code, before the reviews ("Results" has the numbers of the final code):
 
 | Comparison with a Spark 4.4 server | Result |
 | --- | --- |
@@ -66,8 +68,17 @@ Differences from Spark that we accept, besides those in plans 2 to 4:
   - a part of a plan with two metrics whose names start with "duration"
   - a report of a streaming query with a time or a number that Spark can't read. We leave that report out.
   - a pandas setting whose value is not JSON
+  - a streaming query whose last report has a watermark when an earlier one has none
+  - a metric in `spark.sql.streaming.ui.enabledCustomMetricList` that the state store provider doesn't know
+  - a report where `durationMs`, `eventTime`, or both `sources` and `stateOperators` are null
+  - a Connect or JDBC/ODBC operation or session with a null value such as the user, when Spark sorts by it
 - The search on the SQL list works when a query has no description. Spark's REST API fails then.
-- The session of a JDBC/ODBC client can have any ID. Spark doesn't find one with letters such as `é`.
+- The session of a JDBC/ODBC or Connect client can have any ID. Spark doesn't find one with letters such as `é`. Only the other way round, we don't find one with control characters, which Spark does.
+- A JDBC/ODBC session ID that ends in a lone `%` gives an error 400 in Spark, and the page here.
+- The charts of a streaming query show at most 1,000 different operations, the first by name. Spark shows all, and a log of 2 MB could make a page of 415 MB.
+- A report whose counts, such as `batchDuration`, are null or text is left out. Spark's own writer always writes numbers there.
+- When a report comes twice and the limit of reports is nearly reached, Spark can drop the newer copy too. We keep it.
+- A report that the log has before the start of its query is lost. Spark shows it once the query starts.
 - Two streaming queries that still run and started in the same millisecond can change places when sorted by "Duration". Spark orders them by the time at which it looks at each.
 - Spark's server saves changes to a Connect session or operation that never ended only when 100 ms have passed since the last one, by the clock of the server. So its numbers for those depend on how fast it reads the log. We show the last state.
 - When Spark drops streaming queries because of `spark.sql.streaming.ui.retainedQueries`, those that ended while it read the log within the same millisecond go in any order.
@@ -76,6 +87,37 @@ Differences from Spark that we accept, besides those in plans 2 to 4:
 In one place Spark's own page is broken, and ours is the same: when two batches of a streaming query started at the same time of day, to the millisecond, the script that draws the chart of operations stops with "duplicate key".
 
 "ML Cache" on the Connect page is always "N/A", as in Spark, because only a running application knows it.
+
+## Results
+
+Compared with a Spark server at `972cdf7a` after all fixes. Every difference is in the list above or in an earlier plan:
+
+| Comparison | Result |
+| --- | --- |
+| HTML of the new pages: 29 applications, 15,607 pages | one kind of difference, the words of an error 400 |
+| The same for the odd log and 9 logs that a script made up, about 24,600 pages, half of them with low limits | only listed differences |
+| HTML of the pages of plan 4: 29 applications, 37,837 pages | a default setting that depends on the heap of Spark's server, and the jobs pages of `app-order` and `local-thrift`, which fail in Spark |
+| Browser, new pages: 7 applications, 38 pages, 690 views after steps such as sorting, folding, and searching the plan | no difference |
+| REST API: 32,376 requests | no difference |
+
+One picture of a plan differed in a first browser run and matched in a second one. The SQL lists of `local-thrift` and `app-odd` were left out in the browser, because Spark's REST API, which fills them, fails for these logs.
+
+In logs with low limits and Connect sessions that never end, the numbers of those sessions differ, for the reason in the list above. So those runs use logs in which everything ends.
+
+## What the reviews changed
+
+- The list of streaming queries reads the reports of all queries together. With 10,000 running queries it went from 7.8 s to 0.02 s.
+- The page for JDBC/ODBC makes the texts about jobs only for the rows that it shows. With 2,000 operations and 20,000 jobs in one group it went from 4.5 s and 2.7 GB to 0.35 s and 0.29 GB.
+- The charts of a streaming query are limited to 1,000 operations, see above.
+- Reports with the same time are in the order of Spark's keys, and the last of two equal ones counts. Dates and odd numbers in reports are read as Java reads them.
+- Rows that a sorting leaves equal have the order of Spark's store, which is by UTF-16. `java_order` is now in `shs-format`.
+- Small fixes for odd text: long names cut within an emoji, control characters, blanks that only Java or only Rust trims, and names that look like a script's end.
+
+What matters for plan 6:
+
+- Nothing in the format changed, so a history file made by plan 4 works with the new pages.
+- The server converts all logs and opens all history files before it answers the first request. Plan 6 moves this to the background, and must limit how many files are open.
+- A page makes several small reads from a history file. From S3 each one would be a request, so these files need a local copy or a cache.
 
 ## File Structure
 
