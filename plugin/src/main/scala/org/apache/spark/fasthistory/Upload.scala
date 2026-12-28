@@ -1,10 +1,10 @@
 package org.apache.spark.fasthistory
 
-import java.io.{InputStream, IOException}
+import java.io.{ByteArrayInputStream, InputStream, IOException, RandomAccessFile, SequenceInputStream}
 import java.nio.channels.{Channels, FileChannel}
 import java.nio.file.{Files, NoSuchFileException, Path}
 import java.nio.file.attribute.FileTime
-import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
 
 import scala.util.control.NonFatal
 
@@ -52,9 +52,12 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
   private var failed = false
   /** When the program has ended. */
   private val ended = new CountDownLatch(1)
+  /** Uploads what nobody needs at the end. */
+  private var merger: Option[Thread] = None
   /** Whether all of the file is there. */
   private val result = new CompletableFuture[Boolean]
   @volatile private var over = false
+  @volatile private var readable = false
 
   setDaemon(true)
 
@@ -66,7 +69,11 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
           // The first contact can take long, and doesn't come again.
           val ready = prepared || tryTo(())
           val start = System.nanoTime()
-          val saved = ready && tryTo(save())
+          val saved = ready && tryTo {
+            save()
+            // Also when there is nothing new, as the last time can have failed.
+            merge()
+          }
           val end = System.nanoTime()
           // At most this part of the time, so that a large application is saved less often.
           next = end + (if (saved) (end - start) * SaveShare else RetryNanos)
@@ -149,6 +156,9 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
     result.get()
   }
 
+  /** Whether all that the program wrote is there, although not yet as one file. */
+  def isReadable: Boolean = readable
+
   /** Ends this thread, if the storage lets it. */
   def giveUp(): Unit = {
     over = true
@@ -167,7 +177,7 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
         try {
           val end = Files.size(local.resolve(Part))
           if (end > uploaded) {
-            putPart(uploaded, end)
+            putPart(local.resolve(Part), uploaded, end)
             parts :+= ((uploaded, 0))
             uploaded = end
           }
@@ -176,7 +186,6 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
           input.close()
         }
         lastSave = Some(time)
-        merge()
       }
     } catch {
       case _: NoSuchFileException => // not saved yet, or complete by now
@@ -185,13 +194,33 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
 
   /** Who has the old index finds the same bytes in the longer part. */
   private def merge(): Unit = {
-    val last = parts.takeRight(MergeParts)
-    if (last.size == MergeParts && last.forall(_._2 == last.head._2)) {
-      val (start, level) = last.head
-      putPart(start, uploaded)
-      parts = parts.dropRight(MergeParts) :+ ((start, level + 1))
+    val level = parts.lastOption.fold(0)(_._2)
+    // There are more when it failed before.
+    val (others, last) = parts.splitAt(parts.lastIndexWhere(_._2 != level) + 1)
+    if (last.size >= MergeParts && putMerged(last.head._1, uploaded)) {
+      parts = others :+ ((last.head._1, level + 1))
       last.tail.foreach { case (start, _) => delete(partName(start)) }
       merge()
+    }
+  }
+
+  /**
+   * Returns whether it is there. The end doesn't wait for it, so this has a thread of its own: one that
+   * waits for an answer of S3 can't be interrupted.
+   */
+  private def putMerged(start: Long, end: Long): Boolean = {
+    val work = new FutureTask[Unit](() => putPart(local.resolve(Part), start, end))
+    val thread = new Thread(work, "fast-history-merge")
+    thread.setDaemon(true)
+    thread.start()
+    merger = Some(thread)
+    try {
+      while (!work.isDone && !ended.await(PollMillis / 20, TimeUnit.MILLISECONDS)) {}
+    } finally {
+      thread.interrupt() // helps when it still sends something
+    }
+    try work.isDone && { work.get(); true } catch {
+      case error: ExecutionException => throw error.getCause
     }
   }
 
@@ -199,17 +228,52 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
     val done = local.resolve(Done)
     if (Files.exists(done)) {
       // Also when the program ended before the application. It has written what it had.
+      if (uploaded > 0 && !readable) putRest(done)
       val input = Files.newInputStream(done)
       try put(Done, input) finally input.close()
       result.complete(true)
-      (Index +: parts.map { case (start, _) => partName(start) }).foreach(delete)
+      delete(Index)
+      merger.foreach(_.join(PollMillis)) // else it could still make one
+      try deleteParts() catch {
+        case NonFatal(error) => logInfo(s"Could not delete all parts in $target.", error)
+      }
     } else {
       save()
     }
   }
 
-  private def putPart(start: Long, end: Long): Unit = {
-    val channel = FileChannel.open(local.resolve(Part))
+  /**
+   * Makes the parts as good as the whole file, for which there can be too little time. They have all but
+   * its last blocks and its index, and with its first bytes that is an `index.shs`.
+   */
+  private def putRest(done: Path): Unit = {
+    val file = new RandomAccessFile(done.toFile, "r")
+    val index = try {
+      // At the end: the length of the index, its checksum, and what a history file starts with.
+      val end = file.length - TrailerBytes
+      file.seek(end)
+      end - Integer.toUnsignedLong(Integer.reverseBytes(file.readInt()))
+    } finally {
+      file.close()
+    }
+    if (index > uploaded) {
+      putPart(done, uploaded, index)
+      parts :+= ((uploaded, 0))
+      uploaded = index
+    }
+    val input = Files.newInputStream(done)
+    try {
+      val header = input.readNBytes(HeaderBytes)
+      input.skipNBytes(index - HeaderBytes)
+      put(Index, new SequenceInputStream(new ByteArrayInputStream(header), input))
+    } finally {
+      input.close()
+    }
+    readable = true
+  }
+
+  private def putPart(file: Path, start: Long, end: Long): Unit = {
+    val channel = FileChannel.open(file)
     try {
       channel.position(start)
       put(partName(start), Channels.newInputStream(channel), end - start)
@@ -262,6 +326,9 @@ private object Upload {
   private val RetryNanos = TimeUnit.SECONDS.toNanos(5)
   private val SaveShare = 20
   private val MergeParts = 10
+  // Of `app.shs`, see `container.rs`.
+  private val HeaderBytes = 6
+  private val TrailerBytes = 12
   private val S3Settings = Seq(
     // This tries again itself. S3A would wait longer each time, and could still wait when the storage is
     // back and the application ends.

@@ -48,6 +48,8 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
   @volatile private var over = false
   /** Whether the program takes no more events, although some of its file may still have to be uploaded. */
   @volatile private var full = false
+  /** Whether the program has written all of the file. */
+  @volatile private var written = false
   /** Whether the driver's log says how it ended. */
   @volatile private var told = false
   // What Spark's thread is doing.
@@ -141,9 +143,10 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
     }
     val done = writer.finish(sc.listenerBus.metrics.metricRegistry
       .counter(s"queue.${FastHistory.Queue}.numDroppedEvents").getCount)
+    written = done && event.isEmpty
     val uploaded = upload.forall(_.finish())
     told = !over
-    if (done && event.isEmpty && uploaded) {
+    if (written && uploaded) {
       logInfo(s"Wrote the history file in ${writer.target}")
     } else if (!over) {
       logWarning(s"The history file in ${writer.target} is not complete.")
@@ -209,6 +212,9 @@ private class EventForwarder(sc: SparkContext, dir: String) extends SparkFirehos
           case Some(writer) if writer.hasAll && upload.isEmpty =>
             // It can still end well without us.
             logWarning(s"The history file in ${writer.target} is still being written, but $reason.")
+          case Some(writer) if written && upload.exists(_.isReadable) =>
+            logInfo(s"The history file in ${writer.target} has everything, but may stay in parts, because $reason.")
+            giveUp()
           case writer =>
             logWarning(s"The history file in ${writer.fold(dir)(_.target)} is not complete, because $reason.")
             giveUp()
