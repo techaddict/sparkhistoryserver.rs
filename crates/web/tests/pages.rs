@@ -55,6 +55,22 @@ fn graphs_and_descriptions_with_markup() {
 }
 
 #[test]
+fn a_timeline_can_have_a_limit_below_0() {
+    let limits = ["jobs -4", "stages -5", "tasks -6", "executors -7"]
+        .map(|limit| format!("spark.ui.timeline.{}\n", limit.replace(' ', ".maximum ")));
+    let (site, _store) = site("api/tests/rules/logs", &limits.concat());
+    for (page, notes) in [
+        ("jobs/", ["recent -4 submitted/completed jobs", "recent -7 added/removed executors"]),
+        ("jobs/job/?id=4", ["recent -5 submitted/completed stages", "recent -7 added/removed"]),
+        ("stages/stage/?id=8&attempt=0", ["recent -6 tasks (of ", " total) are shown."]),
+    ] {
+        let page = get(&site, &format!("/history/app-rules/{page}"));
+        assert!(notes.iter().all(|note| page.contains(note)), "{page}");
+        assert!(!page.contains("new Date("), "{page}");
+    }
+}
+
+#[test]
 fn the_list_of_applications_follows_the_settings() {
     let (site, _store) = site(
         "api/tests/rules/logs",

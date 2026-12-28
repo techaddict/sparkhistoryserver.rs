@@ -100,7 +100,8 @@ impl Event<'_> {
 fn executor_scripts(executors: &[ExecutorSummary], page: &AppPage) -> Vec<String> {
     let mut executors: Vec<_> = executors.iter().collect();
     executors.sort_by_key(|executor| executor.remove_time.unwrap_or(executor.add_time));
-    let first = executors.len().saturating_sub(page.request.site.settings.timeline_executors);
+    let limit = most(page.request.site.settings.timeline_executors);
+    let first = executors.len().saturating_sub(limit);
     let mut events = Vec::new();
     for executor in &executors[first..] {
         let id = escape(&executor.id);
@@ -130,6 +131,11 @@ fn executor_scripts(executors: &[ExecutorSummary], page: &AppPage) -> Vec<String
     events
 }
 
+/// A limit below 0 leaves nothing, as in Spark.
+pub fn most(limit: i32) -> usize {
+    limit.max(0) as usize
+}
+
 fn legend(entries: &[(&str, &str)]) -> String {
     let rows = entries.iter().enumerate().map(|(at, (class, name))| {
         let y = 5 + 25 * at;
@@ -152,7 +158,7 @@ pub fn show(
     kind: &Kind,
     mut events: Vec<Event>,
     count: usize,
-    limit: usize,
+    limit: i32,
     executors: &[ExecutorSummary],
 ) -> Markup {
     let settings = &page.request.site.settings;
@@ -161,7 +167,7 @@ pub fn show(
     }
     let now = shs_api::now();
     events.sort_by_key(|event| (event.completed.unwrap_or(now), event.submitted));
-    let first = events.len().saturating_sub(limit);
+    let first = events.len().saturating_sub(most(limit));
     let mut scripts: Vec<_> =
         events[first..].iter().map(|event| event.script(kind, page, now)).collect();
     scripts.extend(executor_scripts(executors, page));
@@ -184,8 +190,8 @@ pub fn show(
         page.app.info.start_time,
         page.request.site.clock.offset()
     );
-    let too_many = |limit: usize, count: usize, what: &str| {
-        html! { @if limit < count {
+    let too_many = |limit: i32, count: usize, what: &str| {
+        html! { @if i64::from(limit) < count as i64 {
             div { strong {
                 "Only the most recent " (limit) " " (what) " (of " (count) " total) are shown."
             } }

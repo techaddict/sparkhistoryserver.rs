@@ -6,7 +6,7 @@ use crate::layout::{Needs, app_page, fact, module};
 use crate::request::{Result, bad, decode};
 use crate::table::required_number;
 use crate::text::{double, escape, escape_js};
-use crate::timeline::zoom_lock;
+use crate::timeline::{most, zoom_lock};
 use maud::{Markup, PreEscaped, html};
 use shs_api::tasks::table::column_sort;
 use shs_api::tasks::{Order, TaskTimes, Tasks};
@@ -178,7 +178,7 @@ fn timeline(page: &AppPage, stage: &StageData, chart: &Chart, order: Order) -> R
     let count = tasks.len();
     let limit = page.request.site.settings.timeline_tasks;
     tasks.sort_by_key(|task| Reverse(task.launch));
-    tasks.truncate(limit);
+    tasks.truncate(most(limit));
 
     let now = shs_api::now();
     let end = |task: &TaskTimes| task.duration.map_or(now, |duration| task.launch + duration);
@@ -198,7 +198,7 @@ fn timeline(page: &AppPage, stage: &StageData, chart: &Chart, order: Order) -> R
             a { "Event Timeline" }
         }
         #(name).collapsed {
-            @if limit < count {
+            @if i64::from(limit) < count as i64 {
                 strong {
                     "Only the most recent " (limit) " tasks (of " (count) " total) are shown."
                 }

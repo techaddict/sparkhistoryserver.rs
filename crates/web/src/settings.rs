@@ -7,10 +7,11 @@ pub struct Settings {
     pub title: String,
     pub max_applications: i32,
     pub timeline: bool,
-    pub timeline_jobs: usize,
-    pub timeline_stages: usize,
-    pub timeline_tasks: usize,
-    pub timeline_executors: usize,
+    /// These can be below 0, which the pages then name as the limit. They show nothing, as for 0.
+    pub timeline_jobs: i32,
+    pub timeline_stages: i32,
+    pub timeline_tasks: i32,
+    pub timeline_executors: i32,
     /// The path under which a proxy shows this server, whatever a request says.
     pub proxy_base: Option<String>,
 }
@@ -36,10 +37,8 @@ impl Settings {
     pub fn from_properties(text: &str) -> Result<Self> {
         let properties = Properties::parse(text)?;
         let default = Self::default();
-        // Spark takes a number below 0 too. It then shows nothing, as for 0.
-        let most = |what: &str, default: usize| -> Result<usize> {
-            let name = format!("spark.ui.timeline.{what}.maximum");
-            Ok(properties.number(&name, default as i32)?.max(0) as usize)
+        let most = |what: &str, default: i32| {
+            properties.number(&format!("spark.ui.timeline.{what}.maximum"), default)
         };
         Ok(Self {
             title: properties.text("spark.history.ui.title").unwrap_or(&default.title).into(),
@@ -70,6 +69,6 @@ mod tests {
         let odd = "spark.ui.timelineEnabled TRUE\nspark.ui.timeline.tasks.maximum -1\n\
                    spark.history.ui.maxApplications -1\n";
         let odd = Settings::from_properties(odd).unwrap();
-        assert_eq!((odd.timeline, odd.timeline_tasks, odd.max_applications), (true, 0, -1));
+        assert_eq!((odd.timeline, odd.timeline_tasks, odd.max_applications), (true, -1, -1));
     }
 }
