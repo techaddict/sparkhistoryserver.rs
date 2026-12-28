@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use roxmltree::{Document, Node, ParsingOptions};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -24,11 +24,13 @@ impl Settings {
     }
 
     fn from_dir(dir: Option<&Path>, own: &HashMap<String, String>) -> Result<Self> {
-        let mut all = HashMap::new();
+        let mut found = Found::default();
         for file in ["core-site.xml", "hdfs-site.xml"] {
             let file = dir.map(|dir| dir.join(file)).filter(|file| file.exists());
-            file.map(|file| read_file(&file, DEEPEST, &mut all)).transpose()?;
+            file.map(|file| read_file(&file, DEEPEST, &mut found)).transpose()?;
         }
+        // Spark sets these in a way that also replaces final ones.
+        let mut all = found.values;
         all.extend(own.clone());
         let filled = all.iter().map(|(name, value)| (name.clone(), fill(value, &all)));
         Ok(Self(filled.collect()))
@@ -84,8 +86,15 @@ fn fill(value: &str, all: &HashMap<String, String>) -> String {
     value
 }
 
-/// A later value replaces an earlier one.
-fn read_file(path: &Path, deeper: usize, all: &mut HashMap<String, String>) -> Result<()> {
+#[derive(Default)]
+struct Found {
+    values: HashMap<String, String>,
+    /// The names of those that no later value replaces.
+    finals: HashSet<String>,
+}
+
+/// A later value replaces an earlier one, unless that is final.
+fn read_file(path: &Path, deeper: usize, found: &mut Found) -> Result<()> {
     let context = || format!("read {}", path.display());
     let text = std::fs::read_to_string(path).with_context(context)?;
     let base = path.parent().unwrap_or(Path::new(""));
@@ -103,10 +112,10 @@ fn read_file(path: &Path, deeper: usize, all: &mut HashMap<String, String>) -> R
     let options =
         ParsingOptions { allow_dtd: true, entity_resolver: Some(&resolver), ..Default::default() };
     let document = Document::parse_with_options(&text, options).with_context(context)?;
-    add(document.root_element(), base, deeper, all).with_context(context)
+    add(document.root_element(), base, deeper, found).with_context(context)
 }
 
-fn add(parent: Node, base: &Path, deeper: usize, all: &mut HashMap<String, String>) -> Result<()> {
+fn add(parent: Node, base: &Path, deeper: usize, found: &mut Found) -> Result<()> {
     for node in parent.children() {
         match node.tag_name().name() {
             "property" => {
@@ -114,19 +123,23 @@ fn add(parent: Node, base: &Path, deeper: usize, all: &mut HashMap<String, Strin
                     let node = node.children().find(|node| node.tag_name().name() == name)?;
                     node.text()
                 };
-                if let (Some(name), Some(value)) = (text("name"), text("value")) {
-                    all.insert(name.trim().to_owned(), value.to_owned());
+                let Some(name) = text("name").map(|name| name.trim().to_owned()) else { continue };
+                if let Some(value) = text("value").filter(|_| !found.finals.contains(&name)) {
+                    found.values.insert(name.clone(), value.to_owned());
+                }
+                if text("final") == Some("true") {
+                    found.finals.insert(name);
                 }
             }
-            "configuration" => add(node, base, deeper, all)?,
+            "configuration" => add(node, base, deeper, found)?,
             "include" => {
                 let name = node.attribute("href").context("an include has no href")?;
                 let file = base.join(local(name));
                 let fallback = node.children().find(|node| node.tag_name().name() == "fallback");
                 ensure!(deeper > 0, "too many files include each other");
                 match fallback {
-                    Some(fallback) if !file.exists() => add(fallback, base, deeper, all)?,
-                    _ => read_file(&file, deeper - 1, all)?,
+                    Some(fallback) if !file.exists() => add(fallback, base, deeper, found)?,
+                    _ => read_file(&file, deeper - 1, found)?,
                 }
             }
             _ => {}
@@ -202,5 +215,33 @@ mod tests {
         write("other.xml", "<configuration><include href=\"core-site.xml\"/></configuration>");
         let error = format!("{:#}", read().err().unwrap());
         assert!(error.ends_with("too many files include each other"), "{error}");
+    }
+
+    /// As Hadoop does it, also with a setting that has no value.
+    #[test]
+    fn a_final_setting_is_not_replaced_by_a_later_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, properties: &[&str]| {
+            let properties = properties.iter().map(|text| format!("<property>{text}</property>"));
+            let text = format!("<configuration>{}</configuration>", properties.collect::<String>());
+            std::fs::write(dir.path().join(name), text).unwrap();
+        };
+        write(
+            "core-site.xml",
+            &[
+                "<name>a</name><value>1</value><final>true</final>",
+                "<name>a</name><value>2</value>",
+                "<name>b</name><value>1</value><final>false</final>",
+                "<name>c</name><final>true</final>",
+                "<name>own</name><value>1</value><final>true</final>",
+            ],
+        );
+        let later =
+            ["a", "b", "c", "own"].map(|name| format!("<name>{name}</name><value>3</value>"));
+        write("hdfs-site.xml", &later.each_ref().map(String::as_str));
+        let own = HashMap::from([("own".to_owned(), "mine".to_owned())]);
+        let settings = Settings::from_dir(Some(dir.path()), &own).unwrap();
+        let found = ["a", "b", "c", "own"].map(|name| settings.get(name).unwrap());
+        assert_eq!(found, [Some("1"), Some("3"), None, Some("mine")]);
     }
 }
