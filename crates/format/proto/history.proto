@@ -83,6 +83,8 @@ message App {
   int32 completed_stages = 15;
   // How many events Spark dropped before our plugin got them, because its queue was full.
   int64 dropped_events = 19;
+  // Why the program of our plugin read no more events before the end, if it did.
+  string stopped = 21;
 }
 
 message Jobs {

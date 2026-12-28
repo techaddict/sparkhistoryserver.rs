@@ -1,4 +1,5 @@
 //! Jobs and stages, after `LiveJob` and `LiveStage` in Spark.
+use super::lazy::Lazy;
 use crate::events::{JobStart, StageInfo, TaskEnd, TaskInfo};
 use crate::metrics::{Metrics, Peaks};
 use crate::reason::Counts;
@@ -160,8 +161,12 @@ struct StageExecutor {
 
 impl StageExecutor {
     fn save(&mut self) {
+        self.saved = Some(self.summary());
+    }
+
+    fn summary(&self) -> ExecutorStageSummary {
         let metrics = &self.metrics.0;
-        self.saved = Some(ExecutorStageSummary {
+        ExecutorStageSummary {
             input_bytes: metrics[m::INPUT_BYTES],
             input_records: metrics[m::INPUT_RECORDS],
             output_bytes: metrics[m::OUTPUT_BYTES],
@@ -174,7 +179,7 @@ impl StageExecutor {
             disk_bytes_spilled: metrics[m::DISK_SPILLED],
             peak_memory_metrics: self.peaks.message(),
             ..self.info.clone()
-        });
+        }
     }
 }
 
@@ -200,7 +205,7 @@ pub struct Stage {
     locality: BTreeMap<String, i64>,
     metrics: Metrics,
     peaks: Peaks,
-    executors: BTreeMap<String, StageExecutor>,
+    executors: BTreeMap<String, Lazy<StageExecutor>>,
     active_by_executor: HashMap<String, i32>,
     speculation: Option<SpeculationStageSummary>,
 }
@@ -252,7 +257,7 @@ impl Stage {
             (None, None) => SKIPPED,
         };
         self.info = info;
-        self.executors.values_mut().for_each(StageExecutor::save);
+        self.executors.values_mut().for_each(|executor| executor.save());
     }
 
     /// Whether the stage ended and so did its tasks, which can happen in either order.
@@ -271,7 +276,7 @@ impl Stage {
 
     fn executor(&mut self, id: &str) -> &mut StageExecutor {
         if !self.executors.contains_key(id) {
-            self.executors.insert(id.to_owned(), StageExecutor::default());
+            self.executors.insert(id.to_owned(), Lazy::default());
         }
         self.executors.get_mut(id).expect("just added")
     }
@@ -365,12 +370,8 @@ impl Stage {
         }
     }
 
-    /// For stages still open at the end of the log.
-    pub fn save_executors(&mut self) {
-        self.executors.values_mut().for_each(StageExecutor::save);
-    }
-
-    pub fn finish(self) -> (StageData, StageDetail) {
+    /// `open` is for stages still open at the end of the log. Their executors are saved now.
+    pub fn finish(self, open: bool) -> (StageData, StageDetail) {
         let metrics = &self.metrics.0;
         let info = self.info;
         let mut accumulators = info.accumulables.user;
@@ -440,8 +441,10 @@ impl Stage {
             locality: self.locality,
             dropped: false,
         };
+        let summary =
+            |e: Lazy<StageExecutor>| if open { Some(e.summary()) } else { e.take().saved };
         let executors = self.executors.into_iter();
-        let executors = executors.filter_map(|(id, e)| Some((id, e.saved?))).collect();
+        let executors = executors.filter_map(|(id, e)| Some((id, summary(e)?))).collect();
         (data, StageDetail { executors, speculation: self.speculation })
     }
 }

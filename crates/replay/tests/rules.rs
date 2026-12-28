@@ -268,3 +268,15 @@ fn an_unfinished_application_was_updated_when_it_was_read() {
     let running: App = history(&[app_start()]).message(BlockKind::App);
     assert!(running.last_updated >= running.log_modified && !running.completed);
 }
+
+#[test]
+fn rows_with_the_same_task_id_stay_in_their_order() {
+    let mut lines = vec![app_start(), job_start(0, &[0]), stage_start(0, "")];
+    for index in 0..100 {
+        for line in [task_start(0, index), task_end(0, index)] {
+            lines.push(line.replace(&format!(r#""Task ID":{index}"#), r#""Task ID":5"#));
+        }
+    }
+    let indexes = history(&lines).tasks(0, 0).ints(shs_format::columns::INDEX).unwrap();
+    assert_eq!(indexes, (0..100).collect::<Vec<_>>());
+}

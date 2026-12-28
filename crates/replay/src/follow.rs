@@ -38,7 +38,7 @@ enum Message {
 /// much is lost when this program is killed. `report` is told what went wrong but didn't end it.
 ///
 /// Stays below `memory` bytes, if the program counts them: what Spark would have dropped is then
-/// left out. If that is not enough, the file ends early.
+/// left out. If that is not enough, or an event is bad, only the end of the application still counts.
 pub fn follow(
     input: impl Read + Send + 'static,
     dir: &Path,
@@ -63,14 +63,15 @@ pub fn follow(
     let mut save_at = Instant::now() + interval;
     let mut saving: Option<JoinHandle<()>> = None;
     let (mut changed, mut stopped) = (false, false);
-    let (mut forgot, mut unsaved) = (false, false);
+    // How much memory was in use after the last try to forget something.
+    let (mut forgot, mut tried) = (false, 0);
     loop {
         // Without an application there is nothing to save yet.
         let can_save = changed && saving.is_none() && state.has_app();
         match next(&messages, can_save.then_some(save_at)) {
             Some(Message::Lines(text)) if !text.is_empty() => {
                 waiting.remove(text.len());
-                changed = true;
+                changed |= !stopped;
                 if stopped {
                     read_end(&text, &mut state);
                 } else {
@@ -83,7 +84,8 @@ pub fn follow(
                     if let Some(problem) = parsed.problem {
                         // As the last line is when Spark was killed.
                         if !(cut_off && matches!(problem.kind, Kind::BrokenEnd)) {
-                            report(&format!("the other events are ignored: {:#}", problem.error));
+                            state.stopped = format!("{:#}", problem.error);
+                            report(&format!("the other events are ignored: {}", state.stopped));
                         }
                         stopped = true;
                         read_end(&chunk.text, &mut state); // it can be in the same lines
@@ -106,15 +108,18 @@ pub fn follow(
                 save_at = save_at.max(Instant::now() + Duration::from_secs(bytes / SAVE_BYTES));
             }
         }
-        if memory::used() > enough {
+        tried = tried.min(memory::used());
+        if !stopped && memory::used() > enough {
             // What a save still needs is only free after it.
             if memory::used() > most
                 && let Some(save) = saving.take()
             {
                 let _ = save.join();
             }
-            if saving.is_none() {
+            // This looks at everything, so not for each event.
+            if saving.is_none() && memory::used() > (tried + memory / 64).min(most) {
                 let got = state.forget_dropped(&mut writer, || memory::used() < enough / 8 * 7)?;
+                tried = memory::used();
                 if got && !std::mem::replace(&mut forgot, true) {
                     report(&format!(
                         "the history needs more than {megabytes} MB of memory, so what Spark's own \
@@ -123,28 +128,21 @@ pub fn follow(
                 }
             }
             if memory::used() > most {
-                report(&format!(
+                state.stopped = format!(
                     "the history needs more than {megabytes} MB of memory also without what Spark's \
-                     own UI drops, so it ends here"
-                ));
-                break;
+                     own UI drops"
+                );
+                report(&format!("{}, so it ends here", state.stopped));
+                stopped = true;
             }
         }
         if can_save && changed && saving.is_none() && Instant::now() >= save_at {
-            // A copy could then need more than there is.
-            if memory::used() > most / 8 * 7 {
-                if !std::mem::replace(&mut unsaved, true) {
-                    report(&format!(
-                        "the history needs most of its {megabytes} MB of memory, so it is saved \
-                         less often while the application runs"
-                    ));
-                }
-                save_at = Instant::now() + interval;
-                continue;
-            }
             changed = false;
             save_at = Instant::now() + interval;
-            match save(&state, &mut writer, dir, &send) {
+            // Events make copies of what they change during the save. When there may be no room for
+            // those, they wait.
+            let wait = memory::used() > most / 2;
+            match save(&mut state, &mut writer, dir, &send, wait) {
                 Ok(thread) => saving = Some(thread),
                 Err(error) => drop(send.send(Message::Saved(Err(error)))),
             }
@@ -156,23 +154,33 @@ pub fn follow(
     state.finish(writer).map(drop)
 }
 
-/// Saves in a thread of its own, so that events don't wait for the disk.
+/// Saves in a thread of its own, so that events don't wait for the disk. With `wait`, this returns
+/// when the thread no longer needs the state.
 fn save(
-    state: &State,
+    state: &mut State,
     writer: &mut Writer,
     dir: &Path,
     send: &Sender<Message>,
+    wait: bool,
 ) -> Result<JoinHandle<()>> {
     let start = Instant::now();
     let (copy, save) = state.save(writer)?;
     let (index, send) = (dir.join(INDEX_NAME), send.clone());
+    let (written, all_written) = channel::<()>();
     let work = move || {
-        let result = copy.finish(save).and_then(|_| Ok(index.metadata()?.len()));
+        let result = copy.write(save);
+        drop(written);
+        let result = result.and_then(|(_, save)| save.finish());
+        let result = result.and_then(|()| Ok(index.metadata()?.len()));
         // As if the file was larger.
         let slow = u64::from(SAVE_SHARE) * start.elapsed().as_millis() as u64 * SAVE_BYTES / 1000;
         let _ = send.send(Message::Saved(result.map(|bytes| bytes.max(slow))));
     };
-    Ok(std::thread::Builder::new().spawn(work)?)
+    let thread = std::thread::Builder::new().spawn(work)?;
+    if wait {
+        let _ = all_written.recv(); // fails when the thread drops the other side
+    }
+    Ok(thread)
 }
 
 /// `None` when it is time to save.

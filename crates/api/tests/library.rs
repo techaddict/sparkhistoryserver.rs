@@ -150,6 +150,14 @@ fn files_of_the_plugin_are_shown_as_they_change() {
     written(&plugin, "app", &[START, ENVIRONMENT, END, dropped], true);
     let lacks = "app lacks 3 events that Spark dropped".to_owned();
     assert_eq!(states(&mut library), (vec![true], vec![lacks]));
+
+    let mut writer = Writer::create(&plugin.join("app")).unwrap();
+    let mut state = State::live(Limits::default());
+    state.apply(parse(START).unwrap().unwrap(), &mut writer).unwrap();
+    state.stopped = "no memory".into();
+    state.finish(writer).unwrap();
+    let lacks = "app lacks its last events: no memory".to_owned();
+    assert_eq!(states(&mut library), (vec![false], vec![lacks]));
     fs::remove_dir_all(plugin.join("app")).unwrap();
     assert_eq!(states(&mut library), (vec![], vec![]));
 }

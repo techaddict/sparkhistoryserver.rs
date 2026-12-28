@@ -7,13 +7,33 @@ use shs_format::proto::{App, Jobs, RddGraph, SqlDetail, SqlExecutions, StageData
 use shs_replay::follow::follow;
 use shs_replay::limits::Limits;
 use shs_replay::memory::Counted;
-use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 #[global_allocator]
-static ALLOCATOR: Counted<System> = Counted(System);
+static ALLOCATOR: Highest = Highest(Counted(System));
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Notes the most memory that was in use.
+struct Highest(Counted<System>);
+
+// SAFETY: the other one does the work.
+unsafe impl GlobalAlloc for Highest {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let new = unsafe { self.0.alloc(layout) };
+        PEAK.fetch_max(shs_replay::memory::used(), Relaxed);
+        new
+    }
+
+    unsafe fn dealloc(&self, memory: *mut u8, layout: Layout) {
+        unsafe { self.0.dealloc(memory, layout) }
+    }
+}
+
 static ALONE: Mutex<()> = Mutex::new(());
 
 const JOBS: u32 = 6000;
@@ -136,5 +156,69 @@ fn ends_the_file_early_when_that_is_not_enough() {
     assert!(problems.last().unwrap().contains("so it ends here"), "{problems:?}");
     let jobs: Jobs = history.message(BlockKind::Jobs);
     assert!(!jobs.jobs.is_empty() && jobs.jobs.len() < JOBS as usize);
-    assert!(!history.message::<App>(BlockKind::App).completed);
+    let app: App = history.message(BlockKind::App);
+    assert_eq!((app.completed, app.end_not_replayed, app.end_time), (true, true, 40));
+    assert!(app.stopped.contains("6 MB of memory"), "{}", app.stopped);
+}
+
+/// Saves a state that takes more than half of the memory, so that there is no room for a second.
+fn is_saved_in(memory: usize, events: impl Iterator<Item = String>) {
+    let _alone = ALONE.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = std::io::pipe().unwrap();
+    let path = dir.path().to_owned();
+    let work = std::thread::spawn(move || {
+        let mut problems = Vec::new();
+        let report = |problem: &str| problems.push(problem.to_owned());
+        let interval = Duration::from_millis(20);
+        follow(input, &path, &Limits::default(), interval, memory, report).unwrap();
+        problems
+    });
+    let before = shs_replay::memory::used();
+    PEAK.store(0, Relaxed);
+    let mut output = BufWriter::new(output);
+    for event in events {
+        writeln!(output, "{event}").unwrap();
+    }
+    writeln!(output, "{}", job_start(77, &[77])).unwrap();
+    output.flush().unwrap();
+    let start = Instant::now();
+    let is_saved = || {
+        let jobs = Reader::open(dir.path()).ok()?.message::<Jobs>(BlockKind::Jobs, 0, 0).unwrap();
+        Some(jobs?.jobs.iter().any(|job| job.job_id == 77))
+    };
+    while is_saved() != Some(true) {
+        assert!(start.elapsed() < Duration::from_secs(20), "it was not saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let used = shs_replay::memory::used() - before;
+    let peak = PEAK.load(Relaxed) - before;
+    drop(output);
+    assert_eq!(work.join().unwrap(), [""; 0]);
+    assert!(used > memory / 2 && peak < memory, "{} KB, then {} KB", used >> 10, peak >> 10);
+}
+
+#[test]
+fn saves_many_cached_blocks_within_its_memory() {
+    let of_rdd = |rdd| {
+        let stage = caching_stage(rdd);
+        let stage = stage.replace(r#""RDD ID":0"#, &format!(r#""RDD ID":{rdd}"#));
+        let block = move |id| block_updated("1", &format!("rdd_{rdd}_{id}"), 1, 10);
+        std::iter::once(stage).chain((0..10_000).map(block))
+    };
+    let start = [app_start(), block_manager_added("1", 0)];
+    is_saved_in(24 << 20, start.into_iter().chain((0..4).flat_map(of_rdd)));
+}
+
+#[test]
+fn saves_many_executors_within_its_memory() {
+    let of_executor = |id: u32| {
+        let executor = id.to_string();
+        let its = format!(r#""Executor ID":"{executor}""#);
+        let tasks = [task_start(0, id), task_end(0, id)];
+        let [start, end] = tasks.map(|task| task.replace(r#""Executor ID":"1""#, &its));
+        [executor_added(&executor), block_manager_added(&executor, 0), start, end]
+    };
+    let start = [app_start(), job_start(0, &[0]), stage_start(0, "")];
+    is_saved_in(24 << 20, start.into_iter().chain((0..5000).flat_map(of_executor)));
 }

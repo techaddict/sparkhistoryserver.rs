@@ -1,5 +1,6 @@
 //! Task rows. They are kept only until their stage ends, then written as one block. While an
 //! application runs, the tasks of a large stage are written in parts before that.
+use super::lazy::Lazy;
 use super::{StageKey, block_key};
 use crate::columns;
 use crate::events::{TaskEnd, TaskInfo, TaskStart};
@@ -25,7 +26,7 @@ pub struct TaskRow {
 
 #[derive(Default, Clone)]
 pub struct Tasks {
-    stages: HashMap<StageKey, StageTasks>,
+    stages: HashMap<StageKey, Lazy<StageTasks>>,
     written: HashSet<StageKey>,
     /// Stages whose tasks were dropped after they were written.
     dropped: BTreeSet<StageKey>,
@@ -121,6 +122,7 @@ impl Tasks {
     /// Drops the `count` tasks of a stage that ended first.
     pub fn drop_oldest(&mut self, key: StageKey, count: usize) {
         let Some(stage) = self.stages.get_mut(&key) else { return };
+        let stage: &mut StageTasks = stage;
         if count < stage.kept.len() {
             stage.kept.select_nth_unstable(count);
         }
@@ -154,14 +156,15 @@ impl Tasks {
         }
         let stage = self.stages.remove(&key).unwrap_or_default();
         self.waiting -= stage.ended.len();
-        self.add(key, stage, writer)
+        self.add(key, stage.take(), writer)
     }
 
     /// Writes the tasks that are left, with those still running. Returns the number of all tasks.
     pub fn finish(&mut self, writer: &mut Writer) -> Result<u64> {
         let mut stages: Vec<_> = std::mem::take(&mut self.stages).into_iter().collect();
         stages.sort_unstable_by_key(|(key, _)| *key);
-        for (key, mut stage) in stages {
+        for (key, stage) in stages {
+            let mut stage = stage.take();
             let running = std::mem::take(&mut stage.running).into_values();
             stage.ended.extend(running.map(|info| TaskRow {
                 info,
@@ -177,7 +180,7 @@ impl Tasks {
     fn add(&mut self, key: StageKey, stage: StageTasks, writer: &mut Writer) -> Result<()> {
         let StageTasks { ended: mut rows, parts, part_dropped, .. } = stage;
         self.count += rows.len() as u64;
-        rows.sort_unstable_by_key(|row| row.info.id);
+        rows.sort_by_key(|row| row.info.id); // an odd log can have one twice
         let mut columns = columns::build(&rows);
         if parts > 0
             && let Some((_, Column::Int(own))) = columns.iter_mut().find(|(id, _)| *id == DROPPED)

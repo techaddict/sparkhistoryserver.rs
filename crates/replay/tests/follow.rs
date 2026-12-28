@@ -68,6 +68,7 @@ fn the_file_has_the_same_as_that_of_the_event_log() {
     let (log, ours) = (history(&events), Reader::open(dir.path()).unwrap());
     let info = app(dir.path()).unwrap();
     assert_eq!((info.completed, info.duration, info.dropped_events), (true, 39, 3));
+    assert_eq!(info.stopped, "");
     assert_eq!(info.last_updated, info.log_modified);
     let jobs: Jobs = ours.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
     assert_eq!(jobs, log.message(BlockKind::Jobs));
@@ -113,6 +114,7 @@ fn nothing_after_a_bad_event_counts_but_the_end() {
     let problems = work.join().unwrap();
     assert!(problems.len() == 1 && problems[0].contains("ignored"), "{problems:?}");
     let info = app(dir.path()).unwrap();
+    assert!(problems[0].ends_with(&info.stopped) && !info.stopped.is_empty(), "{info:?}");
     assert_eq!((info.completed, info.end_not_replayed, info.end_time), (true, true, 40));
 }
 

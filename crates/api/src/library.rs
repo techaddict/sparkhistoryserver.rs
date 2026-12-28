@@ -214,6 +214,10 @@ impl Library {
                         let (id, dropped) = (&app.info.id, app.info.dropped_events);
                         report(&format!("{id} lacks {dropped} events that Spark dropped"));
                     }
+                    if !app.info.stopped.is_empty() {
+                        let (id, reason) = (&app.info.id, &app.info.stopped);
+                        report(&format!("{id} lacks its last events: {reason}"));
+                    }
                     let app = Some(Arc::new(app));
                     Found { modified, file: Some(file), app, problem: None }
                 }
@@ -235,7 +239,8 @@ impl Library {
             if let Some(other) = self.apps.get(&app.info.id).and_then(|known| {
                 known.attempts.iter().find(|other| other.app.info.attempt_id == app.info.attempt_id)
             }) {
-                let lacks = !app.info.completed || app.info.dropped_events > 0;
+                let info = &app.info;
+                let lacks = !info.completed || info.dropped_events > 0 || !info.stopped.is_empty();
                 if other.app.info.completed && lacks {
                     continue;
                 }

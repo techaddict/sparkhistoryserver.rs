@@ -89,18 +89,27 @@ impl Streaming {
         Ok(())
     }
 
+    /// Writes the reports that wait, but not a few small ones.
+    pub fn write_reports(&mut self, writer: &mut Writer) -> Result<()> {
+        for (query, reports) in self.queries.values_mut() {
+            if reports.iter().map(String::len).sum::<usize>() >= REPORT_BYTES {
+                write(query, reports, &mut self.written, writer)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Forgets the queries that Spark dropped, and writes the reports that wait. Returns whether it
     /// forgot any.
     pub fn forget_dropped(&mut self, writer: &mut Writer) -> Result<bool> {
+        self.write_reports(writer)?;
         let before = self.queries.len();
-        for (query, reports) in self.queries.values_mut() {
+        for (query, _) in self.queries.values() {
             if query.dropped {
                 for block in 0..query.report_blocks {
                     self.written.remove(progress_id(query.number, block), writer);
                 }
                 self.kept.forget(&query.run_id);
-            } else if reports.iter().map(String::len).sum::<usize>() >= REPORT_BYTES {
-                write(query, reports, &mut self.written, writer)?;
             }
         }
         self.queries.retain(|_, (query, _)| !query.dropped);

@@ -4,6 +4,7 @@ mod clients;
 mod ended;
 mod executors;
 mod kept;
+mod lazy;
 pub(crate) mod plan;
 mod rdd_graph;
 mod shared;
@@ -23,6 +24,7 @@ use clients::ServerState;
 use ended::Ended;
 use executors::{DRIVER, Executor, is_usable, parse_cpus, task_slots};
 use kept::Kept;
+use lazy::Lazy;
 use prost::Message;
 use rdd_graph::Graphs;
 use shared::Shared;
@@ -53,6 +55,8 @@ pub struct State {
     log_completed: bool,
     log_size: u64,
     pub dropped_events: i64,
+    /// See `App`.
+    pub stopped: String,
     environment: Option<Environment>,
     profiles: BTreeMap<i32, ResourceProfileInfo>,
     cpus_per_task: f64,
@@ -62,16 +66,16 @@ pub struct State {
     /// So that a new stage needn't look at every job there ever was.
     running_jobs: BTreeSet<i32>,
     /// Stages that have not ended, or still have tasks running.
-    stages: BTreeMap<StageKey, Stage>,
+    stages: BTreeMap<StageKey, Lazy<Stage>>,
     /// The keys of `stages`, in the order in which Spark goes through them.
     stage_order: ConcurrentKeys,
     ended_stages: Ended<StageKey, StageData>,
-    executors: BTreeMap<String, Executor>,
+    executors: BTreeMap<String, Lazy<Executor>>,
     /// Removed executors that can still get metrics from a stage.
-    dead_executors: BTreeMap<String, Executor>,
-    removed_executors: BTreeMap<String, ExecutorSummary>,
+    dead_executors: BTreeMap<String, Lazy<Executor>>,
+    removed_executors: BTreeMap<String, Lazy<ExecutorSummary>>,
     processes: BTreeMap<String, ProcessSummary>,
-    rdds: BTreeMap<i32, Rdd>,
+    rdds: BTreeMap<i32, Lazy<Rdd>>,
     tasks: Tasks,
     sql: Sql,
     streaming: Streaming,
@@ -117,6 +121,7 @@ impl State {
             log_completed: true,
             log_size: 0,
             dropped_events: 0,
+            stopped: String::new(),
             environment: None,
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
@@ -181,7 +186,7 @@ impl State {
             Event::BlockUpdated(e) => self.block_updated(&e.info),
             Event::Unpersist(e) => {
                 if let Some(rdd) = self.rdds.remove(&e.rdd) {
-                    rdd.release(&mut self.executors);
+                    rdd.take().release(&mut self.executors);
                 }
             }
             Event::ProcessAdded(e) => self.process_added(e),
@@ -334,7 +339,7 @@ impl State {
     fn executor(&mut self, id: &str, time: i64) -> &mut Executor {
         self.executors.entry(id.to_owned()).or_insert_with(|| {
             self.kept_executors.start_over(&id.to_owned());
-            Executor::new(id, time)
+            Executor::new(id, time).into()
         })
     }
 
@@ -351,7 +356,7 @@ impl State {
         executor.info.is_active = false;
         executor.info.remove_time = Some(e.time);
         executor.info.remove_reason = e.reason;
-        self.removed_executors.insert(e.id.clone(), executor.summary());
+        self.removed_executors.insert(e.id.clone(), executor.summary().into());
         self.executor_saved(&e.id, false);
         self.limit_executors();
         self.drop_from_rdds(&e.id, false);
@@ -499,7 +504,7 @@ impl State {
         } else if let Some(executor) = self.dead_executors.get_mut(id).filter(|_| for_stage)
             && executor.peaks.raise(reading)
         {
-            self.removed_executors.insert(id.to_owned(), executor.summary());
+            self.removed_executors.insert(id.to_owned(), executor.summary().into());
             self.executor_saved(id, false);
         }
         if let Some(state) = self.stages.get_mut(&stage)
@@ -539,7 +544,7 @@ impl State {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 self.kept_stages.start_over(&key);
                 self.stage_order.insert(key);
-                entry.insert(Stage::new(info))
+                entry.insert(Stage::new(info).into())
             }
         }
     }
@@ -626,7 +631,7 @@ impl State {
         let id = e.info.id;
         for rdd in &e.info.rdds {
             if rdd.level.is_valid() {
-                self.rdds.entry(rdd.id).or_insert_with(|| Rdd::new(rdd));
+                self.rdds.entry(rdd.id).or_insert_with(|| Rdd::new(rdd).into());
             }
         }
         let mut jobs = Vec::new();
@@ -753,12 +758,17 @@ impl State {
 
     /// Moves a stage to the ended ones and writes the parts that only its own page needs.
     fn end_stage(&mut self, key: StageKey, writer: &mut Writer) -> Result<()> {
+        self.write_stage(key, false, writer)
+    }
+
+    /// See `Stage::finish` for `open`.
+    fn write_stage(&mut self, key: StageKey, open: bool, writer: &mut Writer) -> Result<()> {
         let Some(stage) = self.stages.remove(&key) else { return Ok(()) };
         self.stage_order.remove(key);
         for job in &stage.jobs {
             self.end_job(*job)?;
         }
-        let (data, mut detail) = stage.finish();
+        let (data, mut detail) = stage.take().finish(open);
         self.ended_stages.insert(key, data, |key| self.kept_stages.contains(key))?;
         let (a, b) = block_key(key);
         // When two jobs share a stage, Spark can start the stage over after it ended. It then
@@ -779,7 +789,8 @@ impl State {
     }
 
     /// A copy, and a writer for it, that save what the application has now. See `Writer::save_with`.
-    pub fn save(&self, writer: &mut Writer) -> Result<(Self, Writer)> {
+    pub fn save(&mut self, writer: &mut Writer) -> Result<(Self, Writer)> {
+        self.streaming.write_reports(writer)?;
         let stages = self.stages.keys().copied().chain(self.tasks.stages());
         let kinds = [BlockKind::StageDetail, BlockKind::Tasks];
         let blocks = stages.flat_map(|key| {
@@ -835,13 +846,17 @@ impl State {
     }
 
     /// Writes what is left. Returns the number of tasks.
-    pub fn finish(mut self, mut writer: Writer) -> Result<u64> {
+    pub fn finish(self, writer: Writer) -> Result<u64> {
+        let (tasks, writer) = self.write(writer)?;
+        writer.finish()?;
+        Ok(tasks)
+    }
+
+    /// `finish` without its last step, which is the only one that waits for the disk.
+    pub fn write(mut self, mut writer: Writer) -> Result<(u64, Writer)> {
         for key in self.stages.keys().copied().collect::<Vec<_>>() {
-            if let Some(stage) = self.stages.get_mut(&key) {
-                stage.save_executors();
-            }
             self.kept_stages.save(&key, None);
-            self.end_stage(key, &mut writer)?;
+            self.write_stage(key, true, &mut writer)?;
         }
         let tasks = self.tasks.finish(&mut writer)?;
 
@@ -851,6 +866,7 @@ impl State {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
         app.log_modified = self.log_modified.unwrap_or(now);
         app.dropped_events = self.dropped_events;
+        app.stopped = self.stopped;
         app.log_completed = self.log_completed;
         app.log_size = self.log_size as i64;
         app.limits = self.limits.by_name();
@@ -874,22 +890,20 @@ impl State {
             Rdds { rdds: Vec::new(), stream_blocks: self.stream_blocks.into_values().collect() };
         let mut whole_rdds = Shared::new(BlockKind::Rdd);
         for (id, rdd) in self.rdds {
-            let rdd = rdd.info(id, &self.executors);
-            whole_rdds.add(id.into(), rdd.encode_to_vec(), &mut writer)?;
-            rdds.rdds.push(RddStorageInfo {
-                data_distribution: Vec::new(),
-                partitions: Vec::new(),
-                ..rdd
-            });
+            let info = rdd.info(id, &self.executors);
+            let mut whole = info.encode_to_vec();
+            rdd.encode_partitions(&mut whole);
+            rdds.rdds.push(RddStorageInfo { data_distribution: Vec::new(), ..info });
+            whole_rdds.add(id.into(), whole, &mut writer)?;
         }
         whole_rdds.write(&mut writer)?;
         let mut executors = self.removed_executors;
         for (id, executor) in &mut executors {
             executor.dropped = !self.kept_executors.contains(id);
         }
-        executors.extend(self.executors.into_iter().map(|(id, e)| (id, e.summary())));
+        executors.extend(self.executors.into_iter().map(|(id, e)| (id, e.summary().into())));
         let executors = Executors {
-            executors: executors.into_values().collect(),
+            executors: executors.into_values().map(Lazy::take).collect(),
             processes: self.processes.into_values().collect(),
         };
         let mut stages = Stages {
@@ -924,8 +938,7 @@ impl State {
         if let Some(environment) = self.environment {
             writer.add(BlockKind::Environment, 0, 0, &pack(&environment)?)?;
         }
-        writer.finish()?;
-        Ok(tasks)
+        Ok((tasks, writer))
     }
 }
 

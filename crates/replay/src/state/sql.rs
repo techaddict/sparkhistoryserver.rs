@@ -2,6 +2,7 @@
 //! which are matched with the query's plan by their ID.
 use super::ended::Ended;
 use super::kept::Kept;
+use super::lazy::Lazy;
 use super::plan::Graph;
 use super::shared::Shared;
 use super::stages::IndexSet;
@@ -22,7 +23,7 @@ const FAILED: &str = "FAILED";
 #[derive(Clone)]
 pub struct Sql {
     /// Queries that have not ended, or still have jobs running.
-    live: BTreeMap<i64, Execution>,
+    live: BTreeMap<i64, Lazy<Execution>>,
     /// The live queries that have each job. There is more than one only in odd logs.
     jobs: HashMap<i32, Vec<i64>>,
     /// The stages of live queries.
@@ -157,6 +158,14 @@ struct Values {
 }
 
 impl Values {
+    /// For a metric of which only the total counts, so that one value is enough.
+    fn add(&mut self, value: i64) {
+        match self.new.first_mut() {
+            Some(total) => *total = total.wrapping_add(value),
+            None => self.new.push(value),
+        }
+    }
+
     fn push(&mut self, value: i64) -> Result<()> {
         self.new.push(value);
         if self.new.len() == NEW_VALUES {
@@ -222,8 +231,13 @@ impl StageMetrics {
         if all_good && ended_well {
             self.done.insert(index);
             self.indexes.remove(&task);
+            let types = self.types.get();
             for (id, value) in values {
-                self.values.entry(id).or_default().push(value)?;
+                let known = self.values.entry(id).or_default();
+                match types.get(&id).is_some_and(|kind| kind == "sum") {
+                    true => known.add(value),
+                    false => known.push(value)?,
+                }
             }
         } else if !values.is_empty() {
             self.open.insert(index, values);
@@ -280,9 +294,9 @@ impl Sql {
             if self.kept.contains(&id) {
                 execution.graph = Graph::of(&self.read_detail(id, writer)?);
             }
-            self.live.insert(id, execution);
+            self.live.insert(id, execution.into());
         }
-        Ok(self.live.entry(id).or_default())
+        Ok(&mut *self.live.entry(id).or_default())
     }
 
     pub fn started(&mut self, e: SqlStart, writer: &mut Writer) -> Result<()> {
@@ -404,7 +418,7 @@ impl Sql {
         }
         execution.data = data;
         self.link(id, execution.jobs.keys(), execution.stages.keys());
-        self.live.insert(id, execution);
+        self.live.insert(id, execution.into());
         Ok(())
     }
 
@@ -582,7 +596,8 @@ impl Sql {
     }
 
     fn write(&mut self, id: i64, writer: &mut Writer) -> Result<()> {
-        let Some(mut execution) = self.live.remove(&id) else { return Ok(()) };
+        let Some(execution) = self.live.remove(&id) else { return Ok(()) };
+        let mut execution = execution.take();
         self.unlink(id, &execution);
         let jobs = execution.jobs.in_order();
         execution.data.jobs =
@@ -687,4 +702,25 @@ fn metric_text(
 fn tenths(value: i64) -> String {
     let whole = text::grouped(value / 10);
     if value % 10 == 0 { whole } else { format!("{whole}.{}", value % 10) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_total_of_a_sum_is_kept() {
+        let types = [(1, "sum".to_owned()), (2, "size".to_owned())];
+        let types = SharedTypes(Arc::new(Mutex::new(types.into())));
+        let mut stage = StageMetrics::new(0, 10_000, types);
+        for task in 0..10_000 {
+            let value = i64::from(task);
+            stage.update(value, task, true, &[(1, Some(value)), (2, Some(value))]).unwrap();
+        }
+        let (sum, sizes) = (&stage.values[&1], &stage.values[&2]);
+        assert_eq!((sum.old.len(), &sum.new[..]), (0, &[49_995_000][..]));
+        let mut all = Vec::new();
+        sizes.add_to(&mut all).unwrap();
+        assert_eq!((all.len(), all.iter().sum::<i64>()), (10_000, 49_995_000));
+    }
 }

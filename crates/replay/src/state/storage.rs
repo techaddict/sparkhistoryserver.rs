@@ -1,7 +1,9 @@
 //! Cached RDDs, after `LiveRDD` in Spark.
 use super::executors::{Executor, add_delta};
+use super::lazy::Lazy;
 use crate::events::{BlockInfo, RddInfo, StorageLevel};
 use crate::scala_order::{Table, hash_str};
+use prost::Message;
 use shs_format::proto::{RddDataDistribution, RddPartitionInfo, RddStorageInfo};
 use std::collections::{BTreeMap, HashMap};
 
@@ -162,7 +164,7 @@ impl Rdd {
     }
 
     /// Gives the executors back what the RDD used, for when it is dropped.
-    pub fn release(self, executors: &mut BTreeMap<String, Executor>) {
+    pub fn release(self, executors: &mut BTreeMap<String, Lazy<Executor>>) {
         for id in self.partitions.values().flat_map(|partition| &partition.executors) {
             if let Some(executor) = executors.get_mut(id) {
                 executor.info.rdd_blocks -= 1;
@@ -182,11 +184,12 @@ impl Rdd {
         }
     }
 
-    pub fn info(self, id: i32, executors: &BTreeMap<String, Executor>) -> RddStorageInfo {
-        let mut shares: Vec<_> = self.shares.into_iter().collect();
+    /// All but the partitions.
+    pub fn info(&self, id: i32, executors: &BTreeMap<String, Lazy<Executor>>) -> RddStorageInfo {
+        let mut shares: Vec<_> = self.shares.iter().collect();
         shares.sort_by_key(|(id, share)| (self.table.key(hash_str(id)), share.added));
-        let distribution = |(id, share): (String, Share)| {
-            let shown = executors.get(&id)?.share.clone();
+        let distribution = |(id, share): (&String, &Share)| {
+            let shown = executors.get(id)?.share.clone();
             Some(RddDataDistribution {
                 memory_used: share.memory,
                 disk_used: share.disk,
@@ -197,14 +200,22 @@ impl Rdd {
         };
         RddStorageInfo {
             id,
-            name: self.name,
+            name: self.name.clone(),
             num_partitions: self.num_partitions,
             num_cached_partitions: self.partitions.len() as i32,
             storage_level: self.level.description(),
             memory_used: self.memory,
             disk_used: self.disk,
             data_distribution: shares.into_iter().filter_map(distribution).collect(),
-            partitions: self.partitions.into_values().collect(),
+            partitions: Vec::new(),
+        }
+    }
+
+    /// Adds the partitions to an encoded `info`. One at a time, as there can be very many.
+    pub fn encode_partitions(&self, info: &mut Vec<u8>) {
+        for partition in self.partitions.values() {
+            let one = RddStorageInfo { partitions: vec![partition.clone()], ..Default::default() };
+            one.encode(info).expect("a vector grows");
         }
     }
 }
