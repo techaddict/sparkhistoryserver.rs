@@ -64,10 +64,12 @@ private object Folders {
     if (uri.getScheme == null || uri.getScheme == "file") Some(Paths.get(uri.getPath)) else None
   }
 
+  def missing(dir: String): String = s"${FastHistory.Dir} is $dir, which is not a folder"
+
   /** Makes the folder of one application. */
   def create(base: Path, dir: String, name: String): Path = {
     // Else this would write to the container's own disk when the shared one is missing.
-    require(Files.isDirectory(base), s"${FastHistory.Dir} is $dir, which is not a folder")
+    require(Files.isDirectory(base), missing(dir))
     val folder = base.resolve(name)
     for (file <- Seq("app.shs", "index.shs")) {
       require(!Files.exists(folder.resolve(file)), s"$folder already has a history file")

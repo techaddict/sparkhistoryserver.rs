@@ -2,9 +2,9 @@
 # Checks with real Spark that a job ends well and in time, whatever happens to its history file.
 # Usage: plugin/test.sh JAR SPARK_HOME...
 # For Spark from the package `pyspark`, set PYTHONPATH as usual.
-# To test other storage too, set STORAGE to a folder there, and STORAGE_SETTINGS to what Spark needs for
-# it, such as "spark.hadoop.fs.s3a.endpoint=...". For S3, STORAGE_JARS is the paths of hadoop-aws and the
-# SDK of AWS that it needs, with a comma between them.
+# To test other storage too, set STORAGE to a folder that exists there, and STORAGE_SETTINGS to what Spark
+# needs for it, such as "spark.hadoop.fs.s3a.endpoint=...". For S3, STORAGE_JARS is the paths of hadoop-aws
+# and the SDK of AWS that it needs, with a comma between them.
 set -euo pipefail
 jar=$(realpath "$1")${STORAGE_JARS:+,$STORAGE_JARS}
 shift
@@ -21,6 +21,8 @@ spark = SparkSession.builder.getOrCreate()
 name, conf = spark.sparkContext.applicationId, spark.sparkContext._jsc.hadoopConfiguration()
 folder = spark.conf.get("spark.fasthistory.dir")
 print("counted", spark.range(0, 2000, 1, 2000).count())
+if "CLOSE_ALL" in os.environ:
+    spark._jvm.org.apache.hadoop.fs.FileSystem.closeAll()
 start = time.time()
 spark.stop()
 print("stopped after", int(time.time() - start))
@@ -150,6 +152,11 @@ for home in "$@"; do
   if [ -n "${STORAGE:-}" ]; then
     # shellcheck disable=SC2086
     check storage "Wrote the history file in" spark.fasthistory.dir="$STORAGE" ${STORAGE_SETTINGS:-}
+    # shellcheck disable=SC2086
+    CLOSE_ALL=1 check close-all "Wrote the history file in" spark.fasthistory.dir="$STORAGE" ${STORAGE_SETTINGS:-}
+    if [[ $STORAGE == hdfs:* ]]; then
+      check no-storage-folder "is not a folder" spark.fasthistory.dir="$STORAGE/nope"
+    fi
   fi
   check no-program "No history file is written" spark.fasthistory.writer=/nope
   check ends "History file: no room" spark.fasthistory.writer="$work/ends"

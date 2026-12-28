@@ -9,9 +9,10 @@ import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import scala.util.control.NonFatal
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.{CommonConfigurationKeysPublic, CommonPathCapabilities, FileContext, FileSystem, Options, Path => HPath, StreamCapabilities, UnsupportedFileSystemException}
+import org.apache.hadoop.fs.{CommonPathCapabilities, FileContext, FileSystem, Options, Path => HPath, StreamCapabilities, UnsupportedFileSystemException}
 import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.io.IOUtils
+import org.apache.hadoop.util.ReflectionUtils
 
 import org.apache.spark.internal.Logging
 
@@ -27,22 +28,20 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
   extends Thread("fast-history-upload") with Logging {
   import Upload._
 
-  // Of our own, because the application can close the one that all share. And at the end of the
-  // driver, Hadoop would wait for storage that is away to close it.
   private val conf = new Configuration(hadoopConf)
-  conf.setBoolean(CommonConfigurationKeysPublic.FS_AUTOMATIC_CLOSE_KEY, false)
-  // This tries again itself. S3A would wait longer each time, and could still wait when the storage is
-  // back and the application ends.
-  conf.setInt("fs.s3a.retry.limit", math.min(conf.getInt("fs.s3a.retry.limit", 7), 2))
+  // What the application has set for itself can be for one bucket only, and that counts more.
+  for (start <- Seq("fs.s3a.", s"fs.s3a.bucket.${target.toUri.getAuthority}."); (name, value) <- S3Settings) {
+    conf.set(start + name, value)
+  }
   private lazy val fs = {
-    val fs = FileSystem.newInstance(target.toUri, conf)
+    val fs = open()
     opened = true
     fs
   }
   // Object stores show a file when it is complete, and take long to rename one. Others are the
   // opposite in both, and can add to files.
   private lazy val renames = fs.hasPathCapability(target, CommonPathCapabilities.FS_APPEND)
-  private lazy val files = FileContext.getFileContext(target.toUri, conf)
+  private lazy val files = FileContext.getFileContext(fs.getUri, conf)
 
   /** Where each part starts, and how often it was made from others. */
   private var parts = Vector.empty[(Long, Int)]
@@ -89,6 +88,25 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
     }
   }
 
+  /**
+   * One of our own. The application can close all that are in Hadoop's cache, and those of
+   * `newInstance` are in it too. Hadoop also closes them at the end of the driver, and would wait for
+   * storage that is away.
+   */
+  private def open(): FileSystem = {
+    val (uri, default) = (target.toUri, FileSystem.getDefaultUri(conf))
+    val fs = ReflectionUtils.newInstance(FileSystem.getFileSystemClass(uri.getScheme, conf), conf)
+    try {
+      // As for all paths, the default can have the host that this one lacks.
+      fs.initialize(if (uri.getAuthority == null && uri.getScheme == default.getScheme) default else uri, conf)
+      fs
+    } catch {
+      case error: Throwable =>
+        IOUtils.closeStream(fs)
+        throw error
+    }
+  }
+
   /** Storage can be away for a while, so this says it once and lets the caller try again. */
   private def tryTo(work: => Unit): Boolean = {
     try {
@@ -109,14 +127,21 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
     error.isInstanceOf[IOException] && !error.isInstanceOf[UnsupportedFileSystemException]
 
   private def prepare(): Unit = {
+    // As on a disk. Else the first application would make a folder that others can't write in, or one
+    // with a mistake in its name. Object stores have no folders.
+    val base = target.getParent
+    require(!renames || fs.exists(base) && fs.getFileStatus(base).isDirectory, Folders.missing(base.toString))
     for (name <- Seq(Done, Index)) {
       require(!fs.exists(new HPath(target, name)), s"$target already has a history file")
     }
     // As Spark does for event logs, whatever the umask is.
     FileSystem.mkdirs(fs, target, new FsPermission("770"))
     // Of a driver that was killed before it had an index. Ours would not fit to them.
-    fs.listStatus(target).map(_.getPath).filter(_.getName.startsWith(PartStart)).foreach(fs.delete(_, false))
+    deleteParts()
   }
+
+  private def deleteParts(): Unit =
+    fs.listStatus(target).map(_.getPath).filter(_.getName.startsWith(PartStart)).foreach(fs.delete(_, false))
 
   /** The program has ended. Waits for the last upload, and returns whether all of the file is there. */
   def finish(): Boolean = {
@@ -194,7 +219,7 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
   }
 
   private def put(name: String, input: InputStream, size: Long = Long.MaxValue): Unit = {
-    val path = new HPath(target, name)
+    val path = fs.makeQualified(new HPath(target, name)) // `files` has no default host
     val to = if (renames) path.suffix(".tmp") else path
     val output = fs.create(to, true)
     try {
@@ -237,6 +262,17 @@ private object Upload {
   private val RetryNanos = TimeUnit.SECONDS.toNanos(5)
   private val SaveShare = 20
   private val MergeParts = 10
+  private val S3Settings = Seq(
+    // This tries again itself. S3A would wait longer each time, and could still wait when the storage is
+    // back and the application ends.
+    "retry.limit" -> "2",
+    // Blocks of a file wait on the disk and not in the driver's memory. The folder is the one where our
+    // own files are, as that of S3A may not be there when the application doesn't use it.
+    "fast.upload.buffer" -> "disk",
+    "buffer.dir" -> System.getProperty("java.io.tmpdir"),
+    // Small ones, also for the disk. S3 takes 10,000 for a file, so this is enough for 80 GB.
+    "multipart.size" -> "8M",
+    "fast.upload.active.blocks" -> "2")
 
   private def partName(start: Long): String = f"$PartStart$start%016d.shs"
 }
