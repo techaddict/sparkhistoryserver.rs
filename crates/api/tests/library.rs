@@ -138,6 +138,24 @@ fn the_history_file_of_a_log_that_is_still_there_stays() {
     assert!(dir.path().join("store/app.inprogress/app.shs").exists());
 }
 
+/// S3 can't rename, so the log is copied and then deleted, and a look can come in between.
+#[test]
+fn the_history_file_of_a_log_goes_when_the_log_was_copied_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app.inprogress"), START).unwrap();
+    let server = Server::new(&logs, &store, None);
+    assert!(!server.refresh_well().find("app", None).unwrap().info.completed);
+    fs::write(logs.join("app"), [START, END].concat()).unwrap();
+    server.refresh_well();
+    fs::remove_file(logs.join("app.inprogress")).unwrap();
+    server.refresh_well();
+    assert!(!store.join("app.inprogress").exists());
+    fs::remove_file(logs.join("app")).unwrap();
+    assert!(server.refresh_well().find("app", None).unwrap().info.completed);
+}
+
 /// Spark stops reading at such an event, and then knows no application.
 #[test]
 fn an_application_without_its_name_time_or_user_is_not_listed() {

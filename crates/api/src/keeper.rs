@@ -455,10 +455,15 @@ impl Keeper {
             stored = self.stored()?;
             self.queue.found(found.len());
         }
+        // History files that can be of a log with its old name.
+        let mut left = Vec::new();
         {
             let mut known = self.known();
             for (name, log) in known.logs.iter_mut().filter(|(name, _)| !there.contains(*name)) {
-                log.log = None;
+                // On S3 a log is renamed by copying it, so an earlier look can have found both.
+                if log.log.take().is_some() {
+                    left.push(name.clone());
+                }
                 odd.remove(name);
                 if log.unopened.take().is_some() {
                     looks.unopened.insert(name.clone());
@@ -472,7 +477,6 @@ impl Keeper {
         let without: HashSet<_> = without.filter(|name| !there.contains(name)).collect();
         let misses = Misses::default();
         let open = |name: &OsString| misses.count(|| open_converted(&self.store.join(name)));
-        let mut left = Vec::new();
         for (name, app) in at_once(without.into_iter().collect(), open) {
             match app {
                 Ok(app) => {
@@ -519,7 +523,7 @@ impl Keeper {
             self.queue.add(due);
             self.show_after(&mut known, PAUSE);
         }
-        // The server can have ended before it removed them.
+        // Also when the server ended before it could remove them.
         for name in left {
             let old = take_old(&mut self.known(), &name);
             if let Some((old, new)) = old {
