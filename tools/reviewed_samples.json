@@ -1,0 +1,27 @@
+[
+  {
+    "parts": ["api"],
+    "path": "^/api/v1/applications/app-odd/sql(\\?|$)",
+    "what": "^status$",
+    "spark": "^404$",
+    "ours": "^200$",
+    "reason": "app-odd is made by hand and has what no Spark writes. Spark can't list its queries, and says that there is no such application. We list them."
+  },
+  {
+    "parts": ["api"],
+    "path": "^/api/v1/applications/app-odd/sql/sqlTable\\?",
+    "what": "^status$",
+    "spark": "^500$",
+    "ours": "^200$",
+    "reason": "app-odd has a query without a description, and Spark fails when it searches or sorts by that. We answer."
+  },
+  {
+    "parts": ["browser"],
+    "path": "^/history/app-odd/SQL/$",
+    "what": "^(errors|sql-table: (sort|search) .*)$",
+    "spark": "",
+    "ours": "",
+    "cut": true,
+    "reason": "The same error in the table of the page. It keeps the rows from before, so what follows differs too."
+  }
+]

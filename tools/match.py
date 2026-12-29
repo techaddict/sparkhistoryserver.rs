@@ -280,7 +280,7 @@ def reviewed_list(files):
     entries = []
     for file in files:
         for entry in json.loads(pathlib.Path(file).read_text()):
-            if unknown := entry.keys() - {"parts", "path", "what", "spark", "ours", "differs", "reason"}:
+            if unknown := entry.keys() - {"parts", "path", "what", "spark", "ours", "differs", "cut", "reason"}:
                 sys.exit(f"{file}: unknown {unknown}")
             # An address alone would also hide what nobody has looked at.
             if not entry.get("reason") or not ("differs" in entry or {"spark", "ours"} <= entry.keys()):
@@ -291,11 +291,14 @@ def reviewed_list(files):
 
 def reason(entries, part, one):
     """Why a difference is fine, or nothing. Entries are for logs only if they say so. Without what the pattern "differs" finds, both values must be the same."""
-    if one.get("failed") or one.get("cut"):
+    if one.get("failed"):
         return None
     if one.get("fine"):
         return one["fine"]
     for entry in entries:
+        # What was left out of a long value can be anything, so an entry has to say that it takes that too.
+        if one.get("cut") and not entry.get("cut"):
+            continue
         if "differs" in entry:
             rest = [re.sub(entry["differs"], "\0", one[name]) for name in ("spark", "ours")]
             if one["spark"] == one["ours"] or rest[0] != rest[1]:

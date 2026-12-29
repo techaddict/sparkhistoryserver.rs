@@ -22,6 +22,14 @@
     "reason": "The number of operations of a Spark Connect session that never ended, as above."
   },
   {
+    "parts": ["api"],
+    "path": "/connect/operations(/detail)?(\\?|$)",
+    "what": "\\.state$",
+    "spark": "^\"(STARTED|COMPILED)\"$",
+    "ours": "^\"(COMPILED|READY)\"$",
+    "reason": "The state of a Spark Connect operation that never ended, for the same cause: Spark's server saves each step only when 100 ms went by since the last. We show the last one."
+  },
+  {
     "parts": ["pages"],
     "path": "/jobs/\\?([^?]*&)?\\w+\\.pageSize=(0|-\\d+)(&|$)",
     "what": "^answer$",

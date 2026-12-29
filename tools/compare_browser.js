@@ -64,8 +64,10 @@ async function pages() {
  *  parts of a pixel, as the timeline of a task that never ended reaches until now. */
 const clean = (text, origin) => text.replaceAll(origin, "").replace(/-?\d+\.\d+px/g, (size) => `${Math.round(parseFloat(size))}px`).replace(/\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/g, "ID");
 
-/** Makes the time and random numbers the same on both servers. Runs in the browser. */
+/** Makes the time and random numbers the same on both servers, and the widths of tables too: a picture of the whole page
+ *  makes the window larger, and the tables would work them out again while it is taken. Runs in the browser. */
 function repeatable() {
+  window.addEventListener("resize", (event) => event.isTrusted && event.stopImmediatePropagation(), true);
   let last = 1;
   Math.random = () => (last = (last * 48271) % 2147483647) / 2147483647;
 }
@@ -118,13 +120,20 @@ async function visit(browser, origin, path) {
   const problems = [];
   page.on("console", (message) => message.type() === "error" && problems.push(clean(`${message.text().split("\n")[0]} ${message.location().url}`, origin)));
   page.on("pageerror", (error) => problems.push(clean(error.message, origin)));
-  const steps = [];
+  // The page itself only knows whether the network was idle once.
+  const requests = new Set();
+  page.on("request", (one) => requests.add(one));
+  for (const end of ["requestfinished", "requestfailed"]) page.on(end, (one) => requests.delete(one));
+  const [steps, begin] = [[], Date.now()];
   let failed, status;
   const record = async (name, withPicture = true) => {
-    // Tables wait before they search, and timelines draw in steps. A folded one does not draw.
+    // Timelines draw in steps. A folded one does not draw.
     for (let [before, now] = [null, ""]; before !== now; ) {
       await page.waitForTimeout(60);
       await page.waitForLoadState("networkidle");
+      for (const end = Date.now() + 30000; requests.size; await page.waitForTimeout(20)) {
+        if (Date.now() > end) throw new Error(`no answer: ${[...requests][0].url()}`);
+      }
       await page.waitForFunction(() => ![...document.querySelectorAll(".vis-timeline")].some((one) => one.offsetParent && one.style.visibility === "hidden"));
       await page.evaluate(settle);
       [before, now] = [now, (await page.evaluate(shown)).text];
@@ -191,6 +200,9 @@ async function visit(browser, origin, path) {
       if (await search.count()) {
         for (const text of ["1", "driver", "nothing has this", ""]) {
           await search.fill(text);
+          // The table of tasks only looks when a key goes up. Tables that ask the server wait before that.
+          await search.press("End");
+          await page.waitForFunction(([id, text]) => window.jQuery(`#${id}`).DataTable().search() === text, [id, text]);
           await record(`${id}: search "${text}"`);
         }
       }
@@ -204,7 +216,7 @@ async function visit(browser, origin, path) {
     failed = String(error).split("\n")[0].replaceAll(origin, "");
   }
   await context.close();
-  return { steps, problems, failed, status };
+  return { steps, problems, failed, status, begin };
 }
 
 /** Whether two pictures look the same. The edges of shapes can have slightly other shades. */
@@ -238,6 +250,14 @@ function what(name, path, line, place) {
   return open && path.includes("/connect/") ? `${column}, of a session that never ended` : column;
 }
 
+/** Whether a line only has how long something has lasted until now, in milliseconds: it began then, says the same row of the table. */
+function isAge({ lines, begin }, at) {
+  const number = (line) => Number(line?.match(/^\s*td sorttable_customkey="(\d+)"$/)?.[1]);
+  const now = (start) => start + number(lines[at]) >= begin - 2000 && start + number(lines[at]) <= Date.now() + 2000;
+  for (let above = at - 1; above >= 0 && !/^\s*tr( |$)/.test(lines[above]); above--) if (now(number(lines[above]))) return true;
+  return false;
+}
+
 /** What differs, each with both values. A difference that stays on the page in later steps is there once. */
 async function differences(canvas, path, theirs, our) {
   if (theirs.failed || our.failed) return [{ what: "could not be used", spark: String(theirs.failed), ours: String(our.failed) }];
@@ -253,7 +273,7 @@ async function differences(canvas, path, theirs, our) {
   };
   for (const [at, { name, lines, places, picture }] of theirs.steps.entries()) {
     const mine = our.steps[at];
-    const other = lines.flatMap((line, at) => (line === mine.lines[at] ? [] : [at]));
+    const other = lines.flatMap((line, at) => (line === mine.lines[at] || (isAge({ lines, begin: theirs.begin }, at) && isAge({ lines: mine.lines, begin: our.begin }, at)) ? [] : [at]));
     if (lines.length !== mine.lines.length) {
       const from = Math.max((other[0] ?? lines.length) - 2, 0);
       const part = (all) => all.slice(from).join("\n");
