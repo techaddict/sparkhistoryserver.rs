@@ -56,6 +56,18 @@ pub fn convert_counted(
     limits: &Limits,
     read: &Arc<AtomicU64>,
 ) -> Result<Stats> {
+    convert_checked(log, out_dir, limits, read, |_| Ok(()))
+}
+
+/// The same, but writes no file when `check` fails. That gets the application as it is after all
+/// events.
+pub fn convert_checked(
+    log: &EventLog,
+    out_dir: &Path,
+    limits: &Limits,
+    read: &Arc<AtomicU64>,
+    check: impl Fn(&App) -> Result<()>,
+) -> Result<Stats> {
     let mut writer = Writer::create_own(out_dir)?;
     let mut state = State::new(log, limits.clone());
     let mut stats = Stats::default();
@@ -138,6 +150,7 @@ pub fn convert_counted(
     {
         state.listed_end(end);
     }
+    state.app().map_or(Ok(()), check)?;
     stats.tasks = state.finish(writer).map_err(|error| match &stats.stopped {
         Some(stopped) => error.context(stopped.clone()),
         None => error,

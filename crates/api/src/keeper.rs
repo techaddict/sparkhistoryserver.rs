@@ -8,15 +8,14 @@ use crate::many::{Misses, Untried, at_once, start_all};
 use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
-use anyhow::{Error, Result, anyhow};
+use anyhow::{Error, Result, bail};
 use shs_format::container::{FILE_NAME, LEFT_OVER, remove_left_overs};
 use shs_format::place::{Entry, Place, is_away, is_denied, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
-use shs_replay::convert::{convert_counted, read_start};
+use shs_replay::convert::{convert_checked, read_start};
 use shs_replay::limits::Limits;
 use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
-use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -29,6 +28,8 @@ use tokio::sync::watch;
 
 /// For the files of logs only. What our Spark plugin wrote is the only copy.
 const ADVICE: &str = ". Delete this file to convert the event log again";
+/// For a history file that is kept although there is another log.
+const ANYWAY: &str = ". Delete this file to convert that log anyway";
 /// How much of what a look has read it takes in at once. The requests wait meanwhile.
 const PART: usize = 256;
 /// When the storage gave nothing for this long, a look lists the applications without waiting for their
@@ -87,6 +88,8 @@ struct Looks {
     written: Option<Written>,
     /// Logs that are none, with the reason, and whether that was reported.
     odd: Odd,
+    /// The same for folders of logs that can't be listed, by their address.
+    odd_folders: Odd,
     /// History files without a log that could not be opened because the storage gave no answer.
     unopened: HashSet<OsString>,
     /// How many looks in a row could not open all history files.
@@ -96,6 +99,7 @@ struct Looks {
     clean_at: Instant,
 }
 
+/// By the path.
 type Odd = HashMap<OsString, (String, bool)>;
 
 #[derive(Default)]
@@ -125,9 +129,13 @@ struct Log {
     log: Option<Arc<EventLog>>,
     /// When its folder changed. 0 for a single file.
     folder: i64,
+    /// Whether the last look could not list the folder that it is in. Then it is left alone.
+    unlisted: bool,
     /// What its start says, until it is converted.
     start: Option<Arc<App>>,
     converted: Option<Converted>,
+    /// The state of the log that is not converted, because its history file has more.
+    kept: Option<Arc<EventLog>>,
     /// How often its history file was tried, while the storage gives no answer whether it has one.
     unopened: Option<usize>,
     /// Whether that file seems to be lost, so that the log is converted again.
@@ -181,7 +189,22 @@ struct Problem {
 
 impl Log {
     fn stale(&self) -> bool {
-        self.log.is_some() && self.converted.as_ref().is_some_and(|made| made.of != self.log)
+        self.log.is_some()
+            && self.kept != self.log
+            && self.converted.as_ref().is_some_and(|made| made.of != self.log)
+    }
+
+    /// Keeps the history file when it is of a later log, such as one in a folder that gives no answer,
+    /// or one that was deleted. Returns whether that is new.
+    fn keep_later(&mut self) -> bool {
+        let (true, Some(log), Some(made)) = (self.stale(), &self.log, &self.converted) else {
+            return false;
+        };
+        let is_later = is_later(&made.app.info, log);
+        if is_later {
+            self.kept = Some(log.clone());
+        }
+        is_later
     }
 
     /// Whether nothing is known against a conversion. Until its history file could be looked for, that
@@ -189,6 +212,7 @@ impl Log {
     fn is_free(&self) -> bool {
         (self.problem.is_none() || self.retry)
             && self.again.is_none()
+            && !self.unlisted
             && (self.unopened.is_none() || self.lost)
     }
 
@@ -282,6 +306,19 @@ struct Look {
     silent: HashSet<OsString>,
     /// History files that can be of a log with its old name.
     left: Vec<OsString>,
+    /// Logs that are not converted, because their history files are of later ones.
+    kept: Vec<(OsString, Arc<EventLog>)>,
+}
+
+/// The logs in all folders.
+#[derive(Default)]
+struct Listed {
+    /// The names of all.
+    there: HashSet<OsString>,
+    /// Those that are new, changed, or lacked an answer.
+    found: Vec<Found>,
+    /// Those that are only known from before, as their folder can't be listed now.
+    unlisted: HashSet<OsString>,
 }
 
 /// What an earlier look and the conversions since then found out about a log.
@@ -312,6 +349,7 @@ impl Keeper {
         let looks = Looks {
             written: written.map(Written::new),
             odd: HashMap::new(),
+            odd_folders: HashMap::new(),
             unopened: HashSet::new(),
             lacking: 0,
             clean_at: Instant::now(),
@@ -381,10 +419,10 @@ impl Keeper {
     fn check(&self) -> Result<()> {
         self.store.entry()?;
         // One of several can be away, and the others go on. One that is gone has nothing to convert.
-        let found: Vec<_> = self.logs.iter().map(|folder| folder.place.entry()).collect();
-        match found.iter().any(|found| matches!(found, Ok(Some(_)))) {
+        let found = at_once(self.logs.iter().collect(), |folder| folder.place.entry());
+        match found.iter().any(|(_, found)| matches!(found, Ok(Some(_)))) {
             true => Ok(()),
-            false => found.into_iter().try_for_each(|found| found.map(drop)),
+            false => found.into_iter().try_for_each(|(_, found)| found.map(drop)),
         }
     }
 
@@ -419,9 +457,15 @@ impl Keeper {
             }
         }
         let first = self.known().scanned.is_none();
-        let mut look = Look { scanned, away: None, silent: HashSet::new(), left: Vec::new() };
+        let mut look = Look {
+            scanned,
+            away: None,
+            silent: HashSet::new(),
+            left: Vec::new(),
+            kept: Vec::new(),
+        };
         let old = self.old();
-        let (there, found) = self.list(&mut looks.odd, &old, first, &mut look.away)?;
+        let Listed { there, found, unlisted } = self.list(looks, &old, first, &mut look.away)?;
         let mut stored = HashSet::new();
         if first {
             stored = self.stored()?;
@@ -439,13 +483,20 @@ impl Keeper {
                 }
             }
             known.logs.retain(|_, log| log.log.is_some() || log.converted.is_some());
-            self.queue.keep(|name| there.contains(name));
+            for (name, log) in &mut known.logs {
+                log.unlisted = unlisted.contains(name);
+                if log.unlisted {
+                    // That was because of the folder.
+                    log.missed = 0;
+                }
+            }
+            self.queue.keep(|name| there.contains(name) && !unlisted.contains(name));
         }
 
         let (mut files, mut starts, mut changed) = (Vec::new(), Vec::new(), Vec::new());
         for found in found {
             let (is_file, start) = match old.get(&found.name) {
-                Some(old) if old.unopened => (true, !old.listed),
+                Some(old) if old.unopened => (true, !old.listed && !unlisted.contains(&found.name)),
                 Some(old) if old.converted => {
                     changed.push(Read::Log(found, None));
                     continue;
@@ -506,6 +557,7 @@ impl Keeper {
                 remove_old(&self.store.join(old), &new);
             }
         }
+        self.tell_kept(&look.kept);
         self.clean(looks);
         let mut known = self.known();
         for (name, log) in &mut known.logs {
@@ -549,79 +601,140 @@ impl Keeper {
         there.collect()
     }
 
-    /// The names in the folders of the logs, and the logs that are new, changed, or lacked an answer.
+    /// Lists all folders. The error is only for when none of them can be listed.
     fn list(
         &self,
-        odd: &mut Odd,
+        looks: &mut Looks,
         old: &HashMap<OsString, Old>,
         first: bool,
         away: &mut Option<Error>,
-    ) -> Result<(HashSet<OsString>, Vec<Found>)> {
+    ) -> Result<Listed> {
+        let (mut failed, mut problems) = (Vec::new(), Vec::new());
         // By name. The same name in two folders is of the same attempt, of which Spark shows one too.
-        let mut all: HashMap<OsString, (i64, Result<EventLog>)> = HashMap::new();
-        let mut failed = Vec::new();
-        for folder in self.logs.iter() {
-            let listed = list_one(folder, old, |name, modified, log| {
-                add_newer(&mut all, name, modified, log);
-            });
-            failed.extend(listed.err().map(|error| (folder, error)));
+        // This is the one that changed last. Of two with the same time it is the one that
+        // ended, or else that of the first folder. The flag is for `unlisted`.
+        let mut all: HashMap<OsString, (Found, bool)> = HashMap::new();
+        let mut add = |found: Found, unlisted| {
+            let state = |found: &Found| (found.log.modified, found.log.completed);
+            let other = all.get(&found.name).map(|(other, _)| state(other));
+            if other.is_none_or(|other| other < state(&found)) {
+                all.insert(found.name.clone(), (found, unlisted));
+            }
+        };
+        // What was there before stays while it can't be read.
+        let before = |name: &OsString, old: &Old| {
+            let (name, folder, log) = (name.clone(), old.folder, old.log.clone());
+            Found { name, folder, log }
+        };
+        for (folder, listed) in at_once(self.logs.iter().collect(), |from| list_one(from, old)) {
+            match listed {
+                Ok(logs) => {
+                    for (name, modified, log) in logs {
+                        match log {
+                            Ok(log) => {
+                                add(Found { name, folder: modified, log: Arc::new(log) }, false)
+                            }
+                            Err(error) => {
+                                if let Some(old) = old.get(&name).filter(|old| folder.has(&old.log))
+                                {
+                                    add(before(&name, old), false);
+                                }
+                                problems.push((folder.place.join(&name), name, error));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    for (name, old) in old.iter().filter(|(_, old)| folder.has(&old.log)) {
+                        add(before(name, old), true);
+                    }
+                    failed.push((folder, error));
+                }
+            }
         }
         if failed.len() == self.logs.len() {
             // One that gives no answer can still have logs, so the server must not end for the others.
             let at = failed.iter().position(|(_, error)| !is_not_found(error)).unwrap_or(0);
             return Err(failed.swap_remove(at).1);
         }
-        let mut there = HashSet::new();
+
+        let mut told = std::mem::take(&mut looks.odd_folders);
         for (folder, error) in failed {
-            // What was there before stays, and the message is told as that of an odd log.
-            for (name, old) in old.iter().filter(|(_, old)| folder.has(&old.log)) {
-                add_newer(&mut all, name.clone(), old.folder, Ok((*old.log).clone()));
-            }
             let address = OsString::from(&folder.address);
             // Each try can fail in another way while the storage is away.
-            if is_away(&error) && odd.get(&address).is_some_and(|(_, told)| *told) {
-                there.insert(address);
+            let odd = match told.remove(&address) {
+                Some((text, true)) if is_away(&error) => (text, true),
+                before => self.skip(before, &folder.address, &error, first),
+            };
+            looks.odd_folders.entry(address).or_insert(odd);
+        }
+        let mut listed = Listed::default();
+        let mut told = std::mem::take(&mut looks.odd);
+        for (path, name, error) in problems {
+            let shown = name.to_string_lossy().into_owned();
+            listed.there.insert(name);
+            let path = OsString::from(path.to_string());
+            let mut before = told.remove(&path);
+            if !is_away(&error) {
+                before = Some(self.skip(before, &shown, &error, first));
             } else {
-                all.insert(address, (0, Err(anyhow!("{error:#}"))));
+                away.get_or_insert(error);
+            }
+            if let Some(odd) = before {
+                looks.odd.entry(path).or_insert(odd);
             }
         }
-        let mut found = Vec::new();
-        let mut add = |name: OsString, folder, log: Result<EventLog>| {
-            there.insert(name.clone());
-            match log {
-                Ok(log) => {
-                    odd.remove(&name);
-                    let is_done = |old: &Old| *old.log == log && !old.unopened && !old.unread;
-                    if !old.get(&name).is_some_and(is_done) {
-                        found.push(Found { name, folder, log: Arc::new(log) });
-                    }
-                }
-                Err(error) if is_away(&error) => {
-                    away.get_or_insert(error);
-                }
-                Err(error) => {
-                    // Spark may just be making it, so only the second look says so.
-                    let text = format!("skipped {}: {error:#}", name.to_string_lossy());
-                    let before = odd.remove(&name);
-                    let mut told = before.as_ref().is_some_and(|(old, told)| *told && *old == text);
-                    if !told && (first || before.is_some()) {
-                        (self.report)(&text);
-                        told = true;
-                    }
-                    odd.insert(name, (text, told));
-                }
+        for (name, (found, unlisted)) in all {
+            let is_done =
+                |old: &Old| *old.log == *found.log && !old.unopened && (!old.unread || unlisted);
+            if !old.get(&name).is_some_and(is_done) {
+                listed.found.push(found);
             }
-        };
-        for (name, (modified, log)) in all {
-            add(name, modified, log);
+            if unlisted {
+                listed.unlisted.insert(name.clone());
+            }
+            listed.there.insert(name);
         }
-        odd.retain(|name, _| there.contains(name));
         // Spark starts with the newest log too. Those without an answer must not keep us from others.
-        found.sort_by_cached_key(|found| {
+        listed.found.sort_by_cached_key(|found| {
             let tries = old.get(&found.name).map_or(0, |old| old.tries);
             (tries, Reverse(found.log.modified), found.name.clone())
         });
-        Ok((there, found))
+        Ok(listed)
+    }
+
+    /// Says once why something is no log, and returns what to keep in `Odd`. `before` is from there.
+    fn skip(
+        &self,
+        before: Option<(String, bool)>,
+        shown: &str,
+        error: &Error,
+        first: bool,
+    ) -> (String, bool) {
+        let text = format!("skipped {shown}: {error:#}");
+        if before.as_ref().is_some_and(|(old, told)| *told && *old == text) {
+            return (text, true);
+        }
+        // Spark may just be making it, so only the second look says so.
+        let told = first || before.is_some();
+        if told {
+            (self.report)(&text);
+        }
+        (text, told)
+    }
+
+    /// A folder with old copies can have very many, so this is one message for all.
+    fn tell_kept(&self, kept: &[(OsString, Arc<EventLog>)]) {
+        let Some((name, log)) = kept.first() else { return };
+        let more = match kept.len() - 1 {
+            0 => String::new(),
+            more => format!(". The same goes for {more} other logs"),
+        };
+        (self.report)(&format!(
+            "kept the history file of {}, as it is of a later log than {}{ANYWAY}{more}",
+            name.to_string_lossy(),
+            log.path
+        ));
     }
 
     /// Opens history files and reads the starts of logs, and gives them to `take` as they come. Each
@@ -745,10 +858,8 @@ impl Keeper {
                 (entry.unopened, entry.lost, entry.remade) = (None, false, false);
                 entry.unread = false;
                 let of = fits(&app.info, log).then(|| log.clone());
+                entry.kept = None;
                 entry.converted = Some(Converted::new(*app, of, &self.settings));
-                if !entry.stale() {
-                    self.queue.forget(name);
-                }
                 look.left.push(name.clone());
             }
             Some(Before::Early(found)) => {
@@ -767,7 +878,8 @@ impl Keeper {
                         look.away.get_or_insert(error);
                     }
                 }
-                entry.unread = found.is_err();
+                // Of a log that is left alone, the start was not tried.
+                entry.unread = found.is_err() || (entry.unlisted && entry.start.is_none());
                 match found {
                     Ok(found) => start = found,
                     Err(error) => {
@@ -776,6 +888,21 @@ impl Keeper {
                     }
                 }
             }
+        }
+        // A copy in another folder is the same log. In the same folder more than this can tell changes,
+        // as older history files don't have the size.
+        if entry.stale()
+            && let Some(made) = &mut entry.converted
+            && made.of.as_ref().is_none_or(|of| of.path != log.path)
+            && fits(&made.app.info, log)
+        {
+            made.of = Some(log.clone());
+        }
+        if entry.keep_later() {
+            look.kept.push((name.clone(), log.clone()));
+        }
+        if entry.converted.is_some() && !entry.stale() {
+            self.queue.forget(name);
         }
         if entry.converted.is_none() {
             entry.set_start(start.map(|start| *start), look.scanned);
@@ -985,18 +1112,30 @@ impl Keeper {
         let mut guard = self.known();
         let known = &mut *guard;
         match done {
-            Ok((app, stopped)) => {
-                if let Some(stopped) = stopped {
-                    let name = name.to_string_lossy();
-                    (self.report)(&format!("the rest of {name} was not read: {stopped}"));
+            Ok((app, made)) => {
+                let shown = name.to_string_lossy();
+                let is_kept = matches!(made, Made::Kept(_));
+                match made {
+                    Made::New(None) | Made::Kept(None) => {}
+                    Made::New(Some(stopped)) => {
+                        (self.report)(&format!("the rest of {shown} was not read: {stopped}"));
+                    }
+                    Made::Kept(Some(why)) => {
+                        (self.report)(&format!(
+                            "kept the history file of {shown}, as {why}{ANYWAY}"
+                        ));
+                    }
                 }
-                let of = Some(log.clone());
+                let kept = is_kept.then(|| log.clone());
+                let of = kept.is_none().then(|| log.clone());
                 let converted = Converted { took, ..Converted::new(app, of, &self.settings) };
                 let entry = known.logs.entry(name.clone()).or_default();
                 *entry = Log {
                     log: entry.log.take(),
                     folder: entry.folder,
+                    unlisted: entry.unlisted,
                     converted: Some(converted),
+                    kept,
                     ..Log::default()
                 };
                 // Then there may be room for the others too.
@@ -1009,19 +1148,22 @@ impl Keeper {
             }
             Err(error) => {
                 if let Some(entry) = known.logs.get_mut(name) {
-                    let is_made = error.is::<Unopened>();
-                    if is_made {
+                    let unopened = error.downcast_ref::<Unopened>();
+                    let is_made = unopened.is_some_and(|unopened| unopened.new);
+                    if unopened.is_some() {
                         // Then only that file is tried again.
                         (entry.unopened, entry.problem) = (Some(1), None);
                     }
                     if entry.unopened.is_some() {
                         (entry.lost, entry.remade) = (false, entry.remade || is_made);
                     }
-                    if !is_made && entry.log.as_ref() == Some(log) {
+                    if unopened.is_none() && entry.log.as_ref() == Some(log) {
                         self.failed(entry, name, log, &error, away.is_some());
                     }
                     // Also when it grew meanwhile, as that would fail again too.
-                    if !is_made && (entry.again.is_some() || (is_long && can_pass(&error))) {
+                    if unopened.is_none()
+                        && (entry.again.is_some() || (is_long && can_pass(&error)))
+                    {
                         entry.failures += u32::from(!is_for_now(&error) && !is_not_found(&error));
                         known.resting |= entry.failures > QUICK;
                         let rest = rest.max(rest_after(entry.failures));
@@ -1055,6 +1197,10 @@ impl Keeper {
             return;
         }
         entry.again = can_pass(error).then(Instant::now);
+        // The look has said why.
+        if entry.unlisted {
+            return;
+        }
         // Once can be because the storage was away for a moment, or because Spark renamed the log. Then
         // the next look finds out.
         if is_for_now(error) || is_not_found(error) {
@@ -1077,31 +1223,61 @@ impl Keeper {
         }
     }
 
-    /// Also returns why the conversion stopped early, if it did.
+    /// Returns the history file that is there afterwards. A good one is never replaced by one with less,
+    /// as it can be all that is left of a log.
     fn convert_one(
         &self,
         name: &OsStr,
         log: &EventLog,
         read: &Arc<AtomicU64>,
-    ) -> Result<(OpenApp, Option<String>)> {
+    ) -> Result<(OpenApp, Made)> {
         read.store(0, Ordering::Relaxed);
         let dir = self.store.join(name);
-        let stats = match dir.local() {
-            // The folder is new when the log could never be converted. This keeps one with files.
-            Some(dir) => convert_counted(log, dir, &self.limits, read).inspect_err(|_| {
-                let _ = std::fs::remove_dir(dir);
-            })?,
-            None => {
-                let temp = self.temp()?;
-                let stats = convert_counted(log, temp.path(), &self.limits, read)?;
-                dir.join(FILE_NAME).put(&temp.path().join(FILE_NAME))?;
-                stats
+        // When the log has changed since the last look, this is not about the log that is there now.
+        let kept = |why: String| Made::Kept(log.is_unchanged().unwrap_or(false).then_some(why));
+        // Another server can have made it since the last look, and someone can have deleted it.
+        let before = match open_converted(&dir) {
+            Ok(before) if is_later(&before.info, log) => {
+                let why = format!("it is of a later log than {}", log.path);
+                return Ok((before, kept(why)));
+            }
+            Ok(before) => Some(before),
+            Err(error) => {
+                let is_lost = self.known().logs.get(name).is_some_and(|one| one.lost);
+                if self.can_be_fine(&error) && !is_lost {
+                    return Err(error.context(Unopened { new: false }));
+                }
+                None
             }
         };
+        let check = |new: &App| {
+            if before.as_ref().is_some_and(|before| lacks_end(new, &before.info)) {
+                bail!(Less);
+            }
+            Ok(())
+        };
+        let made = match dir.local() {
+            // The folder is new when the log could never be converted. This keeps one with files.
+            Some(dir) => convert_checked(log, dir, &self.limits, read, check).inspect_err(|_| {
+                let _ = std::fs::remove_dir(dir);
+            }),
+            None => self.temp().and_then(|temp| {
+                let stats = convert_checked(log, temp.path(), &self.limits, read, check)?;
+                dir.join(FILE_NAME).put(&temp.path().join(FILE_NAME))?;
+                Ok(stats)
+            }),
+        };
+        let stats = match (made, before) {
+            (Err(error), Some(before)) if error.is::<Less>() => {
+                let why = format!("{} lacks the end of the application", log.path);
+                return Ok((before, kept(why)));
+            }
+            (made, _) => made?,
+        };
         match open_converted(&dir) {
-            Err(error) if self.can_be_fine(&error) => Err(error.context(Unopened)),
+            Err(error) if self.can_be_fine(&error) => Err(error.context(Unopened { new: true })),
             Err(error) => Err(error.context(Unusable)),
-            Ok(app) => Ok((app, stats.stopped)),
+            Ok(app) => Ok((app, Made::New(stats.stopped))),
         }
     }
 
@@ -1198,7 +1374,10 @@ impl Keeper {
             Ok(app) if app.info == used.info && app.reader.is_same(&used.reader) => return false,
             Ok(app) => {
                 let of = one.log.clone().filter(|log| fits(&app.info, log));
+                one.kept = None;
                 one.converted = Some(Converted::new(app, of, &self.settings));
+                // Mostly another server has seen the log grow before us, so there is nothing to tell.
+                one.keep_later();
             }
             // It is there, and only can't be read now.
             Err(error) if !is_lost(&error) => return false,
@@ -1228,12 +1407,34 @@ impl std::fmt::Display for Unusable {
 
 /// For the error of one that is there, while the storage gives no answer for it.
 #[derive(Debug)]
-struct Unopened;
+struct Unopened {
+    /// Whether it was just made. Else it is the one from before, which may have more than a new one.
+    new: bool,
+}
 
 impl std::fmt::Display for Unopened {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(out, "the new history file can't be opened now")
+        let new = if self.new { "new " } else { "" };
+        write!(out, "the {new}history file can't be opened now")
     }
+}
+
+/// For the error of a log that has less than its history file.
+#[derive(Debug)]
+struct Less;
+
+impl std::fmt::Display for Less {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(out, "the log has less than its history file")
+    }
+}
+
+/// What came of a conversion.
+enum Made {
+    /// With why the rest of the log was not read, if that is so.
+    New(Option<String>),
+    /// The history file from before stays, with the reason if it is worth telling.
+    Kept(Option<String>),
 }
 
 /// How many tries this error is of.
@@ -1241,30 +1442,12 @@ fn tried(error: &Error) -> usize {
     usize::from(!error.is::<Untried>())
 }
 
-/// Keeps the log that changed last when two folders have one of the same name.
-fn add_newer(
-    all: &mut HashMap<OsString, (i64, Result<EventLog>)>,
-    name: OsString,
-    folder: i64,
-    log: Result<EventLog>,
-) {
-    let changed = |log: &Result<EventLog>| log.as_ref().map_or(0, |log| log.modified);
-    match all.entry(name) {
-        Slot::Vacant(slot) => drop(slot.insert((folder, log))),
-        Slot::Occupied(mut slot) => {
-            if changed(&log) > changed(&slot.get().1) {
-                *slot.get_mut() = (folder, log);
-            }
-        }
-    }
-}
-
-/// Gives `add` each log in a folder, with the time when a log's own folder changed.
+/// The logs in a folder, with the time when a log's own folder changed.
 fn list_one(
     from: &Folder,
     old: &HashMap<OsString, Old>,
-    mut add: impl FnMut(OsString, i64, Result<EventLog>),
-) -> Result<()> {
+) -> Result<Vec<(OsString, i64, Result<EventLog>)>> {
+    let mut all = Vec::new();
     let logs = &from.place;
     // Spark skips hidden files too.
     let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
@@ -1276,7 +1459,7 @@ fn list_one(
             folders |= rolling(&entry.name);
         } else if !hidden(&entry.name) {
             let log = EventLog::file(logs.join(&entry.name), &entry);
-            add(entry.name, 0, Ok(log));
+            all.push((entry.name, 0, Ok(log)));
         }
     }
     if folders {
@@ -1297,10 +1480,10 @@ fn list_one(
                 Ok(Some(files)) => EventLog::folder(logs.join(&folder.name), files),
                 Err(error) => Err(error),
             };
-            add(folder.name, folder.modified, log);
+            all.push((folder.name, folder.modified, log));
         }
     }
-    Ok(())
+    Ok(all)
 }
 
 fn rest_after(failures: u32) -> Duration {
@@ -1331,6 +1514,22 @@ fn fits(info: &App, log: &EventLog) -> bool {
         && [0, log.size as i64].contains(&info.log_size)
 }
 
+/// Whether the history file was made from a later state than this. A log that ended has more than one
+/// that ran, and its time can be older when it was compacted.
+fn is_later(info: &App, log: &EventLog) -> bool {
+    let is_later = (info.log_modified, info.log_completed) > (log.modified, log.completed);
+    is_later && (info.log_completed || !log.completed)
+}
+
+/// Whether `new` lacks the end of the application, and `before` has it. That happens with a copy of a
+/// log that is cut off, or that was made while the application ran.
+fn lacks_end(new: &App, before: &App) -> bool {
+    let run = |app: &App| (app.id.clone(), app.attempt_id.clone(), app.start_time);
+    let has_end =
+        |app: &App| (app.completed && !app.end_not_replayed) || app.unlisted_end_time.is_some();
+    run(new) == run(before) && has_end(before) && !has_end(new)
+}
+
 fn open_converted(dir: &Place) -> Result<OpenApp> {
     let mut app = caught(|| OpenApp::open(dir))?;
     app.reader.advice = ADVICE;
@@ -1348,7 +1547,8 @@ fn take_old(known: &mut Known, name: &OsStr) -> Option<(OsString, Arc<OpenApp>)>
     let new = known.logs.get(&new)?.converted.as_ref()?.app.clone();
     let left = known.logs.get(&old)?;
     // Spark can leave both, and then each has its history file.
-    if left.log.is_some() || !left.converted.as_ref().is_some_and(|left| same(&left.app, &new)) {
+    let is_done = |left: &OpenApp| same(left, &new) && !lacks_end(&new.info, &left.info);
+    if left.log.is_some() || !left.converted.as_ref().is_some_and(|left| is_done(&left.app)) {
         return None;
     }
     known.logs.remove(&old);

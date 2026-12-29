@@ -845,6 +845,11 @@ impl State {
         Ok(found)
     }
 
+    /// What the events so far say about the application.
+    pub fn app(&self) -> Option<&App> {
+        self.app.as_ref()
+    }
+
     /// Writes what is left. Returns the number of tasks.
     pub fn finish(self, writer: Writer) -> Result<u64> {
         let (tasks, writer) = self.write(writer)?;
