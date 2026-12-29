@@ -12,11 +12,13 @@ pub struct Fake {
     pub asked: Mutex<Vec<String>>,
     before: Mutex<Option<Before>>,
     fail: Mutex<Option<Fail>>,
+    delay: Mutex<Option<Delay>>,
 }
 
 /// Gets the folder and what was asked for.
 type Before = Box<dyn FnMut(&Path, &str) -> bool + Send>;
 type Fail = Box<dyn Fn(&str) -> Option<std::io::Error> + Send>;
+type Delay = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Fake {
     pub fn new() -> (Arc<Self>, Place) {
@@ -25,8 +27,8 @@ impl Fake {
 
     pub fn with_url(url: &'static str) -> (Arc<Self>, Place) {
         let dir = tempfile::tempdir().unwrap();
-        let (asked, before, fail) = Default::default();
-        let fake = Self { url, dir, asked, before, fail };
+        let (asked, before, fail, delay) = Default::default();
+        let fake = Self { url, dir, asked, before, fail, delay };
         let fake = Arc::new(fake);
         (fake.clone(), Place::remote(fake, ""))
     }
@@ -43,9 +45,17 @@ impl Fake {
         *self.fail.lock().unwrap() = Some(Box::new(with));
     }
 
+    /// Calls this for each answer, which others don't wait for.
+    #[allow(dead_code)]
+    pub fn delay(&self, with: impl Fn(&str) + Send + Sync + 'static) {
+        *self.delay.lock().unwrap() = Some(Arc::new(with));
+    }
+
     fn at(&self, what: &str, path: &str) -> Result<Place> {
         assert!(path.starts_with('/'), "{path}");
         let asked = format!("{what} {path}");
+        let delay = self.delay.lock().unwrap().clone();
+        delay.iter().for_each(|delay| delay(&asked));
         let mut before = self.before.lock().unwrap();
         if before.as_mut().is_some_and(|call| call(self.dir.path(), &asked)) {
             *before = None;

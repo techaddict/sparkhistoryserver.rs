@@ -18,8 +18,8 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -31,6 +31,10 @@ const PART: usize = 256;
 /// While many logs are converted, their applications are shown this often, as each time takes a
 /// while when there are thousands.
 const PAUSE: Duration = Duration::from_millis(250);
+/// The same for one that someone waits for. Many can wait, each for another one. It is longer when
+/// showing them takes long: this many times that, but at most `PAUSE`.
+const MOMENT: Duration = Duration::from_millis(20);
+const SHARE: u32 = 4;
 /// Who opens an application whose log grew waits for the conversion of a log up to this size. For a
 /// larger one they get what there was before.
 const SMALL: u64 = 32 << 20;
@@ -61,6 +65,9 @@ pub struct Keeper {
     /// For one look at a time.
     looks: Mutex<Looks>,
     known: Mutex<Known>,
+    /// Whether a thread runs `show_forever`, and what wakes it.
+    shows: AtomicBool,
+    to_show: Condvar,
     shown: watch::Sender<Arc<Library>>,
 }
 
@@ -86,8 +93,10 @@ struct Known {
     /// Why nothing can be converted.
     away: Option<String>,
     shown: Option<Instant>,
-    /// Whether something changed since then.
-    later: bool,
+    /// How long that took.
+    took: Duration,
+    /// When to show what changed since then.
+    show_at: Option<Instant>,
 }
 
 /// An event log, or the history file that is left of one.
@@ -248,6 +257,8 @@ impl Keeper {
             temp: Mutex::default(),
             looks: Mutex::new(looks),
             known: Mutex::default(),
+            shows: AtomicBool::new(false),
+            to_show: Condvar::new(),
             shown: watch::Sender::new(Arc::new(library)),
         })
     }
@@ -469,7 +480,7 @@ impl Keeper {
                 self.queue.found(found.len());
             }
             self.queue.add(due);
-            self.show_soon(&mut known);
+            self.show_after(&mut known, PAUSE);
         }
         // The server can have ended before it removed them.
         for name in left {
@@ -575,6 +586,7 @@ impl Keeper {
 
     /// Puts all together and shows it.
     fn show(&self, known: &mut Known) {
+        let start = Instant::now();
         let mut library = Library {
             log_dir: self.log_dir.clone(),
             scanned: known.scanned,
@@ -631,38 +643,56 @@ impl Keeper {
             let (info, app) = (Arc::new(info.clone()), Some(app.clone()));
             library.add(Attempt { info, app, log, name: None, file: None, stale: false });
         }
-        (known.shown, known.later) = (Some(Instant::now()), false);
+        (known.shown, known.took, known.show_at) = (Some(Instant::now()), start.elapsed(), None);
         self.shown.send_replace(Arc::new(library));
     }
 
     /// Converts logs until the process ends. With `asked`, only those that someone waits for.
     pub fn convert_forever(&self, asked: bool) {
-        loop {
-            let task = self.queue.try_next(asked).unwrap_or_else(|| {
-                self.show_now();
-                self.queue.next(asked)
-            });
-            // The next result can take a while.
-            if task.log.size > SMALL {
-                self.show_now();
+        std::thread::scope(|scope| {
+            if !self.shows.swap(true, Ordering::Relaxed) {
+                scope.spawn(|| self.show_forever());
             }
-            self.convert(&task);
+            loop {
+                self.convert(&self.queue.next(asked));
+            }
+        })
+    }
+
+    /// Shows what changed when this long went by since the last time, or now if it did.
+    fn show_after(&self, known: &mut Known, pause: Duration) {
+        let at = known.shown.map(|shown| shown + pause);
+        match at.filter(|at| *at > Instant::now()) {
+            Some(at) => {
+                known.show_at = Some(known.show_at.map_or(at, |other| other.min(at)));
+                self.to_show.notify_one();
+            }
+            None => self.show(known),
         }
     }
 
-    /// Shows what changed now, or leaves it for later when the last time is not long ago.
+    /// Shows what someone waits for.
     fn show_soon(&self, known: &mut Known) {
-        known.later = true;
-        if known.shown.is_none_or(|shown| shown.elapsed() >= PAUSE) {
-            self.show(known);
-        }
+        let pause = (known.took * SHARE).clamp(MOMENT, PAUSE);
+        self.show_after(known, pause);
     }
 
     /// Shows what was left for later.
-    fn show_now(&self) {
+    fn show_forever(&self) {
         let mut known = self.known();
-        if known.later {
-            self.show(&mut known);
+        loop {
+            let left = known.show_at.map(|at| at.saturating_duration_since(Instant::now()));
+            known = match left {
+                Some(Duration::ZERO) => {
+                    self.show(&mut known);
+                    known
+                }
+                Some(left) => {
+                    let waited = self.to_show.wait_timeout(known, left);
+                    waited.unwrap_or_else(PoisonError::into_inner).0
+                }
+                None => self.to_show.wait(known).unwrap_or_else(PoisonError::into_inner),
+            };
         }
     }
 
@@ -715,9 +745,10 @@ impl Keeper {
             self.tell(known, Some(error));
         }
         let asked = self.queue.finish(name);
-        match asked || self.queue.is_empty() {
-            true => self.show(known),
-            false => self.show_soon(known),
+        match asked {
+            _ if self.queue.is_empty() => self.show(known),
+            true => self.show_soon(known),
+            false => self.show_after(known, PAUSE),
         }
         let old = take_old(known, name);
         drop(guard);
@@ -826,8 +857,8 @@ impl Keeper {
         }
     }
 
-    /// Puts a log before the others. Returns false when it is not converted before the next look, or is
-    /// converted by now, and then shows that.
+    /// Puts a log before the others, or shows it soon when it is converted by now. Returns false when
+    /// neither can be before the next look.
     fn ask(&self, name: &OsStr) -> bool {
         // A conversion also ends under this lock, so none can end in between.
         let mut known = self.known();
@@ -839,10 +870,13 @@ impl Keeper {
             self.queue.ask(name, log);
             return true;
         }
-        if known.later {
-            self.show(&mut known);
+        // When nothing changed since the last time, the caller has an older `Library`.
+        let is_done =
+            known.logs.get(name).is_some_and(|one| one.converted.is_some() && !one.stale());
+        if is_done && known.show_at.is_some() {
+            self.show_soon(&mut known);
         }
-        false
+        is_done
     }
 
     /// After an error with `used`, returns whether there is something else by now. The file can have
@@ -857,7 +891,11 @@ impl Keeper {
         let Some(name) = file else { return false };
         let opened = open_converted(&self.store.join(&name));
         let mut known = self.known();
-        let Some(one) = known.logs.get_mut(&name) else { return true };
+        let Some(one) = known.logs.get_mut(&name) else {
+            // The log was renamed, and what was made from its new name may not be shown yet.
+            self.show(&mut known);
+            return true;
+        };
         // A conversion can have ended meanwhile.
         if !one.converted.as_ref().is_some_and(|now| Arc::ptr_eq(&now.app, &used)) {
             self.show(&mut known);

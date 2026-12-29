@@ -1208,6 +1208,41 @@ fn a_name_that_is_no_text_is_renamed_too() {
     assert!(store.join(done).exists() && !store.join(running).exists());
 }
 
+/// While many logs are converted, not each is shown at once, but the old file goes.
+#[test]
+fn a_renamed_log_can_be_opened_before_it_is_shown() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    let real = fake.dir.path().join("logs");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("app.inprogress"), START).unwrap();
+    let server = Server::new(&logs, base.join("store"), None);
+    server.refresh_well();
+    fs::rename(real.join("app.inprogress"), real.join("app")).unwrap();
+    fs::write(real.join("b"), START.replace("\"app\"", "\"b\"")).unwrap();
+    let old = fs::OpenOptions::new().append(true).open(real.join("b")).unwrap();
+    old.set_modified(UNIX_EPOCH + Duration::from_secs(9)).unwrap();
+    let keeper = Arc::new(server.keeper);
+    keeper.look().unwrap();
+    let used = keeper.library();
+    let (started, starts) = std::sync::mpsc::channel();
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    let ends = Mutex::new(ends);
+    fake.delay(move |asked| {
+        if asked == "open /logs/b" {
+            started.send(()).unwrap();
+            let _ = ends.lock().unwrap().recv();
+        }
+    });
+    let converts = keeper.clone();
+    std::thread::spawn(move || converts.convert_forever(false));
+    starts.recv().unwrap();
+    assert!(used.find("app", None).unwrap().stale);
+    assert!(keeper.renew(&used, "app", None));
+    assert!(!keeper.library().find("app", None).unwrap().stale);
+    drop(end);
+}
+
 /// Two servers can have read a different part of a log that was growing.
 #[test]
 fn a_history_file_with_other_blocks_is_opened_again() {
