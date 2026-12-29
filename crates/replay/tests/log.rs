@@ -67,8 +67,8 @@ fn read(path: &Path, cut_off_is_end: bool) -> std::io::Result<Vec<u8>> {
     Ok(text)
 }
 
-fn lz4_block(method: u8, packed: &[u8], len: usize) -> Vec<u8> {
-    let sizes = [packed.len() as u32, len as u32, 0].map(u32::to_le_bytes).concat();
+fn lz4_block(method: u8, packed: &[u8], len: usize, checksum: u32) -> Vec<u8> {
+    let sizes = [packed.len() as u32, len as u32, checksum].map(u32::to_le_bytes).concat();
     [b"LZ4Block", &[method][..], &sizes, packed].concat()
 }
 
@@ -78,9 +78,10 @@ fn packed(codec: &str) -> Vec<u8> {
     let one = match codec {
         "zstd" => zstd::encode_all(&text[..], 1).unwrap(),
         "lz4" => [
-            lz4_block(0x26, &compress(&text[..12]), 12),
-            lz4_block(0x16, &text[12..], 6),
-            lz4_block(0x16, b"", 0),
+            // The checksums are from lz4-java.
+            lz4_block(0x26, &compress(&text[..12]), 12, 0xf13799d),
+            lz4_block(0x16, &text[12..], 6, 0xce00981),
+            lz4_block(0x16, b"", 0, 0),
         ]
         .concat(),
         "snappy" => {
@@ -139,6 +140,43 @@ fn damaged_blocks_are_errors() {
     }
 }
 
+/// Spark can't read such a file either.
+#[test]
+fn a_changed_byte_in_an_lz4_block_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, good) = (dir.path().join("app.lz4.inprogress"), packed("lz4"));
+    // The text of 100 bytes also needs the part of the checksum for 16 bytes at a time.
+    let long = [good, lz4_block(0x10, &[b'x'; 100], 100, 0x1d674fd)].concat();
+    fs::write(&path, &long).unwrap();
+    let text = read(&path, false).unwrap();
+    assert_eq!(text.len(), 136);
+    for position in 0..long.len() {
+        // The level in the lower half of the method only says how large a block may be.
+        let is_method = long[..position].ends_with(b"LZ4Block");
+        let mut bad = long.clone();
+        // And that of the first byte of a block that copies nothing has no meaning.
+        bad[position] ^= if is_method || [21, 103].contains(&position) { 0x40 } else { 1 };
+        fs::write(&path, bad).unwrap();
+        assert!(read(&path, false).is_err(), "{position}");
+        // A wrong size can be past the end, as when the application was killed.
+        match read(&path, true) {
+            Ok(start) => assert!(text.starts_with(&start), "{position}"),
+            Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidData, "{position}"),
+        }
+    }
+    // A block larger than its level allows, bytes for an empty one, and sizes that differ.
+    for bad in [
+        lz4_block(0x10, &[b'x'; 1025], 1025, 0),
+        lz4_block(0x10, b"x", 0, 0),
+        lz4_block(0x20, b"", 9, 0),
+        lz4_block(0x10, b"hello x", 6, 0xce00981),
+        lz4_block(0x10, b"", 0, 1),
+    ] {
+        fs::write(&path, bad).unwrap();
+        assert_eq!(read(&path, true).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+}
+
 #[test]
 fn a_part_of_a_block_header_ends_lz4_and_snappy() {
     let dir = tempfile::tempdir().unwrap();
@@ -159,7 +197,8 @@ fn a_block_cannot_claim_a_huge_size() {
     for (codec, bad) in [
         (
             "lz4",
-            [&lz4_block(0x26, b"", 9)[..9], &huge.to_le_bytes(), &[9, 0, 0, 0], &[0; 4]].concat(),
+            [&lz4_block(0x26, b"", 9, 0)[..9], &huge.to_le_bytes(), &[9, 0, 0, 0], &[0; 4]]
+                .concat(),
         ),
         ("snappy", huge.to_be_bytes().to_vec()),
         ("snappy", snappy_block(b"\xff\xff\xff\xff\x0f\0a")), // unpacked size

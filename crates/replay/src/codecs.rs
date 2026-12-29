@@ -84,12 +84,19 @@ fn lz4(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<
         return Ok(false);
     }
     let size = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| header[at + i])) as usize;
-    let (packed_len, len) = (size(9), size(13));
-    if &header[..8] != b"LZ4Block" || packed_len.max(len) > MAX_LZ4_BLOCK {
+    let (packed_len, len, checksum) = (size(9), size(13), size(17) as u32);
+    // The lower half of the method says how large a block can be.
+    let (method, most) = (header[8] & 0xf0, 1 << (10 + (header[8] & 0xf)));
+    let is_odd = len > most || packed_len > MAX_LZ4_BLOCK || (len == 0) != (packed_len == 0);
+    if &header[..8] != b"LZ4Block" || is_odd || (method == 0x10 && len != packed_len) {
         return Err(damaged("lz4"));
     }
-    match header[8] & 0xf0 {
-        0x10 => take(input, packed_len, out)?,
+    if len == 0 {
+        let is_end = checksum == 0 && [0x10, 0x20].contains(&method);
+        return if is_end { Ok(true) } else { Err(damaged("lz4")) };
+    }
+    match method {
+        0x10 => take(input, len, out)?,
         0x20 => {
             take(input, packed_len, packed)?;
             out.resize(len, 0);
@@ -98,7 +105,44 @@ fn lz4(input: &mut dyn Read, packed: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<
         }
         _ => return Err(damaged("lz4")),
     }
+    // lz4-java leaves out the upper four bits.
+    if xxhash32(out, 0x9747_b28c) & 0x0fff_ffff != checksum {
+        return Err(damaged("lz4"));
+    }
     Ok(true)
+}
+
+/// The checksum of LZ4, xxHash32.
+fn xxhash32(bytes: &[u8], seed: u32) -> u32 {
+    const PRIMES: [u32; 5] = [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d, 0x27d4_eb2f, 0x1656_67b1];
+    let [p1, p2, p3, p4, p5] = PRIMES;
+    let (words, rest) = bytes.as_chunks::<4>();
+    let (stripes, words) = words.as_chunks::<4>();
+    let mut sum = seed.wrapping_add(p5);
+    if !stripes.is_empty() {
+        let mut lanes = [p1.wrapping_add(p2), p2, 0, p1.wrapping_neg()];
+        lanes = lanes.map(|lane| lane.wrapping_add(seed));
+        for stripe in stripes {
+            for (lane, word) in lanes.iter_mut().zip(stripe) {
+                let added = lane.wrapping_add(u32::from_le_bytes(*word).wrapping_mul(p2));
+                *lane = added.rotate_left(13).wrapping_mul(p1);
+            }
+        }
+        let turned = [1, 7, 12, 18].into_iter().zip(lanes).map(|(by, lane)| lane.rotate_left(by));
+        sum = turned.fold(0, u32::wrapping_add);
+    }
+    sum = sum.wrapping_add(bytes.len() as u32);
+    for word in words {
+        sum = sum.wrapping_add(u32::from_le_bytes(*word).wrapping_mul(p3));
+        sum = sum.rotate_left(17).wrapping_mul(p4);
+    }
+    for byte in rest {
+        sum = sum.wrapping_add(u32::from(*byte).wrapping_mul(p5));
+        sum = sum.rotate_left(11).wrapping_mul(p1);
+    }
+    sum = (sum ^ (sum >> 15)).wrapping_mul(p2);
+    sum = (sum ^ (sum >> 13)).wrapping_mul(p3);
+    sum ^ (sum >> 16)
 }
 
 /// `SnappyOutputStream` of snappy-java. A new stream starts with a header of 16 bytes.
