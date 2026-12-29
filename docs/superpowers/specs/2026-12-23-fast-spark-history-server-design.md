@@ -107,7 +107,12 @@ The converter replays each log once, by the same rules as Spark’s `branch-4.4`
 
 **Unfinished and crashed jobs:** their logs are converted as far as they can be read, and the job is listed as incomplete, as Spark does. If the log has grown when the job is next opened, it is converted again.
 
-**Deleting event logs** is off by default. When it is on, a log is deleted only after the new file is reopened, every checksum passes, and its job, stage and task counts equal those in the log.
+**Deleting event logs** is off by default. When it is on, a log is deleted only after the new file is reopened, every checksum passes, and its job, stage and task counts equal those in the log. `spark.fasthistory.deleteEventLogsAfter` says how long after its last change that happens, with a unit, such as `7d`. A log stays when
+
+- its application never ended
+- a part of it could not be read, or a line was too long
+- its history file is damaged, is of another state of the log, or was made by a version that didn’t say whether it read all of it
+- a folder of event logs is missing or can’t be listed, or has another log of that name
 
 ## Spark plugin
 
@@ -145,7 +150,7 @@ The plugin uses parts of Spark that aren’t public, so it is tested on each of 
 
 ## Server and pages
 
-The server is one Rust program that can take the place of Spark’s history server at the same address. It reads the `spark.history.*` settings that still apply, such as the log folder and port.
+The server is one Rust program that can take the place of Spark’s history server at the same address. It reads the `spark.history.*` settings that still apply, such as the log folders and port, from the properties file only, and not from `SPARK_HISTORY_OPTS` or `spark-env.sh`. A path without a scheme in the log folders is on the storage in `fs.defaultFS`, as in Spark. One setting is ours: `spark.fasthistory.store`, the folder for history files.
 
 **Pages**
 
@@ -187,6 +192,8 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 
 **Plugin check:** run the same job on each of 4.0 to 4.4 with the event log and the plugin both on. The converted log and the plugin’s files must hold the same data.
 
+**One command:** `tools/match.py` starts both servers and runs all of this. It also fails for an event log that neither server lists.
+
 **Report:** each difference shows both values, links to both pages, and the log it came from. The reviewed list starts with the current time, one-time security codes in the HTML, and the cases in the section above.
 
 ## When something goes wrong
@@ -196,9 +203,11 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 | Driver crashes | The program completes the file on a disk. On S3 and HDFS, or when the program is killed too, the server reads the last save, and the last few seconds may be missing. The job is listed as incomplete. |
 | Damaged history file | The checksum fails. The server names the file, and for one made from an event log it says how to convert that again. |
 | Cut-off last line in a log | It is skipped, as Spark does for unfinished logs. |
+| An older log, or one without its end, with the name of a history file | The history file stays, as it can be all that is left of the job. The server’s log says so. |
+| The server stops while it deletes a rolling log | Its `appstatus` file goes first, so nobody takes the rest for a whole log. The job stays. |
 | Unreadable log | The server’s log says why it is left out, and other jobs carry on. |
 | Server stops during a conversion | The conversion restarts. The temporary file is removed when it is 10 minutes old, as another server with the same folder may still write it. After `kill -9` with history files on S3 or HDFS, temporary files stay there and in the folder `shs-*` of the system’s temporary folder. |
-| Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. Conversions wait until the storage answers. When only some history files give no answer, or the storage takes over a second for them, those jobs are still listed. |
+| Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. Conversions wait until the storage answers. With several log folders, the others go on, and the jobs of the one that is away stay as they were. When only some history files give no answer, or the storage takes over a second for them, those jobs are still listed. |
 | A conversion fails, but may work later | It is tried again when the server looks for new logs, as after an upload that failed, on a full disk, or without the rights. If it took over a second, it first rests for five times as long. After four times without room or rights, a log rests for 10 seconds, and then longer each time, up to 10 minutes, or until another log could be converted. |
 | Request for an unknown job while the server starts | It gets an error 503 until the server has looked at all logs once, as the job may still come. A page loads itself again. |
 | Many requests wait for conversions | At most 1,000 REST requests wait, or a quarter of the files that the server may have open. Others get an error 503. |

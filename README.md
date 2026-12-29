@@ -14,23 +14,73 @@ cargo build --release
 ./target/release/shs convert <event log> <output folder>
 ./target/release/shs bench <output folder>
 ./target/release/shs [--properties-file <file>] serve <folder of event logs> <folder for history files> [address]
+./target/release/shs --properties-file <file> serve [address]
 ```
 
 `bench` times opening the converted job and sorting its largest stage. See the [speed and size results](bench/README.md). `serve` shows the logs in a folder on `127.0.0.1:18080`, unless you give another address.
 
 `serve` answers at once and converts the logs meanwhile, two at a time, or four with S3 or HDFS. Each job is listed as soon as the start of its log is read. When you open a job that isn't converted yet, it is converted next to the others, up to 8 at once, and a page shows how far it is. A REST request waits for its job. When too many wait, the others get an error 503 and can ask again later. So does a request for a job that isn't listed, until the server has looked at all logs once. The server looks for new and changed logs every 10 seconds, or as often as `spark.history.fs.update.interval` says. The log of a job that still runs is converted again when someone opens the job.
 
-A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files.
+A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files. A history file is not replaced by one of an older log, or of a copy that lacks the end of the job.
+
+### In place of Spark's server
+
+The last form of `serve` takes the properties file that you give to Spark's history server. Add one line to it, for the folder where our history files go:
+
+```
+spark.fasthistory.store   /shared/converted-logs
+```
+
+- `spark.history.fs.logDirectory` is the folder of event logs, or several with commas, and `file:/tmp/spark-events` without it. They can be on different storage. When one of them doesn't answer, its jobs stay in the list and the others go on. `spark.history.fs.logDirectory.names` gives them names.
+- As in Spark, a path without `file:`, `hdfs:` or `s3a:` in that setting is on the storage in `fs.defaultFS`. In `spark.fasthistory.store`, `spark.fasthistory.dir` and on the command line it is on the disk of this machine.
+- `spark.history.ui.port` is the port, 18080 without it. The server listens on the address in `SPARK_LOCAL_IP`. Without that only this machine can reach it, while Spark's server is open to others. Set it to `0.0.0.0` for the same, or put an address such as `0.0.0.0:18080` after `serve`.
+- Values can have `${spark.name}` and `${env:NAME}` in them, as in Spark.
+
+What you may have set up for Spark's server and is not used here:
+
+- `conf/spark-defaults.conf`, unless you give it with `--properties-file`.
+- `SPARK_HISTORY_OPTS`. Put what it sets with `-D` into the properties file.
+- `conf/spark-env.sh`. Set `SPARK_LOCAL_IP`, `SPARK_LOG_DIR` and `HADOOP_CONF_DIR` where you start the server.
+- `spark.history.fs.cleaner.enabled`. Old jobs stay until you delete their folders in the folder for history files, and their logs.
+- View permissions (`spark.history.ui.acls.enable`), `spark.ui.filters`, HTTPS (`spark.ssl`) and Kerberos. Everyone who reaches the server can see all jobs. Put a proxy in front for logins or HTTPS.
+
+### Deleting event logs
+
+The server never deletes an event log, unless you add this:
+
+```
+spark.fasthistory.deleteEventLogsAfter   7d
+```
+
+Then a log goes this long after its last change, once it is converted. The time needs a unit, such as `7d` or `12h`, and `0s` means at once. Before it deletes a log, the server reads the history file again from the storage and checks all of it. Then it reads the log once more, and compares how many applications, jobs, stages and tasks both have.
+
+A log stays when
+
+- the job still runs, or was killed before it could end its log. Such a log stays for good.
+- the counts differ, the history file is damaged or of another state of the log, or a part of the log could not be read or was left out, such as a line above `spark.history.fs.eventLog.maxLineLength`.
+- an earlier version of this server made the history file. To convert the log again, delete its folder there and open the job.
+- one of the folders of event logs is missing or can't be listed, or another one has a log of the same name.
+
+When a log stays although its time has come, the server's log mostly says why, once. It doesn't for jobs that still run or were killed.
+
+**This can't be undone.** The history file is then the only record of the job. The pages and the REST API show the same as before, only that with several folders of logs the job is listed under the first one. But Spark's own server can't show the job any more, there is no log to download, and new limits such as `spark.ui.retainedJobs` don't count for it. The check compares numbers, not every value. So before you turn this on:
+
+- Compare your logs with the [match test](#the-match-test).
+- Back up the folder for history files like you did the logs.
+- Give all servers that read these logs the same `spark.fasthistory.store`. A server with another one can only show the jobs that it converted before the logs were gone.
+- Make sure that this folder is mounted before the server starts. One that isn't looks like an empty one. The server would convert all logs into it, delete them, and those jobs are hidden once the right one is mounted. The server only refuses a folder that is in memory, as `/tmp` often is.
+
+### Other settings
 
 The "Show server log" link shows the files in `SPARK_LOG_DIR`, as Spark does. When that isn't set, it shows the last messages of the server. Everyone who can open the pages can read them.
 
-Spark shows only the newest jobs, stages, tasks and queries. We keep every row in the file and leave the same ones out. If your history server has its own limits, such as `spark.ui.retainedJobs`, put `--properties-file <file>` before the command, with the same file that you give to Spark. The title of the server, `spark.history.ui.maxApplications` and the `spark.ui.timeline` settings come from there too, and so do:
+Spark shows only the newest jobs, stages, tasks and queries. We keep every row in the file and leave the same ones out. If your history server has its own limits, such as `spark.ui.retainedJobs`, put `--properties-file <file>` before any command, with the same file that you give to Spark. The title of the server, `spark.history.ui.maxApplications` and the `spark.ui.timeline` settings come from there too, and so do:
 
 - `spark.redaction.regex`, which hides secret settings
 - `spark.history.custom.executor.log.url`, which leads to the logs of executors
 - `spark.ui.proxyBase`, the path under which a proxy shows this server
 - `spark.ui.groupSQLSubExecutionEnabled`, which shows SQL queries below the one that started them
-- `spark.history.fs.eventLog.maxLineLength`, above which a line of a log is left out
+- `spark.history.fs.eventLog.maxLineLength` (default 256m, at most 512m): longer lines of a log are left out
 - `spark.sql.streaming.ui.retainedProgressUpdates` and `spark.sql.streaming.ui.enabledCustomMetricList`, for the charts of streaming queries
 
 The limits count when a log is converted. To use new ones for old jobs, stop the server, delete the folders of those jobs in the folder for history files, and start again. Their event logs must still be there.
@@ -95,7 +145,31 @@ What else to know:
 
 Spark's scripts, styles and images in `crates/web/assets` are unchanged copies from Spark `branch-4.4`. Their licenses are next to them.
 
-Four tools compare this server with a running Spark history server that reads the same logs:
+### The match test
+
+`tools/match.py` starts Spark's history server and ours on your event logs, compares what they show, and writes a report. It never changes or deletes a log, whatever the properties file says.
+
+```bash
+pip install selectolax
+npm install playwright && npx playwright install chromium
+cargo build --release
+python3 tools/match.py --spark <folder of Spark> --shs target/release/shs <folder of event logs>
+```
+
+The report, `match.html`, shows each kind of difference once, with both values, links to both pages, and the event log it came from. `tools/reviewed.json` lists the differences that are fine, each with a reason. The command fails when it finds any other, and also for an event log that neither server lists, as nothing was compared for it. Add a list of your own with `--reviewed <file>`. `tools/reviewed_samples.json` is one, for a log that we made by hand.
+
+- Use a Spark that is built from `branch-4.4` at commit `972cdf7a`, with `build/sbt package`. With another version you see what changed between the two.
+- A small application takes about half a minute and one with many kinds of pages several minutes, because every table is sorted in every way. Use `--newest 20` for the last 20, or `--only <application>`. `--most` says how many pages of one kind to compare, and `--views` how many to use in the browser. The report says what was left out.
+- `--parts api,pages` leaves out the browser, and then Playwright isn't needed.
+- `--properties-file` gives both servers the same settings, such as for S3 or for limits. `--memory` is the heap of Spark's server. Large logs need much of it.
+- `--keep` leaves both servers running, so that the links in the report work.
+- `--urls <Spark's> <ours>` compares two servers that already run. Those have your settings, so make sure yourself that neither deletes logs. `tools/servers.py` lists what `match.py` turns off.
+
+`bench/targets.py` measures the [speed and size targets](bench/README.md#with-your-own-logs) with your own logs.
+
+### Its parts
+
+Four tools compare this server with a running Spark history server that reads the same logs. The match test runs the first three:
 
 - `tools/compare_api.py` compares the REST API
 - `tools/compare_pages.py` follows every link and compares the HTML
