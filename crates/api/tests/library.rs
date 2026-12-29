@@ -753,7 +753,7 @@ fn new_logs_are_listed_at_once() {
     fs::write(logs.join("c.inprogress"), START.replace("\"app\"", "\"c\"")).unwrap();
     server.keeper.look().unwrap();
     let library = server.keeper.library();
-    assert_eq!((library.len(), library.in_work()), (2, 1));
+    assert_eq!((library.len(), library.in_work()), (3, 1));
     assert!(library.find("b", None).unwrap().stale);
     assert_eq!(server.refresh_well().len(), 3);
 }
@@ -1034,6 +1034,84 @@ fn what_a_killed_server_left_goes_at_the_start() {
     Server::new(&logs, &store, None).refresh_well();
     assert!(store.join("app/app.shs").exists() && !store.join("app").join(left).exists());
     assert!(!store.join("gone").exists());
+}
+
+/// Else all logs are converted again when the storage of the history files is away for a moment.
+#[test]
+fn history_files_that_could_not_be_opened_are_tried_again() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    for id in 0..40 {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(fake.dir.path().join(format!("logs/{id}")), start + END).unwrap();
+    }
+    Server::new(&logs, &store, None).refresh_well();
+    // One has no log any more.
+    fs::remove_file(fake.dir.path().join("logs/0")).unwrap();
+    let is_file = |asked: &str| asked.starts_with("list /store/");
+    let is_away = move |asked: &str| is_file(asked) || asked == "entry /store";
+    // Also when it is back at the end of the look, or for a request in between.
+    type Away = Box<dyn Fn(&str) -> bool + Send>;
+    let ways: [Away; 2] = [Box::new(is_away), Box::new(is_file)];
+    for away in ways {
+        // The folder itself could just be listed.
+        let first = std::sync::atomic::AtomicBool::new(true);
+        let server = Server::new(&logs, &store, None);
+        fake.asked.lock().unwrap().clear();
+        fake.fail(move |asked| {
+            let skip =
+                asked == "entry /store" && first.swap(false, std::sync::atomic::Ordering::Relaxed);
+            (away(asked) && !skip).then(|| no_answer(asked))
+        });
+        server.refresh();
+        server.refresh();
+        fake.fail(|_| None);
+        let library = server.refresh();
+        assert!((0..40).all(|id| library.attempt(&id.to_string(), None).is_some()));
+        assert_eq!(library.in_work(), 0);
+        let asked = fake.asked.lock().unwrap();
+        assert!(!asked.iter().any(|asked| asked.starts_with("open /logs/")), "{asked:?}");
+    }
+    // When only one file is lost, its log is converted again.
+    let server = Server::new(&logs, &store, None);
+    fake.fail(|asked| (asked == "list /store/7").then(|| no_answer(asked)));
+    (0..3).for_each(|_| drop(server.refresh()));
+    let opened =
+        |fake: &Fake| fake.asked.lock().unwrap().iter().any(|asked| asked == "open /logs/7");
+    assert!(opened(&fake));
+}
+
+/// While others are converted, or when it could not be converted yet.
+#[test]
+fn a_log_that_is_not_converted_yet_is_listed_as_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    let rolling = logs.join("eventlog_v2_b");
+    fs::create_dir_all(&rolling).unwrap();
+    fs::write(logs.join("app.inprogress"), "").unwrap();
+    fs::write(rolling.join("events_1_b"), START.replace("\"app\"", "\"b\"")).unwrap();
+    fs::write(rolling.join("appstatus_b.inprogress"), "").unwrap();
+    let server = Server::new(&logs, &dir.path().join("store"), None);
+    let look = || {
+        server.keeper.look().unwrap();
+        server.keeper.library()
+    };
+    let library = look();
+    assert!(library.find("app", None).is_none());
+    let info = &library.find("b", None).unwrap().info;
+    assert_eq!((info.completed, info.end_time), (false, -1));
+
+    fs::write(logs.join("app.inprogress"), START).unwrap();
+    fs::rename(rolling.join("appstatus_b.inprogress"), rolling.join("appstatus_b")).unwrap();
+    let library = look();
+    let info = &library.find("app", None).unwrap().info;
+    assert_eq!((info.completed, info.start_time, info.end_time), (false, 1, -1));
+    let b = library.find("b", None).unwrap();
+    let modified = b.log.as_ref().unwrap().modified;
+    assert!(b.app.is_none() && b.info.completed);
+    assert_eq!((b.info.end_time, b.info.last_updated), (modified, modified));
+    assert_eq!(b.info.duration, modified - 1);
 }
 
 /// Two servers can have read a different part of a log that was growing.
