@@ -1,5 +1,6 @@
 """Follows every link on two history servers and lists each difference between their pages.
-Usage: compare_pages.py SPARK_URL OUR_URL [most pages of one kind, 400] [only this application] [only pages with this pattern]
+Usage: compare_pages.py SPARK_URL OUR_URL [most pages of one kind, 400] [only this application, or - for what belongs to none] [only pages with this pattern] [--json FILE]
+With --json it also writes all differences into the file, for `match.py`.
 Needs: pip install selectolax"""
 import collections
 import difflib
@@ -12,12 +13,17 @@ import urllib.parse
 from concurrent.futures import ProcessPoolExecutor
 from selectolax.lexbor import LexborHTMLParser
 
-spark, ours = (url.rstrip("/") for url in sys.argv[1:3])
-most = int(sys.argv[3]) if len(sys.argv) > 3 else 400
-only = sys.argv[4] if len(sys.argv) > 4 else None
-pattern = re.compile(sys.argv[5] if len(sys.argv) > 5 else "")
+args = sys.argv[1:]
+into = args.pop(args.index("--json") + 1) if "--json" in args else None
+args = [arg for arg in args if arg != "--json"]
+spark, ours = (url.rstrip("/") for url in args[:2])
+most = int(args[2]) if len(args) > 2 else 400
+only = args[3] if len(args) > 3 else None
+pattern = re.compile(args[4] if len(args) > 4 else "")
 # How many links away from the pages that it starts with. Tables link to ever more sortings.
 DEPTH = 3
+# How many lines of a page are compared at once after a difference, how many differences of a page are listed, and how long each can be.
+WINDOW, MOST_PARTS, LONGEST = 600, 200, 4000
 start = time.time()
 # These don't start a new line or box, so a space next to them can be seen.
 INLINE = {"a", "b", "br", "i", "span", "strong", "sup"}
@@ -28,7 +34,7 @@ SECONDS = [365 * 86400, 7 * 86400, 86400, 3600, 60, 1]
 def get(server, path):
     path = re.sub(r"[^!-~]", lambda char: urllib.parse.quote(char[0]), path)  # as a browser does
     host = urllib.parse.urlsplit(server).netloc
-    connection = http.client.HTTPConnection(host, timeout=120)
+    connection = http.client.HTTPConnection(host, timeout=600)
     connection.request("GET", path)
     response = connection.getresponse()
     body = response.read().decode(errors="replace")
@@ -137,14 +143,27 @@ def tokens(body, nonce):
     return spaced
 
 
+def checked(path):
+    """What `compare` finds, short enough for a report."""
+    found, links = compare(path)
+    return [(what, *short(a, b)) for what, a, b in found], links
+
+
+def short(a, b):
+    """Both values from shortly before their first difference, and whether something was left out."""
+    if max(len(a), len(b)) <= LONGEST:
+        return a, b, False
+    first = next((at for at, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+    begin = max(first - 200, 0)
+    return a[begin:begin + LONGEST], b[begin:begin + LONGEST], True
+
+
 def compare(path):
-    """The differences of one page, and the links on it."""
+    """The differences of one page, each with what differs and both values, and the links on it."""
     (code, target, headers, body), (our_code, our_target, our_headers, our_body) = (get(server, path) for server in (spark, ours))
     found = []
-    if "java.lang.ArithmeticException" in error(body):
-        return [], set()  # Spark divides by the size of a table that isn't even shown
     if (code, target) != (our_code, our_target):
-        return [f"{code} {target or error(body)}  /  {our_code} {our_target or error(our_body)}"], set()
+        return [("answer", f"{code} {target or error(body)}", f"{our_code} {our_target or error(our_body)}")], set()
     nonces = []
     for one in (headers, our_headers):
         policy = one.get("content-security-policy", "")
@@ -152,23 +171,19 @@ def compare(path):
         one["content-security-policy"] = policy.replace(nonces[-1], "NONCE")
     for name in ("content-type", "content-security-policy", "x-frame-options", "x-xss-protection", "x-content-type-options"):
         if code == 200 and headers.get(name) != our_headers.get(name):
-            found.append(f"{name}: {headers.get(name)}  /  {our_headers.get(name)}")
+            found.append((name, str(headers.get(name)), str(our_headers.get(name))))
     if code != 200:
         if error(body) != error(our_body):
-            found.append(f"{error(body)}  /  {error(our_body)}")
+            found.append(("message", error(body), error(our_body)))
         return found, set()
     if headers.get("content-type", "").startswith("text/plain"):
         first = next((at for at, pair in enumerate(zip(body, our_body)) if pair[0] != pair[1]), min(len(body), len(our_body)))
-        same = body == our_body
-        return found + ([] if same else [f"{body[max(first - 40, 0):first + 80]!r}  /  {our_body[max(first - 40, 0):first + 80]!r}"]), set()
+        part = slice(max(first - 40, 0), first + 80)
+        return found + ([] if body == our_body else [("text", body[part], our_body[part])]), set()
     pages = [tokens(*page) for page in ((body, nonces[0]), (our_body, nonces[1]))]
     pages = [without_trace(page) for page in pages]
     hide_ages(pages)
-    if pages[0] != pages[1]:
-        # `difflib` is slow on long pages, so it gets the part around the first difference.
-        first = next((at for at, pair in enumerate(zip(*pages)) if pair[0] != pair[1]), min(map(len, pages)))
-        lines = difflib.unified_diff(*(page[max(first - 2, 0):first + 200] for page in pages), lineterm="", n=2)
-        found.append("\n".join(line[:400] for line in list(lines)[2:40]))
+    found += parts(*pages)
     links = set()
     for node in LexborHTMLParser(body).css("a[href], form[action]"):
         link = urllib.parse.urljoin(path, node.attributes.get("href") or node.attributes.get("action") or "")
@@ -176,6 +191,25 @@ def compare(path):
         if link.startswith("/") and not link.startswith("/api/"):
             links.add(link.replace(" ", "%20"))
     return found, links
+
+
+def parts(a, b):
+    """The places where two pages differ, each with two lines before and after it."""
+    at, our_at = 0, 0
+    for _ in range(MOST_PARTS):
+        same = next((n for n, pair in enumerate(zip(a[at:], b[our_at:])) if pair[0] != pair[1]), min(len(a) - at, len(b) - our_at))
+        at, our_at = at + same, our_at + same
+        if at == len(a) and our_at == len(b):
+            return
+        # `difflib` is slow on long pages, so it gets the next part only.
+        blocks = difflib.SequenceMatcher(None, a[at:at + WINDOW], b[our_at:our_at + WINDOW]).get_matching_blocks()
+        # A few tags are the same anywhere.
+        after = next((block for block in blocks if block.size >= 6), None)
+        end, our_end = (at + after.a, our_at + after.b) if after else (len(a), len(b))
+        yield "content", *("\n".join(page[max(start - 2, 0):stop + 2]) for page, start, stop in ((a, at, end), (b, our_at, our_end)))
+        at, our_at = end, our_end
+    if a[at:] != b[our_at:]:
+        yield "content after too many differences", *("\n".join(page[start:]) for page, start in ((a, at), (b, our_at)))
 
 
 def error(body):
@@ -257,35 +291,42 @@ def fixed(apps):
 
 
 apps = json.loads(get(spark, "/api/v1/applications?minDate=1960-01-01&minEndDate=1960-01-01")[3])
-if only:
+if only == "-":
+    apps = []
+elif only:
     apps = [app for app in apps if app["id"] == only] or sys.exit(f"Spark doesn't have {only}")
 for app in apps:  # so that Spark has loaded each one, and doesn't redirect for that
     for attempt in app["attempts"]:
         get(spark, "/history/" + "/".join([app["id"], *([attempt["attemptId"]] if "attemptId" in attempt else [])]))
 seen, kinds, waiting = set(), collections.Counter(), list(fixed(apps))
-places, counts, asked = collections.defaultdict(list), collections.Counter(), 0
+places, counts, asked, every = {}, collections.Counter(), 0, []
 with ProcessPoolExecutor() as pool:
     for _ in range(DEPTH + 1):
         batch = []
         for path in waiting:
             page, _, query = path.partition("?")
             kind = re.sub(r"\d+", "0", page), *sorted({re.sub(r"\d+", "0", part.split("=")[0]) for part in query.split("&")})
-            if path in seen or not pattern.search(path) or (only and path.startswith("/history/") and only not in path):
+            if path in seen or not pattern.search(path) or (only and path.startswith("/history/") and urllib.parse.quote(only) not in path):
                 continue
             seen.add(path)
             kinds[kind] += 1
             if kinds[kind] <= most:
                 batch.append(path)
         waiting = []
-        for path, (found, links) in zip(batch, pool.map(compare, batch, chunksize=8)):
+        for path, (found, links) in zip(batch, pool.map(checked, batch, chunksize=8)):
             asked += 1
             waiting += sorted(links) + list(probes(path))
-            for difference in found:
-                key = re.sub(r"\d+", "0", difference)
+            for what, a, b, cut in found:
+                key = tuple(re.sub(r"\d+", "0", text) for text in (what, a, b))
                 counts[key] += 1
-                places[key].append((path, difference))
+                places.setdefault(key, (path, what, a, b))
+                every.append({"path": path, "what": what, "spark": a, "ours": b, "cut": cut})
+if into:
+    with open(into, "w") as file:
+        json.dump({"checked": asked, "found": every}, file)
 print(f"{asked} pages in {time.time() - start:.0f} s, {sum(counts.values())} differences of {len(counts)} kinds")
 for key, count in counts.most_common(25):
-    path, difference = places[key][0]
-    print(f"\n{count} times, first at {path}\n{difference}")
+    path, what, a, b = places[key]
+    lines = list(difflib.unified_diff(a.split("\n"), b.split("\n"), lineterm="", n=2))[3:40] if what == "content" else [f"{a}  /  {b}"]
+    print(f"\n{count} times, first at {path}\n{what}:", *lines, sep="\n")
 sys.exit(bool(counts))

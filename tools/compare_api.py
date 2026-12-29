@@ -1,5 +1,7 @@
 """Asks two history servers for everything in Spark's REST API and lists each difference.
-Usage: compare_api.py SPARK_URL OUR_URL, such as http://127.0.0.1:18080 http://127.0.0.1:18081"""
+Usage: compare_api.py SPARK_URL OUR_URL [only this application, or - for what belongs to none] [--json FILE]
+such as compare_api.py http://127.0.0.1:18080 http://127.0.0.1:18081
+With --json it also writes all differences into the file, for `match.py`."""
 import base64
 import collections
 import io
@@ -11,13 +13,19 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
-spark, ours = (url.rstrip("/") + "/api/v1/" for url in sys.argv[1:3])
+args = sys.argv[1:]
+into = args.pop(args.index("--json") + 1) if "--json" in args else None
+args = [arg for arg in args if arg != "--json"]
+spark, ours = (url.rstrip("/") + "/api/v1/" for url in args[:2])
+only = args[2] if len(args) > 2 else None
+# How much of a value the file for `match.py` has.
+LONGEST = 4000
 QUANTILES = "quantiles=0.0,0.01,0.33,0.5,0.99,1.0"
 
 
 def get(url):
     try:
-        with urllib.request.urlopen(url, timeout=60) as response:
+        with urllib.request.urlopen(url, timeout=600) as response:
             if response.headers["Content-Type"] == "application/octet-stream":
                 files = zipfile.ZipFile(io.BytesIO(response.read())).infolist()
                 files = {file.filename: [file.file_size, file.CRC] for file in files}
@@ -150,14 +158,30 @@ def app_paths(app, attempt):
 
 
 def all_paths():
-    yield from ("applications", "applications?status=running", "applications?limit=2", "applications/nonsense", "applications/nonsense/logs")
-    yield from (f"applications?{name}=2018-01-09" for name in ("minDate", "maxDate", "minEndDate", "maxEndDate"))
-    yield "applications?minDate=yesterday"
-    for app in get(f"{spark}applications")[1]:
+    if only in (None, "-"):
+        yield from server_paths()
+    for app in get(f"{spark}applications?minDate=1960-01-01&minEndDate=1960-01-01")[1]:
+        if only not in (None, app["id"]):
+            continue
         yield f"applications/{app['id']}"
         yield from (f"applications/{app['id']}/{page}" for page in ("jobs", "77", "logs", "77/logs"))
         for attempt in app["attempts"]:
             yield from app_paths(app, attempt)
+
+
+def server_paths():
+    yield from ("applications", "applications?status=running", "applications?limit=2", "applications/nonsense", "applications/nonsense/logs")
+    yield from (f"applications?{name}=2018-01-09" for name in ("minDate", "maxDate", "minEndDate", "maxEndDate"))
+    yield "applications?minDate=yesterday"
+
+
+def short(a, b):
+    """Both values from shortly before their first difference, and whether something was left out."""
+    if max(len(a), len(b)) <= LONGEST:
+        return a, b, False
+    first = next((at for at, pair in enumerate(zip(a, b)) if pair[0] != pair[1]), min(len(a), len(b)))
+    begin = max(first - 200, 0)
+    return a[begin:begin + LONGEST], b[begin:begin + LONGEST], True
 
 
 def compare(path):
@@ -177,6 +201,12 @@ for path, found in bad:
     print(f"{path}: {len(found)} differences")
     for at, a, b in found[:4]:
         print(f"  {at or 'whole answer'}\n    Spark: {str(a)[:160]}\n    ours:  {str(b)[:160]}")
+if into:
+    # As JSON, because 1 and "1" are not the same.
+    every = [(path, at, *short(*(json.dumps(value, ensure_ascii=False) for value in (a, b)))) for path, found in bad for at, a, b in found]
+    found = [{"path": f"/api/v1/{path}", "what": at or "whole answer", "spark": a, "ours": b, "cut": cut} for path, at, a, b, cut in every]
+    with open(into, "w") as file:
+        json.dump({"checked": len(paths), "found": found}, file)
 fields = collections.Counter(at.rsplit(".", 1)[-1] for _, found in bad for at, _, _ in found)
 print(f"{len(paths)} requests, {len(bad)} with differences", dict(fields.most_common(20)))
 sys.exit(bool(bad))

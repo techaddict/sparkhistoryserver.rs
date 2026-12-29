@@ -1,0 +1,66 @@
+[
+  {
+    "parts": ["pages"],
+    "path": "/environment/$",
+    "what": "^content$",
+    "differs": "(?<=mlCache\\.memoryControl\\.maxInMemorySize = )\\d+b|(?<=spark\\.testing\\.memory = )\\d+",
+    "reason": "Spark's server computes this default from its own memory, and shows it as if it was a default of the job. We show what a server with 1 GB shows."
+  },
+  {
+    "parts": ["api"],
+    "path": "/connect/sessions",
+    "what": "\\.totalExecution$",
+    "differs": "^\\d+$",
+    "reason": "The number of operations of a Spark Connect session. For a session that never ended, Spark's server saves changes only every 100 ms by its own clock. So its number depends on how fast it reads the log. We show the last state."
+  },
+  {
+    "parts": ["pages"],
+    "path": "/connect/(session/)?(\\?|$)",
+    "what": "^content$",
+    "differs": "(?<=<td>\\n)\\d+(?=\\n</td>)|(?<=Total run )\\d+(?= Request\\(s\\))",
+    "reason": "The number of operations of a Spark Connect session, as above."
+  },
+  {
+    "parts": ["browser"],
+    "path": "/connect/(session/)?(\\?|$)",
+    "differs": "^\\s*\\d+$|(?<=Total run )\\d+(?= Request\\(s\\))",
+    "reason": "The number of operations of a Spark Connect session, as above."
+  },
+  {
+    "parts": ["pages"],
+    "path": "/jobs/\\?([^?]*&)?\\w+\\.pageSize=(0|-\\d+)(&|$)",
+    "what": "^answer$",
+    "spark": "^500 Error 500 java\\.lang\\.ArithmeticException(: / by zero)?$",
+    "ours": "^200 ",
+    "reason": "Spark divides by the number of rows on a page of a table that isn't even shown, and answers with an error. We show the page."
+  },
+  {
+    "parts": ["pages"],
+    "path": "/jobs/((?!job/)[^/?]+/?)?(\\?.*)?$",
+    "what": "^answer$",
+    "spark": "^500 .*NoSuchElementException",
+    "ours": "^200 ",
+    "reason": "A job whose stages are not in the log makes Spark answer with an error. We show the jobs."
+  },
+  {
+    "parts": ["browser"],
+    "what": "^errors$",
+    "spark": "^Failed to load [^\\n]*status of 500 [^\\n]*/jobs/$",
+    "ours": "^$",
+    "reason": "The same error of Spark for a job whose stages are not in the log, in a browser. A click on another page can lead there too."
+  },
+  {
+    "parts": ["browser"],
+    "path": "^/\\?showIncomplete=true$",
+    "differs": "^\\s*\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d$",
+    "reason": "An application that still runs was last updated when the server last looked at its log. The two servers look at different times."
+  },
+  {
+    "parts": ["pages"],
+    "path": "/connect/session/\\?.*userId=",
+    "what": "^message$",
+    "spark": "^Error 400 .*(base64|unit|bits)",
+    "ours": "^Error 400 userId must be a base64url-encoded string\\.$",
+    "reason": "The words of the error for an address that no page links to."
+  }
+]

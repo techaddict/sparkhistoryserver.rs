@@ -1,19 +1,27 @@
 // Opens pages of Spark's history server and of ours in a browser, uses them, and compares what they show.
 //
-// Usage: node tools/compare_browser.js SPARK_URL OUR_URL [most jobs and stages of each application] [only this application] [only paths with this pattern]
+// Usage: node tools/compare_browser.js SPARK_URL OUR_URL [most jobs and stages of each application] [only this application, or - for what belongs to none] [only paths with this pattern] [--json FILE]
+// With --json it also writes all differences into the file, for `match.py`.
 // Needs Playwright with Chromium.
 const fs = require("fs");
 const os = require("os");
 const { chromium } = require("playwright");
-const [spark, ours, most = "3", only, pattern = ""] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const jsonAt = args.indexOf("--json");
+const into = jsonAt >= 0 && args.splice(jsonAt, 2)[1];
+const [spark, ours, most = "3", only, pattern = ""] = args;
 const folder = fs.mkdtempSync(`${os.tmpdir()}/pictures-`);
+// How long a value in the file for `match.py` can be.
+const LONGEST = 4000;
 const APP_PAGES = ["jobs/", "stages/", "storage/", "environment/", "executors/", "SQL/"];
 /** The tabs that only some applications have, with what the links to their other pages start with. */
 const TABS = { "StreamingQuery/": "StreamingQuery/statistics/?id=", "connect/": "connect/session/?", "sqlserver/": "sqlserver/session/?" };
 
 async function json(path) {
   const response = await fetch(spark + "/api/v1" + path);
-  return response.ok ? response.json() : [];
+  if (response.status === 404) return []; // as for a job without this kind
+  if (!response.ok) throw new Error(`${path}: ${response.status}`); // else its pages would be left out
+  return response.json();
 }
 
 /** The addresses that the links of a page have, or nothing if the application has no such page. */
@@ -25,7 +33,7 @@ async function links(path) {
 }
 
 async function pages() {
-  const paths = ["/", "/?showIncomplete=true"];
+  const paths = only && only !== "-" ? [] : ["/", "/?showIncomplete=true"];
   for (const app of await json("/applications?minDate=1960-01-01&minEndDate=1960-01-01")) {
     if (only && app.id !== only) continue;
     for (const { attemptId } of app.attempts) {
@@ -48,8 +56,9 @@ async function pages() {
   return paths.filter((path) => path.match(pattern));
 }
 
-/** The text without what must differ: the address of the server, and IDs that are new on each page. */
-const clean = (text, origin) => text.replaceAll(origin, "").replace(/\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/g, "ID");
+/** The text without what must differ: the address of the server, IDs that are new on each page, and
+ *  parts of a pixel, as the timeline of a task that never ended reaches until now. */
+const clean = (text, origin) => text.replaceAll(origin, "").replace(/-?\d+\.\d+px/g, (size) => `${Math.round(parseFloat(size))}px`).replace(/\b[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/g, "ID");
 
 /** Makes the time and random numbers the same on both servers. Runs in the browser. */
 function repeatable() {
@@ -85,10 +94,10 @@ async function visit(browser, origin, path) {
   await page.clock.setFixedTime("2027-01-01T00:00:00Z");
   await page.addInitScript(repeatable);
   const problems = [];
-  page.on("console", (message) => message.type() === "error" && problems.push(clean(message.text().split("\n")[0], origin)));
+  page.on("console", (message) => message.type() === "error" && problems.push(clean(`${message.text().split("\n")[0]} ${message.location().url}`, origin)));
   page.on("pageerror", (error) => problems.push(clean(error.message, origin)));
   const steps = [];
-  let failed;
+  let failed, status;
   const record = async (name, withPicture = true) => {
     // Tables wait before they search, and timelines draw in steps. A folded one does not draw.
     for (let [before, now] = [null, ""]; before !== now; ) {
@@ -104,7 +113,7 @@ async function visit(browser, origin, path) {
     steps.push({ name, lines, picture });
   };
   try {
-    await page.goto(origin + path);
+    status = (await page.goto(origin + path)).status();
     await record("open");
     for (const name of ["expand-dag-viz", "expand-application-timeline", "expand-job-timeline", "expand-task-assignment-timeline", "expand-additional-metrics"]) {
       const links = page.locator("." + name);
@@ -138,9 +147,10 @@ async function visit(browser, origin, path) {
     }
     for (const name of ["[onclick]:not(.collapse-table, .expand-dag-viz, a, button)", ".collapse-table, [data-collapse-name]"]) {
       const headings = await page.locator(`:is(${name}):visible`).all();
-      for (const heading of headings) await heading.click({ position: { x: 5, y: 5 } });
+      // Not with the mouse, because the closed timeline can lie over one.
+      for (const heading of headings) await heading.evaluate((one) => one.click());
       if (headings.length) await record(`click ${name}`);
-      for (const heading of headings) if (await heading.isVisible()) await heading.click({ position: { x: 5, y: 5 } });
+      for (const heading of headings) if (await heading.isVisible()) await heading.evaluate((one) => one.click());
       if (headings.length) await record(`click ${name} again`);
     }
     const tables = page.locator("table.dataTable:visible");
@@ -170,7 +180,7 @@ async function visit(browser, origin, path) {
     failed = String(error).split("\n")[0].replaceAll(origin, "");
   }
   await context.close();
-  return { steps, problems, failed };
+  return { steps, problems, failed, status };
 }
 
 /** Whether two pictures look the same. The edges of shapes can have slightly other shades. */
@@ -187,27 +197,45 @@ async function alike(canvas, pictures) {
   }, pictures.map((picture) => `data:image/png;base64,${picture.toString("base64")}`));
 }
 
-async function difference(canvas, path, theirs, our) {
-  if (theirs.failed || our.failed) return `could not be used: ${theirs.failed}  /  ${our.failed}`;
-  if (JSON.stringify(theirs.problems.sort()) !== JSON.stringify(our.problems.sort())) {
-    return `errors: ${theirs.problems.slice(0, 3)}  /  ${our.problems.slice(0, 3)}`;
-  }
-  if (theirs.steps.length !== our.steps.length) return `${theirs.steps.length}  /  ${our.steps.length} steps`;
+/** Both values from shortly before their first difference, and whether something was left out. */
+function short(a, b) {
+  if (Math.max(a.length, b.length) <= LONGEST) return { spark: a, ours: b, cut: false };
+  let first = 0;
+  while (first < Math.min(a.length, b.length) && a[first] === b[first]) first++;
+  const begin = Math.max(first - 200, 0);
+  return { spark: a.slice(begin, begin + LONGEST), ours: b.slice(begin, begin + LONGEST), cut: true };
+}
+
+/** What differs, each with both values. A difference that stays on the page in later steps is there once. */
+async function differences(canvas, path, theirs, our) {
+  if (theirs.failed || our.failed) return [{ what: "could not be used", spark: String(theirs.failed), ours: String(our.failed) }];
+  const errors = [theirs, our].map(({ problems }) => problems.sort().join("\n"));
+  const failures = errors[0] === errors[1] ? [] : [{ what: "errors", ...short(...errors) }];
+  // An error page has nothing in common with the page.
+  if (theirs.status !== our.status) return failures.length ? failures : [{ what: "status", spark: String(theirs.status), ours: String(our.status) }];
+  if (theirs.steps.length !== our.steps.length) return [...failures, { what: "steps", spark: String(theirs.steps.length), ours: String(our.steps.length) }];
+  const found = new Map();
+  const add = (what, spark, ours, more) => {
+    const key = JSON.stringify([spark, ours, more]);
+    if (!found.has(key)) found.set(key, { what, ...short(spark, ours), ...more });
+  };
   for (const [at, { name, lines, picture }] of theirs.steps.entries()) {
     const mine = our.steps[at];
-    const line = lines.findIndex((line, at) => line !== mine.lines[at]);
-    if (line >= 0 || lines.length !== mine.lines.length) {
-      const from = Math.max(line - 2, 0);
-      const part = (all) => all.slice(from, from + 6).join("\n").slice(0, 1200);
-      return `${name}:\n${part(lines)}\n  /\n${part(mine.lines)}`;
-    }
-    if (!(await alike(canvas, [picture, mine.picture]))) {
+    const other = lines.flatMap((line, at) => (line === mine.lines[at] ? [] : [at]));
+    if (lines.length !== mine.lines.length) {
+      const from = Math.max((other[0] ?? lines.length) - 2, 0);
+      const part = (all) => all.slice(from).join("\n");
+      add(name, part(lines), part(mine.lines));
+    } else if (other.length) {
+      for (const at of other) add(name, lines[at], mine.lines[at]);
+    } else if (!(await alike(canvas, [picture, mine.picture]))) {
       const file = `${folder}/${path.replace(/\W+/g, "_")}`;
       fs.writeFileSync(`${file}.spark.png`, picture);
       fs.writeFileSync(`${file}.ours.png`, mine.picture);
-      return `${name}: the pictures ${file}.*.png differ`;
+      add(name, "another picture", "another picture", { pictures: [`${file}.spark.png`, `${file}.ours.png`] });
     }
   }
+  return [...failures, ...found.values()];
 }
 
 (async () => {
@@ -216,24 +244,27 @@ async function difference(canvas, path, theirs, our) {
   const canvas = await browser.newPage();
   const waiting = await pages();
   let [count, steps, bad] = [0, 0, 0];
+  const every = [];
   const work = async () => {
     for (let path = waiting.shift(); path; path = waiting.shift()) {
       let theirs, our, found;
       // Timelines and the widths of columns are not always the same, not even on the same server.
-      for (let attempt = 0; attempt < 5 && (attempt === 0 || found); attempt++) {
+      for (let attempt = 0; attempt < 5 && (attempt === 0 || found.length); attempt++) {
         [theirs, our] = await Promise.all([visit(browser, spark, path), visit(browser, ours, path)]);
-        found = await difference(canvas, path, theirs, our);
+        found = await differences(canvas, path, theirs, our);
       }
       count += 1;
       steps += theirs.steps.length;
-      if (found) {
+      if (found.length) {
         bad += 1;
-        console.log(`${path}\n${found}\n`);
+        every.push(...found.map((one) => ({ path, ...one })));
+        for (const { what, spark, ours, pictures = "" } of found.slice(0, 3)) console.log(`${path}\n${what}:\n${spark}\n  /\n${ours}\n${pictures}`);
       }
     }
   };
   await Promise.all([work(), work(), work()]);
   await browser.close();
+  if (into) fs.writeFileSync(into, JSON.stringify({ checked: count, views: steps, found: every }));
   console.log(`${count} pages in ${Math.round((Date.now() - start) / 1000)} s, ${steps} views, ${bad} pages differ`);
   process.exitCode = bad ? 1 : 0;
 })();
