@@ -109,3 +109,4 @@ Four tools compare this server with a running Spark history server that reads th
 - [Plan 5: web pages for SQL, Structured Streaming, Spark Connect and JDBC/ODBC](docs/superpowers/plans/2026-12-28-sql-and-streaming-pages.md)
 - [Plan 6: the Spark plugin](docs/superpowers/plans/2026-12-28-spark-plugin.md)
 - [Plan 7: answer while converting](docs/superpowers/plans/2026-12-29-answer-while-converting.md)
+- [Plan 8: match test, targets and deleting event logs](docs/superpowers/plans/2026-12-29-match-test-and-deleting-logs.md)
