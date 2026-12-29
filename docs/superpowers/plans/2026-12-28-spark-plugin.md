@@ -5929,3 +5929,135 @@ Expected: no new differences, because tasks 1, 2, 3 and 5 change code that the c
 ```bash
 git add -A && git commit -m "docs: describe the Spark plugin"
 ```
+
+---
+
+## Results
+
+Measured at the end of this plan, with the final jar and server, on one machine with 4 cores. The jobs ran in local mode. S3 was MinIO, and HDFS was Hadoop 3.4.1 with one name node and one data node. Where the code blocks above and the code in the repository differ, the repository counts. The section after this one says why it changed.
+
+### The plugin's files against converted event logs
+
+Each job wrote an event log and used the plugin, and we compared what the server shows for the two.
+
+| Comparison | Result |
+| --- | --- |
+| `tools/compare_plugin.sh` on 4.0.5, 4.1.4, 4.2.1, 4.3.0 and 4.4, each with the plugin's folder on a disk, on S3 and on HDFS: 15 jobs, 71,250 pages, about 41,000 REST requests | only the differences listed below |
+| JDBC/ODBC server of 4.4 (disk) and 4.0.5 (S3), with seven statements sent with `beeline`, ended with SIGTERM: 4,021 pages and 2,138 requests each | the same data. The page lists all seven statements. |
+| Connect server of 4.4 (disk) and 4.0.5 (HDFS), with one session that never ended, ended with SIGTERM: 4,183 pages and 1,174 requests each | the same data |
+
+Pages of the Connect and JDBC/ODBC servers show the time since the start, and how long an open session has lasted. These numbers differ by some milliseconds, because the two pages are not made at the same moment.
+
+### What can go wrong
+
+Each case ran on 4.0.5 and 4.4, with the same outcome on both. In no case did a job fail that would not have failed without the plugin.
+
+| Case | What happened |
+| --- | --- |
+| Driver killed with `kill -9` | On a disk the program completes the file. On S3 and HDFS the last upload can be read. The server shows the job as incomplete. The program ends and deletes its temporary folder. |
+| Driver and program killed at once | On a disk, S3 and HDFS the last save can be read, and the job shows as incomplete. The temporary folder of an upload stays behind. |
+| Program killed | The job goes on, and the driver's log says that the file is not complete. |
+| Program halted with `kill -STOP` | The job goes on. Its end takes 15 s longer, which is `stopTimeout`, and the driver's log says that the file is not complete. |
+| Disk full, folder read-only, folder missing, folder that already has a file for this job | The job goes on, and the driver's log says why there is no file or no complete one. |
+| S3 or HDFS away for 12 s | A complete file. |
+| S3 or HDFS away until the end | The end takes 15 s longer. The driver's log says that the file is not complete. What was uploaded before can be read. |
+| S3 or HDFS away from the start | The end takes up to 15 s longer, and the driver's log says that the file is not complete. |
+| Wrong key for S3, or an address with `gs://` | The job goes on, and the driver's log says why. |
+| `System.exit` in place of `spark.stop()` | A complete file on a disk, S3 and HDFS. The exit code of the job stays the same. |
+| Upload of the whole file never ends (a proxy holds it back) | The parts are complete by then. The server shows the job as completed, with all its tasks. |
+
+A job that was watched while it ran showed up in the server after about 10 s, and as completed within 10 s of its end.
+
+### Cost for the job
+
+The job has 40,000 tasks that do nearly nothing, on 4.3.0 with three cores. The four kinds took turns, nine times each. We had planned three rounds, but single runs of one kind differed by up to 2.9 s, so we added six.
+
+| Kind | Time, mean (range) | Against an event log | CPU of the driver, mean |
+| --- | --- | --- | --- |
+| No log | 14.3 s (13.1 to 16.0) | 1.4% less | 42.3 s |
+| Event log on a disk | 14.5 s (13.8 to 16.2) | | 43.6 s |
+| Plugin on a disk | 15.2 s (14.3 to 16.2) | 5.2% more | 45.6 s |
+| Plugin on S3 | 15.7 s (14.9 to 16.5) | 8.1% more | 47.4 s |
+
+So the goal of at most 5% more than an event log was narrowly missed on a disk, and missed on S3. To find out why, we ran more kinds, six times each. The jars of S3 alone, given with `--jars` to a job that uses none of them, made it 3.3% slower:
+
+| Kind, all with the same jars | Time, mean | Against the event log on the same storage |
+| --- | --- | --- |
+| Event log on a disk | 14.5 s | |
+| Plugin on a disk | 14.9 s | 2.6% more |
+| Event log on S3 | 14.7 s | |
+| Plugin on S3 | 15.1 s | 2.5% more |
+
+With the jar on Spark's own class path in place of `--jars`, the plugin on a disk took 2.1% more time than an event log, and 0.6% more CPU in the driver (five runs each). Real tasks take longer than these, so their share is smaller.
+
+In all these runs Spark dropped no event. The program used 0.5 to 0.7 s of CPU and 17 to 26 MB of memory. The end of the job took 0.1 to 0.7 s, against 0 to 0.5 s with an event log.
+
+### The converter and the pages of earlier plans
+
+| Test | Result |
+| --- | --- |
+| REST API of 30 applications against Spark's server at `972cdf7a`: 43,439 requests | 13 differences, all in the list of SQL queries of `app-odd`. Spark fails there, as plan 5 says. |
+| All pages of 7 of these applications: 34,921 | No new difference. What remains is in plan 5: a default setting that depends on the heap of Spark's server, the jobs pages of `app-order` and `local-thrift`, which fail in Spark, and the words of an error 400. |
+| Converting the log of 34 GB (0.76 GB compressed) from a disk, three times | 26.3 to 28.0 s, with 104 to 113 MB of memory. The history file has 124 MB. |
+| The same from S3 | 30.6 s, with 169 MB of memory |
+| The same 34 GB sent to the plugin's program, as fast as `zstdcat` gives them | 80 s, with 47 MB of memory |
+
+`plugin/test.sh` passes on 4.0.5 and 4.4, on S3 and on HDFS. The test of real storage in `crates/storage/tests/remote.rs` passes on both.
+
+### What differs from an event log of the same job
+
+- "Last Updated", and the name and folder of the log.
+- The download of the event log gives an error 404, because there is no event log.
+- The run time of tasks that had not ended when the job ended. The server counts it up to the last change of the file.
+
+### Limits
+
+Those in the list near the start of this plan still count, with these changes and additions:
+
+- The program may use 128 MB of memory, which `spark.fasthistory.memory` changes. When a job needs more, the program first leaves out the oldest of what Spark's own UI drops. This is the one exception to "We keep every row". If that is not enough, the file ends early, and the logs of the driver and the server say so.
+- The driver waits at most 15 s at its end, not 60 s. When it ends without `spark.stop()`, it waits at most half of the time that Hadoop gives its shutdown hooks, which is also 15 s by default.
+- The folder of the plugin must exist on a disk and on HDFS. On S3 there is nothing to create. The server starts without the folder, says so, and keeps looking.
+- History files have the mode 0660 on a disk and on HDFS, also the converted ones. So the server must run as their owner or in their group.
+- The jar must reach the executors too. With the jar only on the driver's class path, no executor starts, because Spark loads the class in each of them. We saw this with `local-cluster`.
+- When a driver on a slow storage is killed, more than 5 s can be missing. The time between two uploads is 20 times as long as an upload takes. In one run on HDFS, the server had 5 of about 25 jobs after the kill.
+- After `kill -9`, S3's own client can leave a block of up to 8 MB in the driver's temporary folder.
+
+Not tried yet: Amazon's S3, HDFS with high availability, access by the role of a machine, a real ARM machine, and a cluster with YARN or Kubernetes.
+
+## What the reviews changed
+
+Seven reviews looked at the code of tasks 1 to 6. These are the changes against the code blocks above.
+
+The program and the file format:
+
+- The memory of the program has a limit, `spark.fasthistory.memory`. There was none in the plan, and a container has little to spare beside the driver. The tasks of a large stage are now written in parts of about 8,000 rows, and a save counts the memory that its copy needs.
+- Files with such parts have the format version 5, so that an older server says that it can't read them, and doesn't show wrong numbers. Other files keep version 4.
+- When the file ends early, it says why, and the server repeats that in its log. The end of the application is still read, so the job doesn't seem to run for good.
+- No setting that the program can't read, no name of a folder and no SIGQUIT stops it any more.
+
+The plugin:
+
+- Only threads of our own touch the program, the disk and the storage. A program that hangs, or a disk that doesn't answer, can no longer cut off the end of Spark's own event log.
+- The default of `spark.fasthistory.stopTimeout` went from 60 s to 15 s, for the same reason: Hadoop interrupts a driver that takes longer than 30 s to end.
+- Its connection to storage is its own. `FileSystem.closeAll()` in a job used to close it.
+- Uploads wait on the disk and not in the driver's heap, whatever the job has set for S3.
+- At the end, the plugin first uploads what the parts lack, and then the whole file. So a short time is enough for a complete history.
+- The program deletes the temporary folder when the driver is killed, also when that happens during the last upload.
+- Giving up an upload to HDFS leaves no `.tmp` file there.
+- `plugin/test.sh` is new. It runs up to 19 cases with real Spark, each with a time limit, and reads merged parts with the server.
+
+The server:
+
+- One odd file in the plugin's folder can't stop it. Pipes, devices and links to them are not opened. Files of a few KB that would take gigabytes of memory are refused. An error while reading one file only ends the work on that file.
+- For a damaged file of the plugin, it no longer advises to delete it. That file is the only copy.
+- A complete event log stays in place of a plugin's file that lacks events.
+- When S3 or HDFS doesn't answer, a page fails after about 30 s. Before, it could take 15 minutes and block all others.
+- It tries logs and files again that the storage didn't give. Logs that can never be read hide no others.
+- It reads `core-site.xml` and `hdfs-site.xml` as Hadoop does, with variables, included files and final settings. Session tokens don't get into the log or a page.
+- Two servers can share a folder for history files on HDFS.
+
+What matters for plan 7:
+
+- New event logs are still only found when the server starts. `Library::refresh` looks every 10 s for the plugin's files, and for logs that the storage didn't give before.
+- The server converts all logs before it answers the first request, also those on S3 and HDFS.
+- `refresh` works on a copy of the library, and new requests get that copy when it is done. Conversion in the background can work the same way.

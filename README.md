@@ -1,18 +1,19 @@
 # sparkhistoryserver.rs
 
-The goal is a fast history server for Apache Spark, written in Rust. It will convert each event log once into a small indexed file, then serve Spark's UI from that file without replaying the log.
+The goal is a fast history server for Apache Spark, written in Rust. It converts each event log once into a small indexed file, then serves Spark's UI from that file without replaying the log. New jobs can write that file themselves, with a plugin for Spark 4.0 to 4.4.
 
-The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on local disk in every compression that Spark has:
+The whole UI works: the list of applications, and the pages for jobs, stages, storage, the environment, executors, SQL queries, Structured Streaming, Spark Connect and JDBC/ODBC. These parts work, for event logs on a disk, S3 or HDFS, in every compression that Spark has:
 
 - converting an event log, also one that was cut off when its job died
 - serving these pages, with the same content as in Spark's history server
 - serving Spark's REST API at `/api/v1`, with the same answers as Spark's history server
+- a Spark plugin that writes the indexed file while a job runs, so that the job needs no event log
 
 ```bash
 cargo build --release
 ./target/release/shs convert <event log> <output folder>
 ./target/release/shs bench <output folder>
-./target/release/shs serve <folder of event logs> <folder for history files> [address]
+./target/release/shs [--properties-file <file>] serve <folder of event logs> <folder for history files> [address]
 ```
 
 `bench` times opening the converted job and sorting its largest stage. See the [speed and size results](bench/README.md). `serve` converts the logs in a folder and shows them on `127.0.0.1:18080`, unless you give another address.
@@ -26,6 +27,58 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
 - `spark.sql.streaming.ui.retainedProgressUpdates` and `spark.sql.streaming.ui.enabledCustomMetricList`, for the charts of streaming queries
 
 The limits count when a log is converted. To use new ones for old jobs, delete the folder for history files and start again.
+
+## S3 and HDFS
+
+The folders for event logs, for history files, and of the plugin can each be on a disk, on S3 or on HDFS:
+
+```
+./target/release/shs --properties-file shs.conf serve s3a://bucket/spark-logs s3a://bucket/converted-logs
+```
+
+The server uses Hadoop's settings, from `core-site.xml` and `hdfs-site.xml` in `HADOOP_CONF_DIR`, and from `spark.hadoop.*` in the properties file, as Spark's history server does.
+
+- S3: `fs.s3a.endpoint`, `fs.s3a.endpoint.region`, `fs.s3a.path.style.access`, `fs.s3a.connection.ssl.enabled`, `fs.s3a.access.key`, `fs.s3a.secret.key` and `fs.s3a.session.token`, also for a single bucket (`fs.s3a.bucket.<name>.`). Without a key it uses the one in the environment, or the role of the machine or pod. It doesn't read `~/.aws`. Of the classes in `fs.s3a.aws.credentials.provider` it knows only the one for access without a key.
+- HDFS: the address of the name node, or the name of a high-availability service. `HADOOP_USER_NAME` sets the user. Kerberos is not supported.
+
+The server keeps up to 256 MB of what it has read from there in memory. When the storage doesn't answer, a page fails after about 30 s, and the server tries again to read what it missed. An event log on HDFS that is still written can only be read up to its last full block, and a small one is left out.
+
+History files can be read by their owner and group only (mode 0660), as Spark's own event logs. This is for files on a disk and on HDFS. On S3 the bucket decides.
+
+## Spark plugin
+
+The plugin works with Spark 4.0 to 4.4, on Linux on Intel and ARM. `plugin/build.sh` makes one jar for all of them. Give it to the driver and the executors with `--jars` or `spark.jars`, and set:
+
+```
+spark.plugins             org.apache.spark.fasthistory.FastHistoryPlugin
+spark.fasthistory.dir     /shared/spark-history
+spark.eventLog.enabled    false
+```
+
+The plugin does nothing in the executors, but Spark loads its class there too. With the jar in the driver only, no executor starts. In our test, `--jars` with this jar and those for S3 made a job of very short tasks about 3% slower. If you build your own image, put the jar in Spark's folder `jars` instead.
+
+The folder can be on S3 (`s3a://bucket/folder`), on HDFS (`hdfs://...`), or on a disk that the driver and the server share. On a disk and on HDFS you have to create it, and every user who runs jobs must be able to write in it. On S3 there is nothing to create but the bucket. When the folder is missing, the job runs without a history file and the driver's log says so. On S3 and HDFS the driver uploads the file with the access that the job has, so for S3 the job needs `hadoop-aws`, as for any other file there.
+
+Put the same `spark.fasthistory.dir` in the properties file of the server. It can't be the folder for the history files that the server makes from event logs. The server starts also when the folder isn't there yet, and says so. It looks for changes every 10 seconds, so it also shows jobs that still run. It must run as a user who can read the files, for example one in the group that owns them. When a job also has an event log, the server shows the plugin's file, unless that lacks something and the log is complete. New event logs are only found when the server starts.
+
+The plugin starts a small program next to the driver and passes it the events that Spark would write to an event log, with the same secrets hidden. The program applies the same rules as the converter. If it fails, the driver's log says why, and the job goes on. More settings:
+
+- `spark.fasthistory.saveSeconds` (default 5): how often a running job is saved, in seconds. About this much is lost when the driver and the program are killed together. Large jobs, and those with slow storage, are saved less often, so that saving takes about a twentieth of the time.
+- `spark.fasthistory.stopTimeout` (default 15s): the longest that the driver waits at its end for the rest to be written and uploaded. When the driver ends without `spark.stop()`, it also waits no longer than half of Hadoop's `hadoop.service.shutdown.timeout`, which is 15 s too by default. When this is too short, the driver's log says whether something is missing.
+- `spark.fasthistory.memory` (default 128m, at least 32m): how much memory the program may take. When a job needs more, the program first leaves out the oldest of what Spark's own UI drops, such as jobs above `spark.ui.retainedJobs`. No page shows those. If that isn't enough, the file ends early, and the driver's and the server's log say so. The memory is outside of the driver's heap, so in a container it is part of `spark.driver.memoryOverhead`.
+- `spark.fasthistory.writer`: the path of the program, for other systems. `cargo build --release -p shs-writer` makes it. It also helps when the driver can't run programs from its temporary folder.
+- `spark.scheduler.listenerbus.eventqueue.fasthistory.capacity` (default 10000): how many events can wait. Spark drops more than that, and the server's log then says how many are missing.
+
+What else to know:
+
+- For S3 and HDFS, the driver's temporary folder needs room for the whole history file: 0.1 GB for 5 million tasks.
+- Limits such as `spark.ui.retainedJobs` come from the settings of the job, and not from the server.
+- There is no event log to download for these jobs.
+- The file is the only record of the job if you turn event logs off. The server never changes or deletes it.
+
+`tools/compare_plugin.sh` runs a job with the plugin and an event log, and compares what the server shows for both. `plugin/test.sh` checks that a job ends well when something is wrong with its history file. To test the server's access to real storage, see `crates/storage/tests/remote.rs`.
+
+## Development
 
 Spark's scripts, styles and images in `crates/web/assets` are unchanged copies from Spark `branch-4.4`. Their licenses are next to them.
 

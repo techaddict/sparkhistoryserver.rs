@@ -51,12 +51,12 @@ flowchart LR
 | Part | Language | What it does | Depends on |
 | --- | --- | --- | --- |
 | `format` | Rust | Reads and writes the history files | nothing else here |
-| `storage` | Rust | Lists, reads and writes on S3, HDFS and disk | nothing else here |
-| `replay` | Rust | Turns event log lines into UI state, by Spark’s rules | nothing else here |
-| `server` | Rust | Finds jobs, runs conversions, serves pages and the API | `format`, `storage`, `replay` |
+| `storage` | Rust | Lists, reads and writes on S3 and HDFS, and keeps what it has read in memory | `format`, which also has the code for a disk |
+| `replay` | Rust | Turns event log lines into UI state, by Spark’s rules | `format` |
+| `server` | Rust | Finds jobs, runs conversions, serves pages and the API. In the code these are `api`, `web` and `cli`. | `format`, `storage`, `replay` |
 | `writer` | Rust | Turns the events of a running job into a history file, in a process next to the Spark driver | `format`, `replay` |
-| `plugin` | Scala | Runs in the Spark driver, starts `writer` and passes it the events | `writer` |
-| `compare` | Rust, plus a browser | Runs the match test against Spark’s server | a running copy of each server |
+| `plugin` | Scala | Runs in the Spark driver, starts `writer`, passes it the events, and uploads its files to S3 or HDFS | `writer` |
+| `tools` | Python, plus a browser | Runs the match test against Spark’s server | a running copy of each server |
 
 The converter runs inside the server program. It can also run as a separate command, to convert a large backlog on another machine.
 
@@ -67,7 +67,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 | Block | Holds | Read when |
 | --- | --- | --- |
 | Summary | App details, environment, executors, all jobs and stages, SQL and streaming query lists | the job is opened |
-| Tasks, one per stage attempt | One row per task, stored by column, plus the default percentiles for each metric | a stage page is opened |
+| Tasks, one or more per stage attempt | One row per task, stored by column. Large stages are written in parts of about 8,000 rows. | a stage page is opened |
 | Stage detail | Per-executor totals, speculation totals, operation graph | a stage or job page is opened |
 | SQL execution | Plan graph and metric values | a SQL query is opened |
 | Storage | Blocks and partitions of each cached dataset | a storage page is opened |
@@ -77,6 +77,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 
 - A converted job has one file, `app.shs`, with the index at its end.
 - While a job with the plugin runs, its blocks are in `app.shs.tmp`, and a separate `index.shs` has the newest state and says where the blocks are. The server reads this layout too. At the end of the job both become one `app.shs`. On S3 and HDFS, `app.shs.tmp` is in several `part-<start>.shs` files.
+- Files on a disk and on HDFS have the mode 0660, as Spark’s event logs.
 - `index.shs` is replaced as a whole with each save, so it always fits the blocks written before it. After a crash, the last save counts.
 
 **Encoding**
@@ -86,9 +87,9 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 - All other records use a Protobuf schema of our own, because Rust and Scala can both generate code from it. It doesn’t use Spark’s internal records, so Spark can change those freely.
 - Rows with equal sort values are ordered by task ID, as Spark’s stores do.
 
-**Limits:** Spark’s UI drops older data past set limits: 1,000 jobs, 1,000 stages, 100,000 tasks per stage by default. We keep every row and mark the ones Spark would drop. Pages leave out the marked rows, so they match Spark. The limits used are saved in the file, and changing them affects only jobs converted afterwards.
+**Limits:** Spark’s UI drops older data past set limits: 1,000 jobs, 1,000 stages, 100,000 tasks per stage by default. We keep every row and mark the ones Spark would drop. Only the plugin’s program forgets the oldest of those, when its memory runs out. Pages leave out the marked rows, so they match Spark. The limits used are saved in the file, and changing them affects only jobs converted afterwards.
 
-**Versions:** the file starts with a format version. New fields can be added without breaking older servers. If a server can’t read a file’s version, it converts the event log again when there is one, and otherwise shows a clear error.
+**Versions:** the file starts with a format version. New fields can be added without breaking older servers. A new kind of block needs a higher version, but only in the files that have it. If a server can’t read a file’s version, it converts the event log again when there is one, and otherwise shows a clear error.
 
 ## Converter for event logs
 
@@ -99,7 +100,7 @@ The converter replays each log once, by the same rules as Spark’s `branch-4.4`
 3. **Read:** decompress zstd, lz4, lzf or snappy as a stream, and split it into lines.
 4. **Parse:** read the JSON on several threads, and fill in fields that older Spark versions didn’t write.
 5. **Apply:** update the UI state on one thread, in log order, because Spark’s rules depend on order.
-6. **Write:** save a stage’s tasks once the stage and all its tasks have finished, so memory holds only running work and the summaries.
+6. **Write:** save the ended tasks of a stage in parts of about 8,000, and the rest once the stage and all its tasks have finished. So memory holds only running work and the summaries.
 7. **Commit:** write the index last, under a temporary name, then publish the file.
 
 **Rules to copy:** Spark’s core status listener, plus the listeners for SQL, Structured Streaming, Spark Connect and the JDBC/ODBC server. Events that Spark’s history server ignores are ignored too.
@@ -110,10 +111,10 @@ The converter replays each log once, by the same rules as Spark’s `branch-4.4`
 
 ## Spark plugin
 
-The plugin writes history files while a job runs, so new jobs need neither an event log nor a conversion. Jobs need no code change, only these cluster defaults and our jar:
+The plugin writes history files while a job runs, so new jobs need neither an event log nor a conversion. Jobs need no code change, only these cluster defaults, and our jar in the driver and the executors:
 
 ```
-spark.plugins                  <our plugin class>
+spark.plugins                  org.apache.spark.fasthistory.FastHistoryPlugin
 spark.fasthistory.dir          s3a://bucket/spark-history
 spark.eventLog.enabled         false
 ```
@@ -127,6 +128,8 @@ Spark 4.0 to 4.4 has no setting for a custom event log writer, so a plugin is th
 - The program applies the same rules as the converter. So a job looks the same whether it came from an event log or from the plugin, and whichever Spark version ran it.
 - This replaces the first idea, to run Spark’s own history listeners in the driver. Those would bring the rules of the job’s Spark version, and use memory of the driver.
 - Passwords and other secrets are hidden by the same settings Spark uses for event logs.
+- The program may use 128 MB of memory, which `spark.fasthistory.memory` changes. Near the limit it leaves out what Spark’s own UI drops. If that is not enough, the file ends early, and says why.
+- On a disk and on HDFS, the folder must exist, so that a wrong name doesn’t make a new one. S3 has no folders. The server starts without the folder and keeps looking for it.
 
 **Saving during the job**
 
@@ -135,6 +138,8 @@ Spark 4.0 to 4.4 has no setting for a custom event log writer, so a plugin is th
 - On S3 and HDFS, the program writes to a temporary folder, and the plugin uploads from there with the job’s own access. Files on S3 can’t be added to, so each upload is a new file, `part-<start>.shs`. Ten of them are merged into one, and later ten of those, so a 12-hour job stays under 50 files.
 
 **It never fails a job.** A save that fails is tried again. When the history file itself can’t be written, the program stops, the driver logs the problem, and the job goes on. If Spark’s queue overflows and drops events, the number dropped is saved in the file and the server logs a warning.
+
+**It hardly delays the end of a job.** The driver waits for the rest of the file at most 15 seconds (`spark.fasthistory.stopTimeout`), and in a shutdown hook at most half of the time that Hadoop gives it. Only threads of the plugin’s own touch the program and the storage, so none of them can hold up Spark. For S3 and HDFS, it first uploads what the parts lack and then the whole file, so that the history is complete early.
 
 The plugin uses parts of Spark that aren’t public, so it is tested on each of 4.0, 4.1, 4.2, 4.3 and 4.4. One jar works for all of them.
 
@@ -151,7 +156,7 @@ The server is one Rust program that can take the place of Spark’s history serv
 
 Spark’s JavaScript, CSS and images are used unchanged, with their Apache 2.0 notices. Only the HTML that Spark builds in Scala is rebuilt, as Rust templates.
 
-**Memory:** an open job holds its index and summary. Other blocks share one cache with a fixed limit, 1 GB by default. Dropping a job from memory costs little, because reopening it reads only the index and summary again.
+**Memory:** an open job holds its index and summary. What was read from S3 and HDFS shares one cache of 256 MB, in pieces of 1 MB. For files on a disk, the system has its own cache. A message that would unpack to far more than any real application needs is refused. Dropping a job from memory costs little, because reopening it reads only the index and summary again.
 
 **Where it differs from Spark on purpose**
 
@@ -183,12 +188,13 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 
 | Problem | What happens |
 | --- | --- |
-| Driver crashes | The server reads the last save and lists the job as incomplete. The last few seconds may be missing. |
-| Damaged history file | The checksum fails. The server converts the log again, or names the damaged part if the log is gone. |
+| Driver crashes | The program completes the file on a disk. On S3 and HDFS, or when the program is killed too, the server reads the last save, and the last few seconds may be missing. The job is listed as incomplete. |
+| Damaged history file | The checksum fails. The server names the file, and for one made from an event log it says how to convert that again. |
 | Cut-off last line in a log | It is skipped, as Spark does for unfinished logs. |
 | Unreadable log | That job shows the error, and other jobs carry on. |
 | Server stops during a conversion | The temporary file is ignored and the conversion restarts. |
-| Storage is unavailable | Jobs already in memory still open, and scanning retries. |
+| Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. |
+| Odd file in the plugin’s folder | It is named and left out. Only regular files are opened, as everyone who runs jobs can write there. |
 
 ## Build order
 
@@ -204,7 +210,7 @@ Each step ends with something that can be checked.
 
 - **Replay rules are detailed.** Spark’s core listener alone is about 1,500 lines, and its limits depend on event order. That is why step 2 comes before any page.
 - **`branch-4.4` still changes.** The fixed commit keeps the target still, and moving to 4.4.0 is its own task.
-- **The plugin adds work to the driver.** Its effect on a job’s run time and memory is measured in step 4, before you turn event logs off.
+- **The plugin adds work to the driver.** With 40,000 very short tasks, a job took 2 to 3% longer than with an event log and the same jars, and 5 to 8% longer than with an event log and no extra jars. The program used 17 to 26 MB. The results are at the end of plan 6.
 - **S3 costs grow with small files.** The save interval and merging limit this.
 
 ## Answers that set the scope
