@@ -20,6 +20,8 @@ pub struct Settings {
     pub streaming_metrics: Vec<String>,
     /// The path under which a proxy shows this server, whatever a request says.
     pub proxy_base: Option<String>,
+    /// The folder with the server's own log, as Spark's scripts set it in `SPARK_LOG_DIR`.
+    pub log_dir: Option<String>,
 }
 
 impl Default for Settings {
@@ -36,6 +38,7 @@ impl Default for Settings {
             streaming_reports: 100,
             streaming_metrics: Vec::new(),
             proxy_base: None,
+            log_dir: None,
         }
     }
 }
@@ -72,6 +75,7 @@ impl Settings {
                 })
                 .unwrap_or_default(),
             proxy_base: properties.text("spark.ui.proxyBase").map(str::to_owned),
+            log_dir: None,
         })
     }
 }

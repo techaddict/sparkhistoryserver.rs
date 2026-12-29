@@ -126,6 +126,8 @@ fn run_serve(
     if let Some(dir) = &written {
         keep_apart(store, dir)?;
     }
+    // Spark's scripts set it.
+    web.log_dir = std::env::var("SPARK_LOG_DIR").ok().filter(|dir| !dir.is_empty());
     let keeper = Keeper::new(logs.clone(), store.clone(), written, limits, api, report)?;
     let keeper = Arc::new(keeper);
     let server = Server { keeper: keeper.clone(), settings: Arc::new(web), clock: Clock::system() };
@@ -162,6 +164,7 @@ fn run_serve(
 
 /// Like `println`, but the server also starts when nobody reads this.
 fn say(text: &str) {
+    shs_api::messages::keep(text);
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 

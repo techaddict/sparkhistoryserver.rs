@@ -8,6 +8,7 @@ mod java_pattern;
 pub mod keeper;
 pub mod library;
 mod many;
+pub mod messages;
 mod quantiles;
 mod query;
 pub mod queue;
@@ -109,6 +110,7 @@ const PAGES: [&str; 12] = [
 
 /// Tells whoever runs the server. Unlike `eprintln`, this goes on when nobody reads it any more.
 pub fn report(problem: &str) {
+    messages::keep(problem);
     let _ = writeln!(std::io::stderr(), "{problem}");
 }
 

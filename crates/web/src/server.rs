@@ -268,6 +268,7 @@ fn page_response(answer: Answer, path: &str, headers: &HeaderMap) -> HttpRespons
             (status(code), content("text/html;charset=utf-8"), html).into_response()
         }
         Answer::Json => (content("text/json;charset=utf-8"), "").into_response(),
+        Answer::Text(text) => (content("text/plain;charset=utf-8"), text).into_response(),
         Answer::File { content_type, body } => {
             // Browsers keep the file, and ask each time whether it is still the same.
             let tag = format!("\"{:08x}\"", crc32c::crc32c(body));

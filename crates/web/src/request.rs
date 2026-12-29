@@ -4,6 +4,7 @@ use crate::text::{Clock, escape};
 use percent_encoding::percent_decode;
 use shs_api::library::Library;
 use shs_replay::scala_order::{mutable_map_order, string_map_order};
+use std::str::FromStr;
 use std::sync::Arc;
 
 /// Why a page can't be shown.
@@ -146,7 +147,7 @@ impl<'a> Request<'a> {
     }
 }
 
-pub fn number(text: &str) -> Result<i32> {
+pub fn number<T: FromStr>(text: &str) -> Result<T> {
     text.parse().map_err(|_| Problem::BadNumber(format!("For input string: \"{text}\"")))
 }
 

@@ -76,6 +76,7 @@ pub fn get_below(site: &Site, root: &str, address: &str) -> String {
         Answer::Page { status: 200, html } => html.replace(&visit.nonce, "NONCE"),
         Answer::Page { status, .. } => format!("{status} page"),
         Answer::Json => "json".into(),
+        Answer::Text(text) => text,
         Answer::File { content_type, .. } => content_type.into(),
         Answer::Redirect { to, permanent } => {
             format!("{} {to}", if permanent { 301 } else { 302 })

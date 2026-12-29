@@ -2414,6 +2414,7 @@ dependencies = [
  "anyhow",
  "axum",
  "crc32c",
+ "flate2",
  "form_urlencoded",
  "hyper",
  "hyper-util",

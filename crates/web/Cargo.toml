@@ -8,6 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 crc32c.workspace = true
+flate2.workspace = true
 form_urlencoded.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

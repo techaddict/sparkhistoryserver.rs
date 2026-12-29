@@ -5,6 +5,7 @@ mod charts;
 mod description;
 mod graph;
 mod layout;
+mod log_page;
 mod pages;
 mod plan_graph;
 mod reports;
@@ -38,6 +39,7 @@ pub enum Answer {
     },
     /// An empty page, as Spark gives for `/json` after the address of a page.
     Json,
+    Text(String),
     File {
         content_type: &'static str,
         body: &'static [u8],
@@ -64,7 +66,7 @@ impl Site {
             .collect();
         let parts: Vec<&str> = decoded.iter().map(String::as_str).collect();
         match parts[..] {
-            ["static" | "history" | "json" | "logPage" | "api"] => {
+            ["static" | "history" | "json" | "logPage" | "log" | "api"] => {
                 with_slash(&request, path, query)
             }
             ["static", ref file @ ..] => static_file(&file.join("/")),
@@ -73,6 +75,13 @@ impl Site {
                 Answer::Redirect { to: format!("{}/", request.root), permanent: false }
             }
             ["history", id, ref rest @ ..] => self.application(&request, id, rest, path, query),
+            ["logPage", "json"] => with_slash(&request, path, query),
+            ["logPage", "json", ..] => Answer::Json,
+            ["logPage", ..] => page(200, log_page::show(&request)),
+            ["log", ..] => match log_page::plain(&request) {
+                Ok(text) => Answer::Text(text),
+                Err(problem) => failed(problem),
+            },
             _ => page(200, home::show(&request)),
         }
     }
