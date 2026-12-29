@@ -23,6 +23,34 @@
   },
   {
     "parts": ["api"],
+    "path": "/connect/sessions([/?]|$)",
+    "what": "\\.totalExecution, of a session that never ended$",
+    "differs": "^\\d+$",
+    "reason": "The number of operations of a Spark Connect session that never ended, as above. Ours is never smaller."
+  },
+  {
+    "parts": ["api"],
+    "path": "/(sql|connect/(sessions|operations))([/?]|$)",
+    "what": "\\.(duration|averageDuration|executionTime|totalTime), until now$",
+    "differs": "^\\d+$",
+    "reason": "How long a query, or a session or operation of Spark Connect, has lasted that never ended, and the average with such queries. Each server counts until it answers, and both numbers fit that."
+  },
+  {
+    "parts": ["api"],
+    "path": "/stages([/?]|$)",
+    "what": "\\.duration, until the last look at the log$",
+    "differs": "^\\d+$",
+    "reason": "How long a task has lasted that never ended. Each server counts until it last looked at the log, and both numbers fit that."
+  },
+  {
+    "parts": ["api"],
+    "path": "/(all)?executors$",
+    "what": "\\.totalDuration, until now$",
+    "differs": "^\\d+$",
+    "reason": "The time of the driver is that of its application, here of one that never ended. Each server counts until it answers, and both numbers fit that."
+  },
+  {
+    "parts": ["api"],
     "path": "/connect/operations(/detail)?(\\?|$)",
     "what": "\\.state$",
     "spark": "^\"(STARTED|COMPILED)\"$",
@@ -41,16 +69,16 @@
     "parts": ["pages"],
     "path": "/jobs/((?!job/)[^/?]+/?)?(\\?.*)?$",
     "what": "^answer$",
-    "spark": "^500 .*NoSuchElementException",
+    "spark": "^500 Error 500 java\\.util\\.NoSuchElementException$",
     "ours": "^200 ",
-    "reason": "A job whose stages are not in the log makes Spark answer with an error. We show the jobs."
+    "reason": "A log without the environment makes Spark answer with an error. We show the jobs."
   },
   {
     "parts": ["browser"],
     "what": "^errors$",
     "spark": "^Failed to load [^\\n]*status of 500 [^\\n]*/jobs/$",
     "ours": "^$",
-    "reason": "The same error of Spark for a job whose stages are not in the log, in a browser. A click on another page can lead there too."
+    "reason": "The same error of Spark for a log without the environment, in a browser. A click on another page can lead there too."
   },
   {
     "parts": ["browser"],

@@ -36,7 +36,7 @@ mkdir /tmp/shs-wide-logs && cp /tmp/shs-wide.zstd /tmp/shs-wide-logs/
 ./target/release/shs serve /tmp/shs-wide-logs /tmp/shs-store 127.0.0.1:18081
 ```
 
-The wide log keeps the number of the stage that it was made from. In another terminal, find that number as `stageId`, then use it in place of `<id>`:
+The wide log keeps the number of the stage that it was made from. In another terminal, list its two stages. Take the `stageId` of the one whose `status` is `COMPLETE`, which has the 100,000 tasks, and use it in place of `<id>`. The other one was skipped.
 
 ```bash
 api=http://127.0.0.1:18081/api/v1/applications/app-bigbench-0001

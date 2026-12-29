@@ -1,12 +1,15 @@
 """Asks two history servers for everything in Spark's REST API and lists each difference.
 Usage: compare_api.py SPARK_URL OUR_URL [only this application, or - for what belongs to none] [--json FILE]
 such as compare_api.py http://127.0.0.1:18080 http://127.0.0.1:18081
-With --json it also writes all differences into the file, for `match.py`."""
+With --json it also writes all differences into the file, for `match.py`.
+A few are no mistake of ours, such as how long a job has lasted that still runs. `match.py` has a list of those."""
 import base64
 import collections
+import datetime
 import io
 import json
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,34 +42,89 @@ def get(url):
 ORDERED = ("executorLogs", "attributes", "resources", "processLogs")
 
 
-def differences(at, a, b):
+# How long something has lasted until now, with the field that has its start and the one that has its end.
+LASTED = [("duration", "submissionTime", None), ("duration", "startTimestamp", "closeTimestamp"),
+          ("executionTime", "startTimestamp", "finishTimestamp"), ("totalTime", "startTimestamp", "finishTimestamp")]
+# How far the clocks of the servers can be from ours, in ms.
+CLOCKS = 2000
+
+
+class Attempt:
+    """What is needed of an attempt of an application, to know whether a time that still runs is right."""
+
+    def __init__(self, base, start):
+        self.base, self.start = base, start
+        self.updated = [self.last_look(server) for server in (spark, ours)]
+
+    def last_look(self, server):
+        """When this server last looked at the log, if that still grows."""
+        info = get(server + self.base)[1]
+        return (info["attempts"][0] if "attempts" in info else info)["lastUpdatedEpoch"]
+
+
+def millis(value):
+    """A time of the API, which has some as a number and some as text."""
+    if type(value) is str:
+        value = datetime.datetime.strptime(value.replace("GMT", "+0000"), "%Y-%m-%dT%H:%M:%S.%f%z").timestamp() * 1000
+    return value
+
+
+def start_of(one, key, attempt):
+    """When something began that has not ended, if this field says how long it has lasted until now."""
+    if key == "totalDuration" and one.get("id") == "driver" and attempt:
+        return attempt.start  # the driver has the time of its application
+    for name, start, end in LASTED:
+        if key == name and start in one and (one[end] == 0 if end else one.get("status") == "RUNNING"):
+            return millis(one[start])
+    return None
+
+
+def note(key, a, b, asked, attempt):
+    """What the reviewed list needs to know about two numbers that differ. They still count as a difference.
+    `asked` has when each server was asked, and when it had answered."""
+    starts = [start_of(one, key, attempt) for one in (a, b)]
+    if None not in starts and starts[0] == starts[1]:
+        # Each server answers with its own time, so each number has to fit when that server was asked.
+        if all(begin - CLOCKS <= start + one[key] <= end + CLOCKS for start, one, (begin, end) in zip(starts, (a, b), asked)):
+            return ", until now"
+    if key == "duration" and attempt and a.get("status") == b.get("status") == "RUNNING" and "launchTime" in a and a["launchTime"] == b.get("launchTime"):
+        # A task lasts until the server last looked at the log. That is one moment, unless the log has grown meanwhile.
+        ends = [millis(one["launchTime"]) + one["duration"] for one in (a, b)]
+        if all(first <= round(end) <= attempt.last_look(server) for first, end, server in zip(attempt.updated, ends, (spark, ours))):
+            return ", until the last look at the log"
+    if key == "averageDuration" and a.get("runningQueries") and all(a[name] == b[name] for name in ("runningQueries", "totalQueries")):
+        # Only those that still run make the average larger, by the time between the two answers.
+        share = a["runningQueries"] / a["totalQueries"]
+        least, most = asked[1][0] - asked[0][1] - CLOCKS, asked[1][1] - asked[0][0] + CLOCKS
+        if least * share - 1 <= b[key] - a[key] <= most * share + 1:
+            return ", until now"
+    # Spark's server saves how many operations a session of Spark Connect has only every 100 ms by its own clock, and
+    # when it ends. So for one that never ended, the number depends on how fast it reads the log. It is never too large.
+    if key == "totalExecution" and a.get("finishTimestamp") == b.get("finishTimestamp") == 0 and a[key] <= b[key]:
+        return ", of a session that never ended"
+    return ""
+
+
+def differences(at, a, b, asked, attempt):
     if type(a) is dict and type(b) is dict:
-        # Something that has not ended lasts until now, which is not the same for both servers.
-        running = a.get("status") == "RUNNING" or a.get("runningQueries") or 0 in (a.get("finishTimestamp"), a.get("closeTimestamp"))
         # Spark's server reads a log that is still growing at other times than ours.
         growing = a.get("completed") is False
         for key in sorted(a.keys() | b.keys()):
-            if growing and key.startswith("lastUpdated") or a.get("activeTasks") and key == "totalDuration":
-                continue
-            if running and key in ("duration", "averageDuration", "executionTime", "totalTime") and abs(a[key] - b[key]) < 60_000:
-                continue
-            if a.get("id") == "driver" and key == "totalDuration" and abs(a[key] - b[key]) < 1000:
-                continue  # the same for the driver of a running application
-            # Spark's server saves how many operations a session of Spark Connect has only every 100 ms by its own
-            # clock, and when it ends. So for one that never ended, the number depends on how fast it reads the log.
-            if key == "totalExecution" and a.get("finishTimestamp") == b.get("finishTimestamp") == 0 and a[key] <= b[key]:
+            if growing and key.startswith("lastUpdated"):
                 continue
             if key not in b:
                 yield f"{at}.{key}", a[key], "(missing)"
             elif key not in a:
                 yield f"{at}.{key}", "(missing)", b[key]
+            elif type(a[key]) is type(b[key]) is int and a[key] != b[key]:
+                yield f"{at}.{key}{note(key, a, b, asked, attempt)}", a[key], b[key]
             else:
-                yield from differences(f"{at}.{key}", a[key], b[key])
+                yield from differences(f"{at}.{key}", a[key], b[key], asked, attempt)
         if at.rsplit(".")[-1] in ORDERED and list(a) != list(b):
             yield f"{at} (order)", list(a), list(b)
     elif type(a) is list and type(b) is list and len(a) == len(b):
         for index, pair in enumerate(zip(a, b)):
-            yield from differences(f"{at}[{index}]", *pair)
+            yield from differences(f"{at}[{index}]", *pair, asked, attempt)
     elif type(a) is not type(b) or a != b:
         yield at, a, b
 
@@ -143,6 +201,7 @@ def app_paths(app, attempt):
     if "attemptId" in attempt:
         base += f"/{attempt['attemptId']}"
         yield base
+    attempts[base] = Attempt(base, attempt["startTimeEpoch"])
     pages = "jobs stages executors allexecutors allmiscellaneousprocess storage/rdd environment holdstatus logs"
     yield from (f"{base}/{page}" for page in pages.split())
     yield from (f"{base}/jobs?status={status}" for status in ("running", "succeeded", "failed", "nonsense"))
@@ -159,6 +218,10 @@ def app_paths(app, attempt):
     yield from connect_paths(base)
     for rdd in range(60):
         yield f"{base}/storage/rdd/{rdd}"
+
+
+# Each attempt of an application, by its address.
+attempts = {}
 
 
 def all_paths():
@@ -189,12 +252,19 @@ def short(a, b):
 
 
 def compare(path):
-    (a, a_body), (b, b_body) = get(spark + path), get(ours + path)
+    asked, answers = [], []
+    for server in (spark, ours):
+        begin = time.time() * 1000
+        answers.append(get(server + path))
+        asked.append((begin, time.time() * 1000))
+    (a, a_body), (b, b_body) = answers
     if a != b:
         return path, [("status", a, b)]
     if a >= 400 and a_body.startswith("<html"):
         return path, []  # the web framework's own page
-    return path, list(differences("", a_body, b_body))
+    parts = path.split("?")[0].split("/")
+    attempt = next((attempts[base] for base in ("/".join(parts[:3]), "/".join(parts[:2])) if base in attempts), None)
+    return path, list(differences("", a_body, b_body, asked, attempt))
 
 
 paths = list(dict.fromkeys(all_paths()))

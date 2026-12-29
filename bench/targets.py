@@ -122,8 +122,8 @@ class Server:
             if isinstance(error.reason, ConnectionError):
                 return False
             raise
-        except ConnectionError:
-            return False
+        except (ConnectionError, json.JSONDecodeError):
+            return False  # Spark's server first answers with another page
         if apps:
             attempt = apps[0]["attempts"][0].get("attemptId")
             self.app = "/".join(part for part in (urllib.parse.quote(apps[0]["id"]), attempt) if part)

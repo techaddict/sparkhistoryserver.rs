@@ -76,6 +76,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 **Layout on storage**
 
 - A converted job has one file, `app.shs`, with the index at its end.
+- Before a server deletes an event log, it copies `app.shs` to `kept-<time>-<size>-<random>.shs` in the same folder, and checks the copy. The name has when the log last changed, in milliseconds, and its size in bytes, both with 16 digits, and a random number. Once the log is gone, `app.shs` is removed too. When both are there, the kept file counts, and of several the one whose name comes last, which is of the latest state. No server ever replaces a kept file or uses its name again. So one that still writes `app.shs`, however slow it is, can’t put an older state in place of the only record of a job.
 - While a job with the plugin runs, its blocks are in `app.shs.tmp`, and a separate `index.shs` has the newest state and says where the blocks are. The server reads this layout too. At the end of the job both become one `app.shs`. On S3 and HDFS, `app.shs.tmp` is in several `part-<start>.shs` files.
 - Files on a disk and on HDFS have the mode 0660, as Spark’s event logs.
 - `index.shs` is replaced as a whole with each save, so it always fits the blocks written before it. After a crash, the last save counts.
