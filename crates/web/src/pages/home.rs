@@ -63,7 +63,7 @@ pub fn show(request: &Request) -> Result<Markup> {
                          of "
                         span style="font-style:italic" { "spark.history.fs.logDirectory" }
                         " listed above and whether you have the permissions to access it." br;
-                        "It is also possible that your application did not run to completion or did \
+                        " It is also possible that your application did not run to completion or did \
                          not stop the SparkContext."
                     }
                 }

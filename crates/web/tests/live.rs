@@ -224,6 +224,8 @@ fn nobody_is_told_to_look_for_mistakes_while_logs_are_in_work() {
         let page = get(address, "/");
         assert!(page.contains("No completed applications found!"), "{page}");
         assert_eq!(page.contains("Did you specify the correct logging directory?"), asks);
+        // Spark has a line end there, which counts as a space.
+        assert_eq!(page.contains("<br> It is also possible"), asks);
     }
 }
 
