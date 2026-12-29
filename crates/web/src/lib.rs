@@ -99,6 +99,10 @@ impl Site {
         // An address that ends here is only redirected.
         let (id, attempt) = (next()?, next()?);
         let attempt = self.library.find(&id, None).is_none().then_some(attempt);
+        // The same for one that ends after the attempt.
+        if attempt.is_some() {
+            next()?;
+        }
         self.library.find(&id, attempt.as_deref())?;
         Some((id, attempt))
     }

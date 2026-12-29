@@ -17,8 +17,14 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
     let content = html! {
         p { a href={ (request.root) "/" } { "Back to Main page" } }
         p {
-            "The event log of " (text(&attempt.info.id)) " is converted once, and after that its pages \
-             open at once. This page loads again by itself."
+            "The event log of " (text(&attempt.info.id))
+            @if attempt.info.completed {
+                " is converted once, and after that its pages open at once."
+            } @else {
+                " is converted first. It still grows, so that happens again later when someone \
+                 opens a page."
+            }
+            " This page loads again by itself."
         }
         @if let Some(problem) = &library.away {
             p { "This waits for the storage: " (text(problem)) }
@@ -32,9 +38,18 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
                     }
                     p { "Read " (megabytes(read)) " of " (megabytes(all)) "." }
                 }
+                // Others can be converted now, for a long time.
+                Some(Position::Waits(0)) => { p { "This event log comes next." } }
                 Some(Position::Waits(before)) => {
                     p { "Event logs that come before this one: " (before) }
                 }
+                None if attempt.later => {
+                    p {
+                        "The event log can't be read now. The server tries it again when it looks for \
+                         new logs the next time."
+                    }
+                }
+                // It is done, and shown soon.
                 None => {}
             }
         }

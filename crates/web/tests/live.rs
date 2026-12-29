@@ -42,7 +42,20 @@ fn an_application_can_be_opened_before_its_log_is_converted() {
     let page = get(address, "/history/other/jobs/");
     assert!(page.contains("200 OK") && page.contains("The event log of other is converted once"));
     assert!(page.contains("setTimeout(() => location.reload(), 1000);"));
-    assert!(page.contains("before this one: 0") && page.contains("a &lt;b&gt;"), "{page}");
+    assert!(page.contains("This event log comes next.") && page.contains("a &lt;b&gt;"), "{page}");
+
+    // One with attempts, which still runs.
+    for attempt in ["1", "2"] {
+        let start = start_of("both", attempt);
+        fs::write(logs.path().join(format!("both_{attempt}.inprogress")), start).unwrap();
+    }
+    keeper.look().unwrap();
+    let start = Instant::now();
+    assert!(get(address, "/history/both/1").contains("301 Moved"));
+    assert!(start.elapsed() < Duration::from_secs(1), "this needs no history file");
+    let page = get(address, "/history/both/1/");
+    assert!(page.contains("of both is converted first. It still grows"), "{page}");
+    assert!(page.contains("come before this one: 1"), "{page}");
 
     // A program gets the answer when it is there.
     let program = thread::spawn(move || get(address, "/api/v1/applications/app/environment"));
@@ -154,4 +167,35 @@ fn each_attempt_that_can_not_be_converted_has_its_own_reason() {
         "{reasons:?}"
     );
     assert!(reasons[2].is_none());
+}
+
+#[test]
+fn a_page_says_when_a_log_can_not_be_read_for_now() {
+    let logs = tempfile::tempdir().unwrap();
+    fs::write(logs.path().join("app"), LOG).unwrap();
+    let (address, keeper, _store) = serve(logs.path().to_str().unwrap(), "");
+    assert!(get(address, "/").contains("There are 1 event log(s)"));
+    // The log is gone, which only the next look finds out.
+    fs::remove_file(logs.path().join("app")).unwrap();
+    keeper.convert_all();
+    let page = get(address, "/history/app/jobs/");
+    assert!(page.contains("200 OK") && page.contains("tries it again when it looks"), "{page}");
+    keeper.look().unwrap();
+    assert!(get(address, "/history/app/jobs/").contains("404 Not Found"));
+}
+
+/// Like Spark, which knows then that there may be some.
+#[test]
+fn nobody_is_told_to_look_for_mistakes_while_logs_are_in_work() {
+    let logs = tempfile::tempdir().unwrap();
+    fs::write(logs.path().join("app.inprogress"), START).unwrap();
+    let (address, keeper, _store) = serve(logs.path().to_str().unwrap(), "");
+    for (convert, asks) in [(false, false), (true, true)] {
+        if convert {
+            keeper.convert_all();
+        }
+        let page = get(address, "/");
+        assert!(page.contains("No completed applications found!"), "{page}");
+        assert_eq!(page.contains("Did you specify the correct logging directory?"), asks);
+    }
 }

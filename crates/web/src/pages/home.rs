@@ -12,6 +12,7 @@ pub fn show(request: &Request) -> Result<Markup> {
         "import {{setAppLimit}} from \"{root}/static/historypage.js\";\nsetAppLimit({});",
         request.site.settings.max_applications
     );
+    let count = library.in_work();
     let content = html! {
         (module(root, "historypage-common.js"))
         (module(root, "utils.js"))
@@ -19,7 +20,6 @@ pub fn show(request: &Request) -> Result<Markup> {
             ul.list-unstyled {
                 li { strong { "Event log directory:" } " " (text(&library.log_dir)) }
             }
-            @let count = library.in_work();
             @if count > 0 {
                 p {
                     "There are " (count) " event log(s) currently being processed which may \
@@ -42,12 +42,15 @@ pub fn show(request: &Request) -> Result<Markup> {
                 h4 { "No incomplete applications found!" }
             } @else {
                 h4 { "No completed applications found!" }
-                p {
-                    "Did you specify the correct logging directory? Please verify your setting of "
-                    span style="font-style:italic" { "spark.history.fs.logDirectory" }
-                    " listed above and whether you have the permissions to access it." br;
-                    "It is also possible that your application did not run to completion or did \
-                     not stop the SparkContext."
+                @if count == 0 {
+                    p {
+                        "Did you specify the correct logging directory? Please verify your setting \
+                         of "
+                        span style="font-style:italic" { "spark.history.fs.logDirectory" }
+                        " listed above and whether you have the permissions to access it." br;
+                        "It is also possible that your application did not run to completion or did \
+                         not stop the SparkContext."
+                    }
                 }
             }
         }

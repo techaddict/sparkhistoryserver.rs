@@ -615,8 +615,15 @@ impl Keeper {
             };
             let name = Some(name.clone());
             let file = name.clone().filter(|_| app.is_some());
-            let mut new =
-                Attempt { info, app, log: one.log.clone(), name, file, stale: one.stale() };
+            let mut new = Attempt {
+                info,
+                app,
+                log: one.log.clone(),
+                name,
+                file,
+                stale: one.stale(),
+                later: !one.is_free(),
+            };
             // Until this log is converted, there can be what was made from it when it had another
             // name.
             if new.app.is_none()
@@ -642,7 +649,15 @@ impl Keeper {
                 log = other.log.clone();
             }
             let (info, app) = (Arc::new(info.clone()), Some(app.clone()));
-            library.add(Attempt { info, app, log, name: None, file: None, stale: false });
+            library.add(Attempt {
+                info,
+                app,
+                log,
+                name: None,
+                file: None,
+                stale: false,
+                later: false,
+            });
         }
         (known.shown, known.took, known.show_at) = (Some(Instant::now()), start.elapsed(), None);
         self.shown.send_replace(Arc::new(library));
