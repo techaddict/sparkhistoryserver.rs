@@ -1,6 +1,7 @@
 //! Not every test file uses all of this.
 #![allow(dead_code)]
 
+use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
 use shs_api::library::Library;
 use shs_format::place::Place;
@@ -42,7 +43,8 @@ pub fn serve_places(logs: &Place, store: &Place, properties: &str) -> (SocketAdd
     let limits = Limits::from_properties(properties).unwrap();
     let report = |text: &str| eprintln!("{text}");
     let (logs, store) = (logs.clone(), store.clone());
-    let keeper = Keeper::new(logs, store, None, &limits, Default::default(), report);
+    let keeper =
+        Keeper::new(Folders::one(logs).unwrap(), store, None, &limits, Default::default(), report);
     let keeper = Arc::new(keeper.unwrap());
     keeper.look().unwrap();
     let settings = Settings::from_properties(properties).unwrap().into();

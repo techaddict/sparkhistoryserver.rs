@@ -4,6 +4,7 @@ mod common;
 
 use common::Fake;
 use serde_json::Value;
+use shs_api::folders::Folders;
 use shs_api::get;
 use shs_api::keeper::Keeper;
 use shs_api::library::{Later, Library, keep_apart};
@@ -34,12 +35,15 @@ struct Server {
 
 impl Server {
     fn new(logs: impl Into<Place>, store: impl Into<Place>, plugin: Option<Place>) -> Self {
+        Self::with_folders(Folders::one(logs.into()).unwrap(), store, plugin)
+    }
+
+    fn with_folders(logs: Folders, store: impl Into<Place>, plugin: Option<Place>) -> Self {
         let problems: Arc<Mutex<Vec<String>>> = Arc::default();
         let told = problems.clone();
         let report = move |text: &str| told.lock().unwrap().push(text.to_owned());
         let (limits, settings) = (Limits::default(), Settings::default());
-        let keeper =
-            Keeper::new(logs.into(), store.into(), plugin, &limits, settings, report).unwrap();
+        let keeper = Keeper::new(logs, store.into(), plugin, &limits, settings, report).unwrap();
         Self { keeper, problems }
     }
 
@@ -409,7 +413,7 @@ fn logs_and_history_files_can_be_on_other_storage() {
     logs.join("app").put(&file).unwrap();
     let library = open();
     assert!(library.has_any(true) && !library.has_any(false));
-    assert_eq!(library.log_dir, "fake://host/logs");
+    assert_eq!(library.folders.as_ref().unwrap().text(), "fake://host/logs");
     assert_eq!(get(&library, "/api/v1/applications/app/jobs", "").status, 200);
     let download = get(&library, "/api/v1/applications/app/logs", "").download.unwrap();
     assert!(download.parts().all(|part| part.is_ok()));

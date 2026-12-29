@@ -1,6 +1,7 @@
 //! The settings of Spark's history server that change what the REST API shows. Checked on a Spark
 //! server built from branch-4.4 at 972cdf7a.
 use serde_json::{Value, json};
+use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
 use shs_api::library::Library;
 use shs_api::settings::Settings;
@@ -25,7 +26,9 @@ fn open(attributes: Value, more: &str, properties: &str) -> (Arc<Library>, TempD
     let report = |text: &str| panic!("{text}");
     let (logs, store) = (dir.path().into(), (&dir.path().join(".store")).into());
     let settings = Settings::from_properties(properties).unwrap();
-    let keeper = Keeper::new(logs, store, None, &Limits::default(), settings, report).unwrap();
+    let keeper =
+        Keeper::new(Folders::one(logs).unwrap(), store, None, &Limits::default(), settings, report)
+            .unwrap();
     keeper.look().unwrap();
     keeper.convert_all();
     (keeper.library(), dir)

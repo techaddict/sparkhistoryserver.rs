@@ -14,12 +14,26 @@ pub fn show(request: &Request) -> Result<Markup> {
         request.site.settings.max_applications
     );
     let count = library.in_work();
+    let folders = library.folders.as_ref().map(|folders| folders.text()).unwrap_or_default();
     let content = html! {
         (module(root, "historypage-common.js"))
         (module(root, "utils.js"))
         .container-fluid {
             ul.list-unstyled {
-                li { strong { "Event log directory:" } " " (text(&library.log_dir)) }
+                // Spark looks for commas too, so one folder with a comma in its name is also cut.
+                @let parts: Vec<_> = folders.split(',').map(str::trim).collect();
+                @if parts.len() > 1 {
+                    li {
+                        strong { "Event log directory:" } " " (parts.len()) " directories "
+                        a.ms-1 data-bs-toggle="collapse" href="#logDirList" role="button"
+                            aria-expanded="false" aria-controls="logDirList" { "(show)" }
+                        ul #logDirList .collapse."mt-1" {
+                            @for part in parts { li { (text(part)) } }
+                        }
+                    }
+                } @else {
+                    li { strong { "Event log directory:" } " " (text(&folders)) }
+                }
             }
             @if count > 0 {
                 p {

@@ -2,6 +2,13 @@
 mod common;
 
 use common::{check, get, site};
+use shs_api::folders::Folders;
+use shs_api::keeper::Keeper;
+use shs_format::place::Place;
+use shs_replay::limits::Limits;
+use shs_web::Site;
+use shs_web::settings::Settings;
+use shs_web::text::Clock;
 use std::fs;
 
 #[test]
@@ -112,4 +119,27 @@ fn a_job_can_name_a_stage_many_times() {
     let page = get(&site, "/history/a/jobs/job/?id=0");
     assert_eq!(page.matches("id=\"stage-0-0\"").count(), 3);
     assert_eq!(page.matches("class=\"stage-metadata\"").count(), 1);
+}
+
+/// Checked on a Spark server built from branch-4.4 at 972cdf7a.
+#[test]
+fn several_folders_of_logs_are_listed_as_in_spark() {
+    let dir = tempfile::tempdir().unwrap();
+    let given = |name: &str| {
+        let folder = dir.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        (Place::from(&folder), format!("/logs/{name}"))
+    };
+    let folders = Folders::new(vec![given("a"), given("b<")], Some("Old,")).unwrap();
+    let store = (&dir.path().join("store")).into();
+    let (limits, settings) = (Limits::default(), Default::default());
+    let keeper = Keeper::new(folders, store, None, &limits, settings, |_| {}).unwrap();
+    keeper.look().unwrap();
+    let settings = Settings::from_properties("").unwrap().into();
+    let page = get(&Site { library: keeper.library(), settings, clock: Clock::utc() }, "/");
+    let expected = "<strong>Event log directory:</strong> 2 directories <a class=\"ms-1\" \
+        data-bs-toggle=\"collapse\" href=\"#logDirList\" role=\"button\" aria-expanded=\"false\" \
+        aria-controls=\"logDirList\">(show)</a><ul class=\"collapse mt-1\" id=\"logDirList\">\
+        <li>Old (/logs/a)</li><li>/logs/b&lt;</li></ul>";
+    assert!(page.contains(expected), "{page}");
 }

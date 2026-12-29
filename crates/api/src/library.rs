@@ -3,6 +3,7 @@
 use crate::app::{OpenApp, no_such_app};
 use crate::dates;
 use crate::download::Download;
+use crate::folders::Folders;
 use crate::keeper::Keeper;
 use crate::query::Query;
 use crate::queue::{Position, Queue};
@@ -66,8 +67,8 @@ pub struct Library {
     pub problems: BTreeMap<(String, Option<String>), String>,
     /// Why the storage doesn't answer, while it is away.
     pub away: Option<String>,
-    /// The folder of the event logs.
-    pub log_dir: String,
+    /// The folders of the event logs. `None` only in an empty library.
+    pub folders: Option<Arc<Folders>>,
     /// When the folder was last looked through. `None` before the first time.
     pub scanned: Option<i64>,
     pub(crate) queue: Arc<Queue>,
@@ -85,9 +86,16 @@ impl Library {
         let told: Arc<Mutex<Vec<String>>> = Arc::default();
         let tell = told.clone();
         let settings = Settings::default();
-        let keeper = Keeper::new(logs.into(), store.into(), None, limits, settings, move |text| {
-            tell.lock().unwrap_or_else(PoisonError::into_inner).push(text.to_owned());
-        })?;
+        let keeper = Keeper::new(
+            Folders::one(logs.into())?,
+            store.into(),
+            None,
+            limits,
+            settings,
+            move |text| {
+                tell.lock().unwrap_or_else(PoisonError::into_inner).push(text.to_owned());
+            },
+        )?;
         keeper.look()?;
         keeper.convert_all();
         for text in std::mem::take(&mut *told.lock().unwrap_or_else(PoisonError::into_inner)) {
@@ -201,7 +209,7 @@ impl Library {
         let found = self.find(id, Some(attempt));
         let unknown = || self.unknown(not_found(format!("unknown app {id}, attempt {attempt}")));
         let found = found.ok_or_else(unknown)?;
-        json(&self.attempt_view(&found.info))
+        json(&self.attempt_view(found))
     }
 
     /// The event logs of one attempt, or of all when none is given.
@@ -236,11 +244,13 @@ impl Library {
         AppView {
             id: &app.attempts[0].info.id,
             name: &app.name,
-            attempts: app.attempts.iter().map(|attempt| self.attempt_view(&attempt.info)).collect(),
+            attempts: app.attempts.iter().map(|attempt| self.attempt_view(attempt)).collect(),
         }
     }
 
-    fn attempt_view<'a>(&'a self, app: &'a App) -> AttemptView<'a> {
+    fn attempt_view<'a>(&'a self, attempt: &'a Attempt) -> AttemptView<'a> {
+        let app = &attempt.info;
+        let folder = self.folders.as_ref().map(|folders| folders.of(attempt.log.as_deref()));
         AttemptView {
             attempt_id: app.attempt_id.as_deref(),
             start_time: app.start_time,
@@ -251,8 +261,8 @@ impl Library {
             completed: app.completed,
             app_spark_version: &app.app_spark_version,
             exit_code: app.exit_code,
-            log_source_name: &self.log_dir,
-            log_source_full_path: &self.log_dir,
+            log_source_name: folder.map_or("", |folder| &folder.name),
+            log_source_full_path: folder.map_or("", |folder| &folder.address),
             start_time_epoch: app.start_time,
             end_time_epoch: app.end_time,
             last_updated_epoch: app.last_updated,

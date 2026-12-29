@@ -137,6 +137,18 @@ impl Place {
         self.path.file_name().unwrap_or_default().to_string_lossy()
     }
 
+    pub fn parent(&self) -> Option<Self> {
+        let path = self.path.parent()?.to_owned();
+        Some(Self { remote: self.remote.clone(), path })
+    }
+
+    /// Whether this is in the folder, at any depth.
+    pub fn is_in(&self, folder: &Self) -> bool {
+        self.url() == folder.url()
+            && self.path != folder.path
+            && self.path.starts_with(&folder.path)
+    }
+
     /// `None` when it doesn't exist.
     pub fn entry(&self) -> Result<Option<Entry>> {
         let found = match &self.remote {

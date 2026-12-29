@@ -2,12 +2,13 @@
 //! `Library` with what there is.
 use crate::app::OpenApp;
 use crate::caught;
+use crate::folders::{Folder, Folders};
 use crate::library::{Attempt, Later, Library};
 use crate::many::{Misses, Untried, at_once, start_all};
 use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
-use anyhow::{Context, Error, Result};
+use anyhow::{Error, Result, anyhow};
 use shs_format::container::{FILE_NAME, LEFT_OVER, remove_left_overs};
 use shs_format::place::{Entry, Place, is_away, is_denied, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
@@ -15,6 +16,7 @@ use shs_replay::convert::{convert_counted, read_start};
 use shs_replay::limits::Limits;
 use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -64,12 +66,11 @@ const TRIES: usize = 3;
 type Report = Box<dyn Fn(&str) + Send + Sync>;
 
 pub struct Keeper {
-    logs: Place,
+    logs: Arc<Folders>,
     store: Place,
     limits: Limits,
     settings: Arc<Settings>,
     report: Report,
-    log_dir: String,
     queue: Arc<Queue>,
     /// For history files on their way to other storage.
     temp: Mutex<Option<TempDir>>,
@@ -299,20 +300,14 @@ struct Old {
 impl Keeper {
     /// `written` is the folder of our Spark plugin.
     pub fn new(
-        logs: Place,
+        logs: Folders,
         store: Place,
         written: Option<Place>,
         limits: &Limits,
         settings: Settings,
         report: impl Fn(&str) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let log_dir = match logs.local() {
-            Some(path) => std::fs::canonicalize(path)
-                .with_context(|| format!("open {}", path.display()))?
-                .display()
-                .to_string(),
-            None => logs.to_string(),
-        };
+        let logs = Arc::new(logs);
         let queue = Arc::<Queue>::default();
         let looks = Looks {
             written: written.map(Written::new),
@@ -322,14 +317,13 @@ impl Keeper {
             clean_at: Instant::now(),
         };
         let library =
-            Library { log_dir: log_dir.clone(), queue: queue.clone(), ..Library::default() };
+            Library { folders: Some(logs.clone()), queue: queue.clone(), ..Library::default() };
         Ok(Self {
             logs,
             store,
             limits: limits.clone(),
             settings: Arc::new(settings),
             report: Box::new(report),
-            log_dir,
             queue,
             temp: Mutex::default(),
             looks: Mutex::new(looks),
@@ -385,9 +379,13 @@ impl Keeper {
 
     /// Fails when the storage is away, and not only some of the files.
     fn check(&self) -> Result<()> {
-        self.logs.entry()?;
         self.store.entry()?;
-        Ok(())
+        // One of several can be away, and the others go on. One that is gone has nothing to convert.
+        let found: Vec<_> = self.logs.iter().map(|folder| folder.place.entry()).collect();
+        match found.iter().any(|found| matches!(found, Ok(Some(_)))) {
+            true => Ok(()),
+            false => found.into_iter().try_for_each(|found| found.map(drop)),
+        }
     }
 
     /// Reports a problem, but not again when it is still there. While the storage is away, each try
@@ -551,7 +549,7 @@ impl Keeper {
         there.collect()
     }
 
-    /// The names in the folder of the logs, and the logs that are new, changed, or lacked an answer.
+    /// The names in the folders of the logs, and the logs that are new, changed, or lacked an answer.
     fn list(
         &self,
         odd: &mut Odd,
@@ -559,11 +557,34 @@ impl Keeper {
         first: bool,
         away: &mut Option<Error>,
     ) -> Result<(HashSet<OsString>, Vec<Found>)> {
-        // Spark skips hidden files too.
-        let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
-        let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
-        let entries: Vec<Entry> = self.logs.list()?;
+        // By name. The same name in two folders is of the same attempt, of which Spark shows one too.
+        let mut all: HashMap<OsString, (i64, Result<EventLog>)> = HashMap::new();
+        let mut failed = Vec::new();
+        for folder in self.logs.iter() {
+            let listed = list_one(folder, old, |name, modified, log| {
+                add_newer(&mut all, name, modified, log);
+            });
+            failed.extend(listed.err().map(|error| (folder, error)));
+        }
+        if failed.len() == self.logs.len() {
+            // One that gives no answer can still have logs, so the server must not end for the others.
+            let at = failed.iter().position(|(_, error)| !is_not_found(error)).unwrap_or(0);
+            return Err(failed.swap_remove(at).1);
+        }
         let mut there = HashSet::new();
+        for (folder, error) in failed {
+            // What was there before stays, and the message is told as that of an odd log.
+            for (name, old) in old.iter().filter(|(_, old)| folder.has(&old.log)) {
+                add_newer(&mut all, name.clone(), old.folder, Ok((*old.log).clone()));
+            }
+            let address = OsString::from(&folder.address);
+            // Each try can fail in another way while the storage is away.
+            if is_away(&error) && odd.get(&address).is_some_and(|(_, told)| *told) {
+                there.insert(address);
+            } else {
+                all.insert(address, (0, Err(anyhow!("{error:#}"))));
+            }
+        }
         let mut found = Vec::new();
         let mut add = |name: OsString, folder, log: Result<EventLog>| {
             there.insert(name.clone());
@@ -591,35 +612,8 @@ impl Keeper {
                 }
             }
         };
-        let mut folders = false;
-        for entry in entries {
-            if entry.folder {
-                folders |= rolling(&entry.name);
-            } else if !hidden(&entry.name) {
-                let log = EventLog::file(self.logs.join(&entry.name), &entry);
-                add(entry.name, 0, Ok(log));
-            }
-        }
-        if folders {
-            let is_known = |folder: &Entry| {
-                old.get(&folder.name)
-                    .is_some_and(|old| old.log.completed && old.folder == folder.modified)
-                    || !rolling(&folder.name)
-            };
-            for (folder, files) in self.logs.folders(&is_known)? {
-                if !rolling(&folder.name) {
-                    continue;
-                }
-                let log = match files {
-                    Ok(None) => match old.get(&folder.name) {
-                        Some(old) => Ok((*old.log).clone()),
-                        None => continue,
-                    },
-                    Ok(Some(files)) => EventLog::folder(self.logs.join(&folder.name), files),
-                    Err(error) => Err(error),
-                };
-                add(folder.name, folder.modified, log);
-            }
+        for (name, (modified, log)) in all {
+            add(name, modified, log);
         }
         odd.retain(|name, _| there.contains(name));
         // Spark starts with the newest log too. Those without an answer must not keep us from others.
@@ -825,7 +819,7 @@ impl Keeper {
         let problem = known.problem.as_ref().filter(|_| known.scanned.is_none());
         let away = known.away.as_ref().or(problem.map(|problem| &problem.text)).cloned();
         let mut library = Library {
-            log_dir: self.log_dir.clone(),
+            folders: Some(self.logs.clone()),
             scanned: known.scanned,
             queue: self.queue.clone(),
             away,
@@ -1247,6 +1241,68 @@ fn tried(error: &Error) -> usize {
     usize::from(!error.is::<Untried>())
 }
 
+/// Keeps the log that changed last when two folders have one of the same name.
+fn add_newer(
+    all: &mut HashMap<OsString, (i64, Result<EventLog>)>,
+    name: OsString,
+    folder: i64,
+    log: Result<EventLog>,
+) {
+    let changed = |log: &Result<EventLog>| log.as_ref().map_or(0, |log| log.modified);
+    match all.entry(name) {
+        Slot::Vacant(slot) => drop(slot.insert((folder, log))),
+        Slot::Occupied(mut slot) => {
+            if changed(&log) > changed(&slot.get().1) {
+                *slot.get_mut() = (folder, log);
+            }
+        }
+    }
+}
+
+/// Gives `add` each log in a folder, with the time when a log's own folder changed.
+fn list_one(
+    from: &Folder,
+    old: &HashMap<OsString, Old>,
+    mut add: impl FnMut(OsString, i64, Result<EventLog>),
+) -> Result<()> {
+    let logs = &from.place;
+    // Spark skips hidden files too.
+    let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
+    let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
+    let entries: Vec<Entry> = logs.list()?;
+    let mut folders = false;
+    for entry in entries {
+        if entry.folder {
+            folders |= rolling(&entry.name);
+        } else if !hidden(&entry.name) {
+            let log = EventLog::file(logs.join(&entry.name), &entry);
+            add(entry.name, 0, Ok(log));
+        }
+    }
+    if folders {
+        let is_known = |folder: &Entry| {
+            old.get(&folder.name).is_some_and(|old| {
+                old.log.completed && old.folder == folder.modified && from.has(&old.log)
+            }) || !rolling(&folder.name)
+        };
+        for (folder, files) in logs.folders(&is_known)? {
+            if !rolling(&folder.name) {
+                continue;
+            }
+            let log = match files {
+                Ok(None) => match old.get(&folder.name) {
+                    Some(old) => Ok((*old.log).clone()),
+                    None => continue,
+                },
+                Ok(Some(files)) => EventLog::folder(logs.join(&folder.name), files),
+                Err(error) => Err(error),
+            };
+            add(folder.name, folder.modified, log);
+        }
+    }
+    Ok(())
+}
+
 fn rest_after(failures: u32) -> Duration {
     let Some(doubled) = failures.checked_sub(QUICK + 1) else { return Duration::ZERO };
     (FIRST_REST * (1 << doubled.min(10))).min(LONGEST_REST)
@@ -1329,7 +1385,14 @@ mod tests {
         let left = store.join("app/app.shs.0123456789abcdef.tmp");
         std::fs::write(&left, "half").unwrap();
         let (limits, settings) = (Limits::default(), Settings::default());
-        let keeper = Keeper::new((&logs).into(), (&store).into(), None, &limits, settings, |_| {});
+        let keeper = Keeper::new(
+            Folders::one((&logs).into()).unwrap(),
+            (&store).into(),
+            None,
+            &limits,
+            settings,
+            |_| {},
+        );
         let keeper = keeper.unwrap();
         keeper.look().unwrap();
         let file = std::fs::File::options().append(true).open(&left).unwrap();

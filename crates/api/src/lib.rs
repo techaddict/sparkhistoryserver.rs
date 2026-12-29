@@ -4,6 +4,7 @@ pub mod app;
 pub mod connect;
 mod dates;
 pub mod download;
+pub mod folders;
 mod java_pattern;
 pub mod keeper;
 pub mod library;

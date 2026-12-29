@@ -1,5 +1,6 @@
 use anyhow::{Context, Error, Result, bail, ensure};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
 use shs_api::library::keep_apart;
 use shs_api::settings::Settings as ApiSettings;
@@ -131,7 +132,8 @@ fn run_serve(
     }
     // Spark's scripts set it.
     web.log_dir = std::env::var("SPARK_LOG_DIR").ok().filter(|dir| !dir.is_empty());
-    let keeper = Keeper::new(logs.clone(), store.clone(), written, limits, api, report)?;
+    let keeper =
+        Keeper::new(Folders::one(logs.clone())?, store.clone(), written, limits, api, report)?;
     let keeper = Arc::new(keeper);
     // The other files are for everyone else, for the conversions and for the looks.
     let waits = Arc::new(Semaphore::new((open_files() / 4).clamp(1, MOST_WAITS)));
