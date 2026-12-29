@@ -4,30 +4,48 @@ use shs_format::place::is_away;
 use std::fmt;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::Scope;
 
 const AT_ONCE: usize = 32;
 
 /// Does the same with each item, for many of them at once, and gives them back in their order.
 pub fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(&T) -> R + Sync) -> Vec<(T, R)> {
-    let workers = items.len().min(AT_ONCE);
-    let (left, done) = (Mutex::new(items.into_iter().enumerate()), Mutex::new(Vec::new()));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let next = left.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some((at, item)) = next else { return };
-                    let result = work(&item);
-                    let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
-                    done.push((at, (item, result)));
-                }
-            });
-        }
+    let mut done: Vec<_> = std::thread::scope(|scope| {
+        let (send, receive) = channel();
+        start_all(scope, items.into_iter().enumerate().collect(), &send, |(at, item)| {
+            let result = work(&item);
+            Some((at, (item, result)))
+        });
+        drop(send);
+        receive.iter().collect()
     });
-    let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
     done.sort_unstable_by_key(|(at, _)| *at);
     done.into_iter().map(|(_, both)| both).collect()
+}
+
+/// The same, but sends the results as they come. Those of `None` are left out.
+pub fn start_all<'scope, T: Send + 'scope, R: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    items: Vec<T>,
+    send: &Sender<R>,
+    work: impl Fn(T) -> Option<R> + Send + Sync + 'scope,
+) {
+    let workers = items.len().min(AT_ONCE);
+    let shared = Arc::new((Mutex::new(items.into_iter()), work));
+    for _ in 0..workers {
+        let (shared, send) = (shared.clone(), send.clone());
+        scope.spawn(move || {
+            loop {
+                let next = shared.0.lock().unwrap_or_else(PoisonError::into_inner).next();
+                let Some(item) = next else { return };
+                if let Some(result) = shared.1(item) {
+                    let _ = send.send(result);
+                }
+            }
+        });
+    }
 }
 
 /// Counts tries in a row to which the storage gave no answer. Each can take half a minute, so after
@@ -60,7 +78,9 @@ impl Misses {
         if result.as_ref().is_err_and(is_away) {
             self.0.fetch_add(1, Ordering::Relaxed);
         } else {
-            self.0.store(0, Ordering::Relaxed);
+            // Those that were still on their way change nothing any more.
+            let start_over = |count| (count < AT_ONCE).then_some(0);
+            let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, start_over);
         }
         result
     }

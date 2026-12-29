@@ -18,7 +18,7 @@ cargo build --release
 
 `bench` times opening the converted job and sorting its largest stage. See the [speed and size results](bench/README.md). `serve` shows the logs in a folder on `127.0.0.1:18080`, unless you give another address.
 
-`serve` answers at once and converts the logs meanwhile, two at a time, or four with S3 or HDFS. Each job is listed as soon as the start of its log is read. When you open a job that isn't converted yet, it is converted next to the others, up to 8 at once, and a page shows how far it is. A REST request waits for its job. When too many wait, the others get an error 503 and can ask again later. The server looks for new and changed logs every 10 seconds, or as often as `spark.history.fs.update.interval` says. The log of a job that still runs is converted again when someone opens the job.
+`serve` answers at once and converts the logs meanwhile, two at a time, or four with S3 or HDFS. Each job is listed as soon as the start of its log is read. When you open a job that isn't converted yet, it is converted next to the others, up to 8 at once, and a page shows how far it is. A REST request waits for its job. When too many wait, the others get an error 503 and can ask again later. So does a request for a job that isn't listed, until the server has looked at all logs once. The server looks for new and changed logs every 10 seconds, or as often as `spark.history.fs.update.interval` says. The log of a job that still runs is converted again when someone opens the job.
 
 A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files.
 

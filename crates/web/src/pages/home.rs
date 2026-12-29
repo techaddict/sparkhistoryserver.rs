@@ -1,5 +1,6 @@
 //! The list of applications, after Spark's `HistoryPage`. A script loads it from the REST API.
 use crate::layout::{Needs, module, script, server_page};
+use crate::pages::waiting;
 use crate::request::{Request, Result};
 use crate::text::text;
 use maud::{Markup, PreEscaped, html};
@@ -67,12 +68,17 @@ pub fn show(request: &Request) -> Result<Markup> {
 }
 
 /// For an application or attempt that isn't there. `next` is what comes after the application in the
-/// address, which can be an attempt.
-pub fn not_found(request: &Request, id: &str, next: Option<&str>) -> Markup {
+/// address, which can be an attempt. Also returns the status of the answer.
+pub fn not_found(request: &Request, id: &str, next: Option<&str>) -> (u16, Markup) {
     let next = next.filter(|next| !next.is_empty());
-    let problems = request.site.library.problems.iter().filter(|((known, attempt), _)| {
+    let library = &request.site.library;
+    let problems = library.problems.iter().filter(|((known, attempt), _)| {
         known == id && (attempt.is_none() || next.is_none() || attempt.as_deref() == next)
     });
+    let mut problems = problems.peekable();
+    if library.scanned.is_none() && problems.peek().is_none() {
+        return (503, waiting::not_yet(request, id));
+    }
     let content = html! {
         .row { "Application " (text(id)) " not found." }
         @for ((_, attempt), problem) in problems {
@@ -85,5 +91,5 @@ pub fn not_found(request: &Request, id: &str, next: Option<&str>) -> Markup {
             }
         }
     };
-    server_page(request, "Not Found", Needs::default(), content)
+    (404, server_page(request, "Not Found", Needs::default(), content))
 }

@@ -3,7 +3,7 @@
 use crate::app::OpenApp;
 use crate::caught;
 use crate::library::{Attempt, Later, Library};
-use crate::many::{Misses, Untried, at_once};
+use crate::many::{Misses, Untried, at_once, start_all};
 use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -26,8 +27,11 @@ use tokio::sync::watch;
 
 /// For the files of logs only. What our Spark plugin wrote is the only copy.
 const ADVICE: &str = ". Delete this file to convert the event log again";
-/// How many logs a look handles before it shows them.
+/// How much of what a look has read it takes in at once. The requests wait meanwhile.
 const PART: usize = 256;
+/// When the storage gave nothing for this long, a look lists the applications without waiting for their
+/// history files.
+const SLOW: Duration = Duration::from_secs(1);
 /// While many logs are converted, their applications are shown this often, as each time takes a
 /// while when there are thousands.
 const PAUSE: Duration = Duration::from_millis(250);
@@ -213,6 +217,7 @@ impl Log {
 type Due = (OsString, Arc<EventLog>, bool);
 
 /// What a look finds out about a log.
+#[derive(Clone)]
 struct Found {
     name: OsString,
     folder: i64,
@@ -222,12 +227,51 @@ struct Found {
 /// What there is of a log without converting it.
 enum Before {
     Stored(Box<OpenApp>),
+    /// What the start of the log says, while the storage takes long to open its history file.
+    Early(Box<App>),
     /// What the start of the log says. `unopened` is why it is not known whether there is a history
     /// file. Both errors are only for when the storage gave no answer.
     Start {
         unopened: Option<Error>,
         start: Result<Option<Box<App>>>,
     },
+}
+
+/// A history file that a look opens.
+struct File {
+    name: OsString,
+    /// `None` when that is gone.
+    log: Option<Found>,
+    /// Whether the start of the log is needed when the file can't be opened.
+    start: bool,
+    /// Whether it was tried.
+    done: AtomicBool,
+}
+
+impl File {
+    fn new(name: OsString, log: Option<Found>, start: bool) -> Self {
+        Self { name, log, start, done: AtomicBool::new(false) }
+    }
+}
+
+/// What comes in while a look reads.
+enum Read<'a> {
+    /// `None` when nothing had to be read.
+    Log(Found, Option<Before>),
+    Early(&'a File, Box<App>),
+    /// A history file without a log.
+    Alone(OsString, Result<Box<OpenApp>>),
+}
+
+/// What one look finds out about all.
+struct Look {
+    scanned: i64,
+    /// The first error for which the storage gave no answer.
+    away: Option<Error>,
+    /// Logs with a history file for which the storage gave no answer.
+    silent: HashSet<OsString>,
+    /// History files that can be of a log with its old name.
+    left: Vec<OsString>,
 }
 
 /// What an earlier look and the conversions since then found out about a log.
@@ -360,10 +404,6 @@ impl Keeper {
     }
 
     fn look_at_logs(&self, looks: &mut Looks, scanned: i64) -> Result<()> {
-        let odd = &mut looks.odd;
-        // Spark skips hidden files too.
-        let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
-        let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
         // What fails from here on can be because this look doesn't know yet that the log is gone.
         let now = Instant::now();
         for log in self.known().logs.values_mut() {
@@ -371,27 +411,149 @@ impl Keeper {
                 (log.again, log.retry) = (None, true);
             }
         }
-        let entries: Vec<Entry> = self.logs.list()?;
         let first = self.known().scanned.is_none();
-        let old: HashMap<OsString, Old> = {
-            let known = self.known();
-            let there = known.logs.iter().filter_map(|(name, one)| {
-                let old = Old {
-                    folder: one.folder,
-                    log: one.log.clone()?,
-                    converted: one.converted.is_some(),
-                    listed: one.converted.is_some() || one.start.is_some(),
-                    unopened: one.unopened.is_some(),
-                    unread: one.unread,
-                    tries: one.unopened.unwrap_or(0) + one.missed,
-                };
-                Some((name.clone(), old))
-            });
-            there.collect()
+        let mut look = Look { scanned, away: None, silent: HashSet::new(), left: Vec::new() };
+        let old = self.old();
+        let (there, found) = self.list(&mut looks.odd, &old, first, &mut look.away)?;
+        let mut stored = HashSet::new();
+        if first {
+            stored = self.stored()?;
+            self.queue.found(found.len());
+        }
+        {
+            let mut known = self.known();
+            for (name, log) in known.logs.iter_mut().filter(|(name, _)| !there.contains(*name)) {
+                // On S3 a log is renamed by copying it, so an earlier look can have found both.
+                if log.log.take().is_some() {
+                    look.left.push(name.clone());
+                }
+                if log.unopened.take().is_some() {
+                    looks.unopened.insert(name.clone());
+                }
+            }
+            known.logs.retain(|_, log| log.log.is_some() || log.converted.is_some());
+            self.queue.keep(|name| there.contains(name));
+        }
+
+        let (mut files, mut starts, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for found in found {
+            let (is_file, start) = match old.get(&found.name) {
+                Some(old) if old.unopened => (true, !old.listed),
+                Some(old) if old.converted => {
+                    changed.push(Read::Log(found, None));
+                    continue;
+                }
+                Some(_) => (false, true),
+                None => (!first || stored.contains(&found.name), true),
+            };
+            match is_file {
+                true => files.push(File::new(found.name.clone(), Some(found), start)),
+                false => starts.push(found),
+            }
+        }
+        // Logs that were deleted when their history files were there. Those are all that is left.
+        let without = stored.into_iter().chain(looks.unopened.drain());
+        let without: HashSet<_> = without.filter(|name| !there.contains(name)).collect();
+        files.extend(without.into_iter().map(|name| File::new(name, None, false)));
+        let mut count = files.iter().filter(|file| file.log.is_some()).count() + starts.len();
+        let mut take = |reads: Vec<Read>| {
+            let mut known = self.known();
+            let mut due = Vec::new();
+            for read in reads {
+                match read {
+                    Read::Log(found, before) => {
+                        if before.is_some() {
+                            count -= 1;
+                        }
+                        due.extend(self.apply(&mut known, &found, before, &mut look));
+                    }
+                    Read::Early(file, start) => {
+                        // Its history file can have come meanwhile.
+                        if let Some(found) = &file.log
+                            && !file.done.load(Ordering::Relaxed)
+                        {
+                            let before = Some(Before::Early(start));
+                            self.apply(&mut known, found, before, &mut look);
+                        }
+                    }
+                    Read::Alone(name, opened) => {
+                        self.apply_alone(&mut known, (looks, &mut look), name, opened)
+                    }
+                }
+            }
+            if first {
+                self.queue.found(count);
+            }
+            self.queue.add(due);
+            self.show_after(&mut known, PAUSE);
         };
+        take(changed);
+        let gave_up = self.read(&files, starts, take);
+
+        // Also when the server ended before it could remove them.
+        for name in look.left {
+            let old = take_old(&mut self.known(), &name);
+            if let Some((old, new)) = old {
+                remove_old(&self.store.join(old), &new);
+            }
+        }
+        self.clean(looks);
+        let mut known = self.known();
+        for (name, log) in &mut known.logs {
+            let is_lost = log.unopened.is_some_and(|tries| tries >= LOOKS);
+            log.lost = is_lost && look.silent.contains(name) && !gave_up && !log.remade;
+        }
+        // Also those that failed before, and those of which a conversion missed the change.
+        self.queue.add(known.logs.iter().filter_map(|(name, log)| log.due(name)).collect());
+        let unopened = known.logs.values().filter(|log| log.unopened.is_some()).count();
+        drop(known);
+        let unopened = unopened + looks.unopened.len();
+        looks.lacking = if unopened > 0 { looks.lacking + 1 } else { 0 };
+        // Else only these could not be read, and that is found out again when they are converted.
+        if let Some(error) = look.away {
+            self.check()?;
+            // Once can be because the storage was away for a moment.
+            if looks.lacking == 2 {
+                (self.report)(&format!(
+                    "{unopened} history files can't be opened, and are tried again: {error:#}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What is known about the logs that are there.
+    fn old(&self) -> HashMap<OsString, Old> {
+        let known = self.known();
+        let there = known.logs.iter().filter_map(|(name, one)| {
+            let old = Old {
+                folder: one.folder,
+                log: one.log.clone()?,
+                converted: one.converted.is_some(),
+                listed: one.converted.is_some() || one.start.is_some(),
+                unopened: one.unopened.is_some(),
+                unread: one.unread,
+                tries: one.unopened.unwrap_or(0) + one.missed,
+            };
+            Some((name.clone(), old))
+        });
+        there.collect()
+    }
+
+    /// The names in the folder of the logs, and the logs that are new, changed, or lacked an answer.
+    fn list(
+        &self,
+        odd: &mut Odd,
+        old: &HashMap<OsString, Old>,
+        first: bool,
+        away: &mut Option<Error>,
+    ) -> Result<(HashSet<OsString>, Vec<Found>)> {
+        // Spark skips hidden files too.
+        let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
+        let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
+        let entries: Vec<Entry> = self.logs.list()?;
         let mut there = HashSet::new();
         let mut found = Vec::new();
-        let mut away = None;
         let mut add = |name: OsString, folder, log: Result<EventLog>| {
             there.insert(name.clone());
             match log {
@@ -454,86 +616,74 @@ impl Keeper {
             let tries = old.get(&found.name).map_or(0, |old| old.tries);
             (tries, Reverse(found.log.modified), found.name.clone())
         });
-        let mut stored = HashSet::new();
-        if first {
-            stored = self.stored()?;
-            self.queue.found(found.len());
-        }
-        // History files that can be of a log with its old name.
-        let mut left = Vec::new();
-        {
-            let mut known = self.known();
-            for (name, log) in known.logs.iter_mut().filter(|(name, _)| !there.contains(*name)) {
-                // On S3 a log is renamed by copying it, so an earlier look can have found both.
-                if log.log.take().is_some() {
-                    left.push(name.clone());
-                }
-                if log.unopened.take().is_some() {
-                    looks.unopened.insert(name.clone());
-                }
-            }
-            known.logs.retain(|_, log| log.log.is_some() || log.converted.is_some());
-            self.queue.keep(|name| there.contains(name));
-        }
-        // Logs that were deleted when their history files were there. Those are all that is left.
-        let without = stored.iter().cloned().chain(looks.unopened.drain());
-        let without: HashSet<_> = without.filter(|name| !there.contains(name)).collect();
-        let misses = Misses::default();
-        let open = |name: &OsString| misses.count(|| open_converted(&self.store.join(name)));
-        for (name, app) in at_once(without.into_iter().collect(), open) {
-            match app {
-                Ok(app) => {
-                    let converted = Some(Converted::new(app, None, &self.settings));
-                    let log = Log { converted, ..Log::default() };
-                    self.known().logs.insert(name.clone(), log);
-                    left.push(name);
-                }
-                Err(error) if self.can_be_fine(&error) => {
-                    looks.unopened.insert(name);
-                    away.get_or_insert(error);
-                }
-                // Not ours, or damaged, and nothing can be done.
-                Err(_) => {}
-            }
-        }
+        Ok((there, found))
+    }
+
+    /// Opens history files and reads the starts of logs, and gives them to `take` as they come. Each
+    /// can take half a minute. Returns whether the storage gave no answer for many history files.
+    fn read<'a>(
+        &self,
+        files: &'a [File],
+        starts: Vec<Found>,
+        mut take: impl FnMut(Vec<Read<'a>>),
+    ) -> bool {
+        let mut left = files.len() + starts.len();
         // The files can be on different storage.
-        let (files, starts) = (Misses::default(), Misses::default());
-        let mut found = found.into_iter().peekable();
-        while found.peek().is_some() {
-            let part: Vec<_> = found.by_ref().take(PART).collect();
-            let part = at_once(part, |found| match old.get(&found.name) {
-                Some(old) if old.unopened => {
-                    Some(self.before(found, Some(&files), (!old.listed).then_some(&starts)))
-                }
-                Some(old) if old.converted => None,
-                Some(_) => Some(self.before(found, None, Some(&starts))),
-                None => {
-                    let stored = !first || stored.contains(&found.name);
-                    Some(self.before(found, stored.then_some(&files), Some(&starts)))
-                }
+        let (opens, reads) = (Misses::default(), Misses::default());
+        std::thread::scope(|scope| {
+            let (send, receive) = channel();
+            start_all(scope, starts, &send, |found| {
+                let start = self.start(&found.log, &reads);
+                Some(Read::Log(found, Some(Before::Start { unopened: None, start })))
             });
-            let mut known = self.known();
-            let (mut due, gave_up) = (Vec::new(), files.gave_up());
-            for (found, before) in part {
-                if matches!(before, Some(Before::Stored(_))) {
-                    left.push(found.name.clone());
+            start_all(scope, files.iter().collect(), &send, |file: &File| {
+                let opened = opens.count(|| open_converted(&self.store.join(&file.name)));
+                let Some(found) = file.log.clone() else {
+                    return Some(Read::Alone(file.name.clone(), opened.map(Box::new)));
+                };
+                let before = match opened {
+                    Ok(app) => Before::Stored(Box::new(app)),
+                    Err(error) => {
+                        let start =
+                            if file.start { self.start(&found.log, &reads) } else { Ok(None) };
+                        // Else it is not there, or has to be made again.
+                        let unopened = Some(error).filter(|error| self.can_be_fine(error));
+                        Before::Start { unopened, start }
+                    }
+                };
+                file.done.store(true, Ordering::Relaxed);
+                Some(Read::Log(found, Some(before)))
+            });
+            let mut send = Some(send);
+            while left > 0 {
+                match receive.recv_timeout(SLOW) {
+                    Ok(one) => {
+                        let part = std::iter::once(one).chain(receive.try_iter().take(PART));
+                        let part: Vec<_> = part.collect();
+                        left -= part.iter().filter(|one| !matches!(one, Read::Early(..))).count();
+                        take(part);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let Some(send) = send.take() else { continue };
+                        let early = files.iter().filter(|file| file.start).collect();
+                        start_all(scope, early, &send, |file: &File| {
+                            if file.done.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            // Who opens the file finds out about a problem.
+                            let start = self.start(&file.log.as_ref()?.log, &reads).ok()??;
+                            Some(Read::Early(file, start))
+                        });
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-                due.extend(self.apply(&mut known, found, before, scanned, gave_up, &mut away));
             }
-            if first {
-                self.queue.found(found.len());
-            }
-            self.queue.add(due);
-            self.show_after(&mut known, PAUSE);
-        }
-        // Also when the server ended before it could remove them.
-        for name in left {
-            let old = take_old(&mut self.known(), &name);
-            if let Some((old, new)) = old {
-                remove_old(&self.store.join(old), &new);
-            }
-        }
-        // Of servers that were killed.
+        });
+        opens.gave_up()
+    }
+
+    /// Removes what killed servers left.
+    fn clean(&self, looks: &mut Looks) {
         if self.store.local().is_some() && looks.clean_at <= Instant::now() {
             looks.clean_at = Instant::now() + LEFT_OVER;
             at_once(self.stored().unwrap_or_default().into_iter().collect(), |name| {
@@ -542,24 +692,6 @@ impl Keeper {
                 }
             });
         }
-        // Also those that failed before, and those of which a conversion missed the change.
-        let known = self.known();
-        self.queue.add(known.logs.iter().filter_map(|(name, log)| log.due(name)).collect());
-        let unopened = known.logs.values().filter(|log| log.unopened.is_some()).count();
-        drop(known);
-        let unopened = unopened + looks.unopened.len();
-        looks.lacking = if unopened > 0 { looks.lacking + 1 } else { 0 };
-        // Else only these could not be read, and that is found out again when they are converted.
-        if let Some(error) = away {
-            self.check()?;
-            // Once can be because the storage was away for a moment.
-            if looks.lacking == 2 {
-                (self.report)(&format!(
-                    "{unopened} history files can't be opened, and are tried again: {error:#}"
-                ));
-            }
-        }
-        Ok(())
     }
 
     /// The names of the folders with history files.
@@ -569,23 +701,12 @@ impl Keeper {
         Ok(there.map(|entry| entry.name).collect())
     }
 
-    /// With `files`, there can be a history file. With `starts`, the start of the log is needed when
-    /// that can't be opened.
-    fn before(&self, found: &Found, files: Option<&Misses>, starts: Option<&Misses>) -> Before {
-        let opened =
-            files.map(|files| files.count(|| open_converted(&self.store.join(&found.name))));
-        let unopened = match opened {
-            Some(Ok(app)) => return Before::Stored(Box::new(app)),
-            // Else it is not there, or has to be made again.
-            Some(Err(error)) => Some(error).filter(|error| self.can_be_fine(error)),
-            None => None,
-        };
-        let start = starts.map(|starts| starts.count(|| caught(|| read_start(&found.log))));
-        let start = match start {
-            Some(Err(error)) if is_for_now(&error) => Err(error),
-            start => Ok(start.and_then(|start| start.unwrap_or_default()).map(Box::new)),
-        };
-        Before::Start { unopened, start }
+    /// What the start of a log says. The error is only for when the storage gave no answer.
+    fn start(&self, log: &EventLog, reads: &Misses) -> Result<Option<Box<App>>> {
+        match reads.count(|| caught(|| read_start(log))) {
+            Err(error) if is_for_now(&error) => Err(error),
+            start => Ok(start.unwrap_or_default().map(Box::new)),
+        }
     }
 
     /// Whether a history file can be fine that could not be opened. On a disk, a new one may help when
@@ -597,16 +718,13 @@ impl Keeper {
     fn apply(
         &self,
         known: &mut Known,
-        found: Found,
+        Found { name, folder, log }: &Found,
         before: Option<Before>,
-        scanned: i64,
-        gave_up: bool,
-        away: &mut Option<Error>,
+        look: &mut Look,
     ) -> Option<Due> {
-        let Found { name, folder, log } = found;
         let entry = known.logs.entry(name.clone()).or_default();
-        entry.folder = folder;
-        if entry.log.as_ref() != Some(&log) {
+        entry.folder = *folder;
+        if entry.log.as_ref() != Some(log) {
             entry.log = Some(log.clone());
             (entry.missed, entry.unusable) = (0, 0);
             entry.retry = true;
@@ -621,21 +739,27 @@ impl Keeper {
             Some(Before::Stored(app)) => {
                 (entry.unopened, entry.lost, entry.remade) = (None, false, false);
                 entry.unread = false;
-                let of = fits(&app.info, &log).then(|| log.clone());
+                let of = fits(&app.info, log).then(|| log.clone());
                 entry.converted = Some(Converted::new(*app, of, &self.settings));
                 if !entry.stale() {
-                    self.queue.forget(&name);
+                    self.queue.forget(name);
                 }
+                look.left.push(name.clone());
+            }
+            Some(Before::Early(found)) => {
+                // So it is not converted before that is known.
+                entry.unopened.get_or_insert(0);
+                start = Some(found);
             }
             Some(Before::Start { unopened, start: found }) => {
                 match unopened {
                     None => (entry.unopened, entry.lost, entry.remade) = (None, false, false),
                     Some(error) => {
-                        let tries = entry.unopened.unwrap_or(0) + tried(&error);
-                        entry.unopened = Some(tries);
-                        let is_lost = tries >= LOOKS && is_away(&error);
-                        entry.lost = is_lost && !gave_up && !entry.remade;
-                        away.get_or_insert(error);
+                        entry.unopened = Some(entry.unopened.unwrap_or(0) + tried(&error));
+                        if is_away(&error) {
+                            look.silent.insert(name.clone());
+                        }
+                        look.away.get_or_insert(error);
                     }
                 }
                 entry.unread = found.is_err();
@@ -643,21 +767,44 @@ impl Keeper {
                     Ok(found) => start = found,
                     Err(error) => {
                         entry.missed += tried(&error);
-                        away.get_or_insert(error);
+                        look.away.get_or_insert(error);
                     }
                 }
             }
         }
         if entry.converted.is_none() {
-            entry.set_start(start.map(|start| *start), scanned);
+            entry.set_start(start.map(|start| *start), look.scanned);
         }
         if !log.completed
             && entry.stale()
             && let Some(converted) = &mut entry.converted
         {
-            Arc::make_mut(&mut converted.info).last_updated = scanned;
+            Arc::make_mut(&mut converted.info).last_updated = look.scanned;
         }
-        entry.due(&name)
+        entry.due(name)
+    }
+
+    /// The same for a history file without a log.
+    fn apply_alone(
+        &self,
+        known: &mut Known,
+        (looks, look): (&mut Looks, &mut Look),
+        name: OsString,
+        opened: Result<Box<OpenApp>>,
+    ) {
+        match opened {
+            Ok(app) => {
+                let converted = Some(Converted::new(*app, None, &self.settings));
+                known.logs.insert(name.clone(), Log { converted, ..Log::default() });
+                look.left.push(name);
+            }
+            Err(error) if self.can_be_fine(&error) => {
+                looks.unopened.insert(name);
+                look.away.get_or_insert(error);
+            }
+            // Not ours, or damaged, and nothing can be done.
+            Err(_) => {}
+        }
     }
 
     /// Puts all together and shows it.

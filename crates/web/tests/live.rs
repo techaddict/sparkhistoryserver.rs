@@ -226,3 +226,23 @@ fn nobody_is_told_to_look_for_mistakes_while_logs_are_in_work() {
         assert_eq!(page.contains("Did you specify the correct logging directory?"), asks);
     }
 }
+
+#[test]
+fn an_application_that_is_not_found_yet_may_still_come() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), LOG).unwrap();
+    // The first look can't even list the logs.
+    fake.fail(|asked| (asked == "list /logs").then(|| std::io::ErrorKind::TimedOut.into()));
+    let (address, keeper) = serve_places(&logs, &base.join("store"), "");
+    let page = get(address, "/history/app/jobs/");
+    assert!(page.contains("503 Service") && page.contains("Application app not found, but"));
+    assert!(page.contains("setTimeout(() => location.reload(), 1000);"), "{page}");
+    let answer = get(address, "/api/v1/applications/app/jobs").to_lowercase();
+    assert!(answer.contains("503 service") && answer.contains("retry-after: 5\r\n"), "{answer}");
+    fake.fail(|_| None);
+    keeper.look().unwrap();
+    assert!(get(address, "/history/app/jobs/").contains("200 OK"));
+    assert!(get(address, "/history/other/jobs/").contains("404 Not Found"));
+}

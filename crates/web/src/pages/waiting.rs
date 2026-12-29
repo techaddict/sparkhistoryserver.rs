@@ -5,7 +5,7 @@ use crate::request::Request;
 use crate::text::text;
 use maud::{Markup, PreEscaped, html};
 use shs_api::NO_FILE;
-use shs_api::library::{Attempt, Later};
+use shs_api::library::{Attempt, Later, NOT_YET};
 use shs_api::queue::Position;
 
 /// The page asks again after this many milliseconds.
@@ -14,7 +14,6 @@ const AGAIN: u32 = 1000;
 pub fn show(request: &Request, attempt: &Attempt) -> Markup {
     let library = &request.site.library;
     let percent = |read: u64, all: u64| (read * 100).checked_div(all).unwrap_or(100);
-    let load = format!("setTimeout(() => location.reload(), {AGAIN});");
     let content = html! {
         p { a href={ (request.root) "/" } { "Back to Main page" } }
         p {
@@ -58,9 +57,30 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
                 None => {}
             }
         }
-        script nonce=(request.nonce) { (PreEscaped(load)) }
+        (load_again(request))
     };
     server_page(request, &attempt.info.name, Needs::default(), content)
+}
+
+/// For an application that isn't found while the server starts.
+pub fn not_yet(request: &Request, id: &str) -> Markup {
+    let content = html! {
+        p { a href={ (request.root) "/" } { "Back to Main page" } }
+        p {
+            "Application " (text(id)) " not found, but there may be more. " (NOT_YET)
+            " This page loads again by itself."
+        }
+        @if let Some(problem) = &request.site.library.away {
+            p { "This waits for the storage: " (text(problem)) }
+        }
+        (load_again(request))
+    };
+    server_page(request, "Not Found Yet", Needs::default(), content)
+}
+
+fn load_again(request: &Request) -> Markup {
+    let load = format!("setTimeout(() => location.reload(), {AGAIN});");
+    html! { script nonce=(request.nonce) { (PreEscaped(load)) } }
 }
 
 fn megabytes(bytes: u64) -> String {

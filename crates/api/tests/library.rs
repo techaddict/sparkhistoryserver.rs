@@ -1261,37 +1261,6 @@ fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
     assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
 }
 
-/// Another conversion would not help, and once we have the rights the file is there.
-#[test]
-fn a_history_file_that_we_may_not_read_is_only_opened_again() {
-    let (fake, base) = Fake::new();
-    let (logs, store) = (base.join("logs"), base.join("store"));
-    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
-    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
-    let converted = || {
-        let mut asked = fake.asked.lock().unwrap();
-        asked.drain(..).filter(|asked| asked == "open /logs/app").count()
-    };
-    let made = fake.dir.path().join("store/app/app.shs");
-    // It is new the first time, and there when the server starts the second time.
-    for conversions in [1, 0] {
-        let made = made.clone();
-        fake.fail(move |asked| {
-            (asked == "list /store/app" && made.exists())
-                .then(|| ErrorKind::PermissionDenied.into())
-        });
-        let server = Server::new(&logs, &store, None);
-        for _ in 0..6 {
-            let library = server.refresh();
-            assert!(library.find("app", None).is_some_and(|app| app.app.is_none()));
-        }
-        assert_eq!((converted(), server.problems().len()), (conversions, 1));
-        fake.fail(|_| None);
-        assert!(server.refresh_well().attempt("app", None).is_some());
-        assert_eq!(converted(), 0);
-    }
-}
-
 /// A large log would keep a thread busy all the time.
 #[test]
 fn a_long_conversion_that_failed_is_not_repeated_at_once() {
@@ -1362,6 +1331,114 @@ fn a_lost_history_file_is_made_again_after_a_failed_conversion() {
     fake.fail(fail(false));
     (0..5).for_each(|_| drop(server.refresh()));
     assert!(server.keeper.library().attempt("app", None).is_some());
+}
+
+/// Another conversion would not help, and once we have the rights the file is there.
+#[test]
+fn a_history_file_that_we_may_not_read_is_only_opened_again() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let converted = || {
+        let mut asked = fake.asked.lock().unwrap();
+        asked.drain(..).filter(|asked| asked == "open /logs/app").count()
+    };
+    let made = fake.dir.path().join("store/app/app.shs");
+    // It is new the first time, and there when the server starts the second time.
+    for conversions in [1, 0] {
+        let made = made.clone();
+        fake.fail(move |asked| {
+            (asked == "list /store/app" && made.exists())
+                .then(|| ErrorKind::PermissionDenied.into())
+        });
+        let server = Server::new(&logs, &store, None);
+        for _ in 0..6 {
+            let library = server.refresh();
+            assert!(library.find("app", None).is_some_and(|app| app.app.is_none()));
+        }
+        assert_eq!((converted(), server.problems().len()), (conversions, 1));
+        fake.fail(|_| None);
+        assert!(server.refresh_well().attempt("app", None).is_some());
+        assert_eq!(converted(), 0);
+    }
+}
+
+/// S3 can hold up some requests or all, each for half a minute.
+#[test]
+fn applications_are_listed_while_the_storage_holds_up_their_history_files() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    let real = fake.dir.path().join("logs");
+    fs::create_dir_all(&real).unwrap();
+    for id in 0..100 {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(real.join(id.to_string()), start + ENVIRONMENT + END).unwrap();
+    }
+    Server::new(&logs, &store, None).refresh_well();
+    // One was deleted, and another one is new.
+    fs::remove_file(real.join("0")).unwrap();
+    fs::write(real.join("new"), START.replace("\"app\"", "\"new\"").to_owned() + END).unwrap();
+    let count = |library: &Library| {
+        let opened = (0..100).filter(|id| library.attempt(&id.to_string(), None).is_some());
+        (library.len(), opened.count())
+    };
+    // Every fifth, or all.
+    for (every, opened) in [(5, 80), (1, 0)] {
+        let (end, ends) = std::sync::mpsc::channel::<()>();
+        let ends = Mutex::new(ends);
+        fake.delay(move |asked| {
+            let id = asked.strip_prefix("list /store/").and_then(|id| id.parse::<u32>().ok());
+            if id.is_some_and(|id| id % every == 0) {
+                let _ = ends.lock().unwrap().recv();
+            }
+        });
+        fake.asked.lock().unwrap().clear();
+        let keeper = Arc::new(Server::new(&logs, &store, None).keeper);
+        for asked in [true, false] {
+            let keeper = keeper.clone();
+            std::thread::spawn(move || keeper.convert_forever(asked));
+        }
+        let status = |library: &Library, path: &str| {
+            get(library, &format!("/api/v1/applications/{path}"), "").status
+        };
+        std::thread::scope(|scope| {
+            let look = scope.spawn(|| keeper.look().unwrap());
+            let start = Instant::now();
+            // All but the one without a log, and the new one is converted.
+            let ready = |library: &Library| {
+                count(library) == (100, opened) && library.attempt("new", None).is_some()
+            };
+            while !ready(&keeper.library()) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{:?}",
+                    count(&keeper.library())
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let library = keeper.library();
+            assert!(library.scanned.is_none());
+            let paths = ["5", "5/jobs", "0", "0/jobs", "0/logs", "0/1"];
+            assert_eq!(paths.map(|path| status(&library, path)), [200, 503, 503, 503, 503, 503]);
+            // Its history file is most likely fine.
+            let (_, took) = wait_for(&keeper, "5", Duration::from_secs(20));
+            assert!(took < Duration::from_secs(5));
+            drop(end);
+            look.join().unwrap();
+        });
+        let library = keeper.library();
+        assert_eq!(count(&library), (101, 100));
+        assert_eq!(
+            ["5/jobs", "0/jobs", "none"].map(|path| status(&library, path)),
+            [200, 200, 404]
+        );
+        // Only the new one was converted.
+        let asked = fake.asked.lock().unwrap();
+        let converted: Vec<_> =
+            asked.iter().filter(|asked| asked.starts_with("open /logs/")).collect();
+        assert_eq!(converted.len(), usize::from(every == 5), "{converted:?}");
+    }
 }
 
 #[test]

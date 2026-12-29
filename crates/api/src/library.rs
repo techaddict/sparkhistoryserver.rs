@@ -6,7 +6,7 @@ use crate::download::Download;
 use crate::keeper::Keeper;
 use crate::query::Query;
 use crate::queue::{Position, Queue};
-use crate::response::{Failure, Reply, Response, bad_request, json, not_found};
+use crate::response::{Failure, Reply, Response, bad_request, json, not_found, unavailable};
 use crate::settings::Settings;
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -20,6 +20,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// What someone is told who asks for an application that isn't found while the server starts.
+pub const NOT_YET: &str = "The server has not looked through all event logs yet.";
 
 #[derive(Default)]
 pub(crate) struct Application {
@@ -131,8 +134,17 @@ impl Library {
         let key = (id.to_owned(), attempt.map(str::to_owned));
         if let Some(problem) = self.problems.get(&key) {
             message += &format!(". Its event log can't be converted: {problem}");
+            return Failure(status, message);
         }
-        Failure(status, message)
+        self.unknown(Failure(status, message))
+    }
+
+    /// Until the first look is done, nobody knows whether an application is there.
+    fn unknown(&self, failure: Failure) -> Failure {
+        match self.scanned {
+            Some(_) => failure,
+            None => unavailable(self.away.as_deref().unwrap_or(NOT_YET)),
+        }
     }
 
     /// The ID of the newest attempt, and the name of the application.
@@ -181,13 +193,14 @@ impl Library {
 
     pub fn one(&self, id: &str) -> Reply {
         let app = self.apps.get(id);
-        json(&self.view(app.ok_or_else(|| not_found(format!("unknown app: {id}")))?))
+        let app = app.ok_or_else(|| self.unknown(not_found(format!("unknown app: {id}"))))?;
+        json(&self.view(app))
     }
 
     pub fn one_attempt(&self, id: &str, attempt: &str) -> Reply {
         let found = self.find(id, Some(attempt));
-        let found =
-            found.ok_or_else(|| not_found(format!("unknown app {id}, attempt {attempt}")))?;
+        let unknown = || self.unknown(not_found(format!("unknown app {id}, attempt {attempt}")));
+        let found = found.ok_or_else(unknown)?;
         json(&self.attempt_view(&found.info))
     }
 
@@ -197,7 +210,8 @@ impl Library {
         let known = self.find(id, attempt).is_some()
             || (attempt.is_none() && self.find(id, Some("1")).is_some());
         let app = self.apps.get(id).filter(|_| known);
-        let app = app.ok_or_else(|| no_such_app(id, attempt.or(Some("1"))))?;
+        let unknown = || self.unknown(no_such_app(id, attempt.or(Some("1"))));
+        let app = app.ok_or_else(unknown)?;
         let wanted = app
             .attempts
             .iter()

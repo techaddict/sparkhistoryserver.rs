@@ -115,7 +115,10 @@ impl Site {
         path: &str,
         query: &str,
     ) -> Answer {
-        let not_found = || page(404, Ok(home::not_found(request, id, rest.first().copied())));
+        let not_found = || {
+            let (status, html) = home::not_found(request, id, rest.first().copied());
+            page(status, Ok(html))
+        };
         let Some((newest, name)) = self.library.newest(id) else { return not_found() };
         // An application without attempts comes first, and then the first part is an attempt.
         let (attempt, rest) = match (self.library.find(id, None), rest) {
