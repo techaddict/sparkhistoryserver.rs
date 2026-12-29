@@ -1,6 +1,7 @@
 //! The same work for many files at once. On S3 and HDFS it is mostly waiting.
 use anyhow::{Error, Result};
 use shs_format::place::is_away;
+use std::fmt;
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -34,12 +35,26 @@ pub fn at_once<T: Send, R: Send>(items: Vec<T>, work: impl Fn(&T) -> R + Sync) -
 #[derive(Default)]
 pub struct Misses(AtomicUsize);
 
+/// For the error of a file that was not tried, so this says nothing about it.
+#[derive(Debug)]
+pub struct Untried;
+
+impl fmt::Display for Untried {
+    fn fmt(&self, out: &mut fmt::Formatter) -> fmt::Result {
+        write!(out, "the storage gave no answer for several files, so others wait")
+    }
+}
+
 impl Misses {
+    /// Whether so many had no answer that this is about the storage and not about single files.
+    pub fn gave_up(&self) -> bool {
+        self.0.load(Ordering::Relaxed) >= AT_ONCE
+    }
+
     pub fn count<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
-        if self.0.load(Ordering::Relaxed) >= AT_ONCE {
+        if self.gave_up() {
             let error = Error::from(std::io::Error::from(ErrorKind::TimedOut));
-            let why = "the storage gave no answer for several files, so others wait";
-            return Err(error.context(why));
+            return Err(error.context(Untried));
         }
         let result = work();
         if result.as_ref().is_err_and(is_away) {

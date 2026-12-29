@@ -1,7 +1,10 @@
 //! What the server shows while event logs are converted.
 mod common;
+#[path = "../../format/tests/common/mod.rs"]
+mod fake;
 
-use common::{WAITS, send, serve};
+use common::{WAITS, send, serve, serve_places};
+use fake::Fake;
 use std::fs;
 use std::net::SocketAddr;
 use std::thread;
@@ -185,6 +188,30 @@ fn a_page_says_when_a_log_can_not_be_read_for_now() {
 }
 
 /// Like Spark, which knows then that there may be some.
+/// The log is converted already, so nobody waits for that.
+#[test]
+fn a_page_says_when_a_history_file_can_not_be_opened_for_now() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), LOG).unwrap();
+    serve_places(&logs, &store, "").1.convert_all();
+    fake.fail(|asked| (asked == "list /store/app").then(|| std::io::ErrorKind::TimedOut.into()));
+    let (address, keeper) = serve_places(&logs, &store, "");
+    let reason = "The storage gives no answer for the history file of this application.";
+    let environment = "/api/v1/applications/app/environment";
+    let start = Instant::now();
+    let answer = get(address, environment);
+    assert!(answer.contains("503 Service") && answer.contains(reason), "{answer}");
+    let page = get(address, "/history/app/jobs/");
+    assert!(page.contains(reason) && !page.contains("is converted once"), "{page}");
+    assert!(page.contains("setTimeout(() => location.reload(), 1000);"));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    fake.fail(|_| None);
+    keeper.look().unwrap();
+    assert!(get(address, environment).contains("200 OK"));
+}
+
 #[test]
 fn nobody_is_told_to_look_for_mistakes_while_logs_are_in_work() {
     let logs = tempfile::tempdir().unwrap();

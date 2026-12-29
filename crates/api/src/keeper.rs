@@ -2,8 +2,8 @@
 //! `Library` with what there is.
 use crate::app::OpenApp;
 use crate::caught;
-use crate::library::{Attempt, Library};
-use crate::many::{Misses, at_once};
+use crate::library::{Attempt, Later, Library};
+use crate::many::{Misses, Untried, at_once};
 use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
@@ -43,8 +43,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// A log that keeps growing is not converted again before this many times the last conversion's time
 /// went by.
 const REST: u32 = 5;
-/// After so many looks that could not open the history file of a log, the log is converted again, as
-/// only this file may be lost.
+/// After so many tries that could not open the history file of a log, the log is converted again, as
+/// HDFS can have lost the blocks of this file. That is done once, and not while many files have no
+/// answer.
 const LOOKS: usize = 3;
 /// How often a log is converted when its new history file can't be opened. Someone can have deleted
 /// it, or an older server, which gives its temporary file no name of its own, can have replaced it.
@@ -77,6 +78,8 @@ struct Looks {
     odd: Odd,
     /// History files without a log that could not be opened because the storage gave no answer.
     unopened: HashSet<OsString>,
+    /// How many looks in a row could not open all history files.
+    lacking: usize,
     /// When to look again for what killed servers left. A new file can't be told from one that is
     /// written, and servers on other hosts can be killed too.
     clean_at: Instant,
@@ -112,8 +115,12 @@ struct Log {
     /// What its start says, until it is converted.
     start: Option<Arc<App>>,
     converted: Option<Converted>,
-    /// How many looks could not find out whether it has a history file.
-    unopened: usize,
+    /// How often its history file was tried, while the storage gives no answer whether it has one.
+    unopened: Option<usize>,
+    /// Whether that file seems to be lost, so that the log is converted again.
+    lost: bool,
+    /// Whether that was done, or the file is new. Then another one would help no more.
+    remade: bool,
     /// Whether the storage gave no answer for its start.
     unread: bool,
     /// Why this state of the log can't be converted.
@@ -167,7 +174,12 @@ impl Log {
     fn is_free(&self) -> bool {
         (self.problem.is_none() || self.retry)
             && !self.again
-            && (self.unopened == 0 || self.unopened >= LOOKS)
+            && (self.unopened.is_none() || self.lost)
+    }
+
+    fn later(&self) -> Option<Later> {
+        let what = if self.unopened.is_some() { Later::File } else { Later::Log };
+        (!self.is_free()).then_some(what)
     }
 
     /// Sets what its start says. The rest is only known after the conversion.
@@ -209,10 +221,12 @@ struct Found {
 /// What there is of a log without converting it.
 enum Before {
     Stored(Box<OpenApp>),
-    Start(Option<Box<App>>),
-    /// The storage gave no answer for the history file, or for the start of the log.
-    Unopened(Error),
-    Unread(Error),
+    /// What the start of the log says. `unopened` is why it is not known whether there is a history
+    /// file. Both errors are only for when the storage gave no answer.
+    Start {
+        unopened: Option<Error>,
+        start: Result<Option<Box<App>>>,
+    },
 }
 
 /// What an earlier look and the conversions since then found out about a log.
@@ -220,8 +234,12 @@ struct Old {
     folder: i64,
     log: Arc<EventLog>,
     converted: bool,
+    /// Whether it is listed without its history file.
+    listed: bool,
     unopened: bool,
     unread: bool,
+    /// How often the storage gave no answer for it or its history file.
+    tries: usize,
 }
 
 impl Keeper {
@@ -246,6 +264,7 @@ impl Keeper {
             written: written.map(Written::new),
             odd: HashMap::new(),
             unopened: HashSet::new(),
+            lacking: 0,
             clean_at: Instant::now(),
         };
         let library =
@@ -357,8 +376,10 @@ impl Keeper {
                     folder: one.folder,
                     log: one.log.clone()?,
                     converted: one.converted.is_some(),
-                    unopened: one.unopened > 0,
+                    listed: one.converted.is_some() || one.start.is_some(),
+                    unopened: one.unopened.is_some(),
                     unread: one.unread,
+                    tries: one.unopened.unwrap_or(0) + one.missed,
                 };
                 Some((name.clone(), old))
             });
@@ -424,8 +445,11 @@ impl Keeper {
             }
         }
         odd.retain(|name, _| there.contains(name));
-        // Spark starts with the newest log too.
-        found.sort_by_cached_key(|found| (Reverse(found.log.modified), found.name.clone()));
+        // Spark starts with the newest log too. Those without an answer must not keep us from others.
+        found.sort_by_cached_key(|found| {
+            let tries = old.get(&found.name).map_or(0, |old| old.tries);
+            (tries, Reverse(found.log.modified), found.name.clone())
+        });
         let mut stored = HashSet::new();
         if first {
             stored = self.stored()?;
@@ -436,6 +460,9 @@ impl Keeper {
             for (name, log) in known.logs.iter_mut().filter(|(name, _)| !there.contains(*name)) {
                 log.log = None;
                 odd.remove(name);
+                if log.unopened.take().is_some() {
+                    looks.unopened.insert(name.clone());
+                }
             }
             known.logs.retain(|_, log| log.log.is_some() || log.converted.is_some());
             self.queue.keep(|name| there.contains(name));
@@ -462,23 +489,29 @@ impl Keeper {
                 Err(_) => {}
             }
         }
-        let misses = Misses::default();
+        // The files can be on different storage.
+        let (files, starts) = (Misses::default(), Misses::default());
         let mut found = found.into_iter().peekable();
         while found.peek().is_some() {
             let part: Vec<_> = found.by_ref().take(PART).collect();
             let part = at_once(part, |found| match old.get(&found.name) {
-                Some(old) if old.unopened => Some(self.before(found, true, &misses)),
+                Some(old) if old.unopened => {
+                    Some(self.before(found, Some(&files), (!old.listed).then_some(&starts)))
+                }
                 Some(old) if old.converted => None,
-                Some(_) => Some(self.before(found, false, &misses)),
+                Some(_) => Some(self.before(found, None, Some(&starts))),
                 None => {
                     let stored = !first || stored.contains(&found.name);
-                    Some(self.before(found, stored, &misses))
+                    Some(self.before(found, stored.then_some(&files), Some(&starts)))
                 }
             });
             let mut known = self.known();
-            let mut due = Vec::new();
+            let (mut due, gave_up) = (Vec::new(), files.gave_up());
             for (found, before) in part {
-                due.extend(self.apply(&mut known, found, before, scanned, &mut away));
+                if matches!(before, Some(Before::Stored(_))) {
+                    left.push(found.name.clone());
+                }
+                due.extend(self.apply(&mut known, found, before, scanned, gave_up, &mut away));
             }
             if first {
                 self.queue.found(found.len());
@@ -505,9 +538,21 @@ impl Keeper {
         // Also those that failed before, and those of which a conversion missed the change.
         let known = self.known();
         self.queue.add(known.logs.iter().filter_map(|(name, log)| log.due(name)).collect());
+        let unopened = known.logs.values().filter(|log| log.unopened.is_some()).count();
         drop(known);
+        let unopened = unopened + looks.unopened.len();
+        looks.lacking = if unopened > 0 { looks.lacking + 1 } else { 0 };
         // Else only these could not be read, and that is found out again when they are converted.
-        if away.is_some() { self.check() } else { Ok(()) }
+        if let Some(error) = away {
+            self.check()?;
+            // Once can be because the storage was away for a moment.
+            if looks.lacking == 2 {
+                (self.report)(&format!(
+                    "{unopened} history files can't be opened, and are tried again: {error:#}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The names of the folders with history files.
@@ -517,20 +562,23 @@ impl Keeper {
         Ok(there.map(|entry| entry.name).collect())
     }
 
-    /// With `stored`, there can be a history file.
-    fn before(&self, found: &Found, stored: bool, misses: &Misses) -> Before {
-        if stored {
-            match misses.count(|| open_converted(&self.store.join(&found.name))) {
-                Ok(app) => return Before::Stored(Box::new(app)),
-                Err(error) if is_for_now(&error) => return Before::Unopened(error),
-                // It is not there, or has to be made again.
-                Err(_) => {}
-            }
-        }
-        match misses.count(|| caught(|| read_start(&found.log))) {
-            Err(error) if is_for_now(&error) => Before::Unread(error),
-            start => Before::Start(start.unwrap_or_default().map(Box::new)),
-        }
+    /// With `files`, there can be a history file. With `starts`, the start of the log is needed when
+    /// that can't be opened.
+    fn before(&self, found: &Found, files: Option<&Misses>, starts: Option<&Misses>) -> Before {
+        let opened =
+            files.map(|files| files.count(|| open_converted(&self.store.join(&found.name))));
+        let unopened = match opened {
+            Some(Ok(app)) => return Before::Stored(Box::new(app)),
+            // Else it is not there, or has to be made again.
+            Some(Err(error)) => Some(error).filter(is_for_now),
+            None => None,
+        };
+        let start = starts.map(|starts| starts.count(|| caught(|| read_start(&found.log))));
+        let start = match start {
+            Some(Err(error)) if is_for_now(&error) => Err(error),
+            start => Ok(start.and_then(|start| start.unwrap_or_default()).map(Box::new)),
+        };
+        Before::Start { unopened, start }
     }
 
     fn apply(
@@ -539,6 +587,7 @@ impl Keeper {
         found: Found,
         before: Option<Before>,
         scanned: i64,
+        gave_up: bool,
         away: &mut Option<Error>,
     ) -> Option<Due> {
         let Found { name, folder, log } = found;
@@ -554,27 +603,36 @@ impl Keeper {
             }
         }
         let mut start = None;
-        if !matches!(before, None | Some(Before::Unopened(_))) {
-            (entry.unopened, entry.unread) = (0, false);
-        }
         match before {
             None => {}
             Some(Before::Stored(app)) => {
+                (entry.unopened, entry.lost, entry.remade) = (None, false, false);
+                entry.unread = false;
                 let of = fits(&app.info, &log).then(|| log.clone());
                 entry.converted = Some(Converted::new(*app, of, &self.settings));
                 if !entry.stale() {
                     self.queue.forget(&name);
                 }
             }
-            Some(Before::Start(found)) => start = found,
-            Some(Before::Unopened(error)) => {
-                entry.unopened += 1;
-                away.get_or_insert(error);
-            }
-            Some(Before::Unread(error)) => {
-                entry.unread = true;
-                entry.missed += 1;
-                away.get_or_insert(error);
+            Some(Before::Start { unopened, start: found }) => {
+                match unopened {
+                    None => (entry.unopened, entry.lost, entry.remade) = (None, false, false),
+                    Some(error) => {
+                        let tries = entry.unopened.unwrap_or(0) + tried(&error);
+                        entry.unopened = Some(tries);
+                        let is_lost = tries >= LOOKS && is_away(&error);
+                        entry.lost = is_lost && !gave_up && !entry.remade;
+                        away.get_or_insert(error);
+                    }
+                }
+                entry.unread = found.is_err();
+                match found {
+                    Ok(found) => start = found,
+                    Err(error) => {
+                        entry.missed += tried(&error);
+                        away.get_or_insert(error);
+                    }
+                }
             }
         }
         if entry.converted.is_none() {
@@ -627,7 +685,7 @@ impl Keeper {
                 name,
                 file,
                 stale: one.stale(),
-                later: !one.is_free(),
+                later: one.later(),
             };
             // Until this log is converted, there can be what was made from it when it had another
             // name.
@@ -661,7 +719,7 @@ impl Keeper {
                 name: None,
                 file: None,
                 stale: false,
-                later: false,
+                later: None,
             });
         }
         (known.shown, known.took, known.show_at) = (Some(Instant::now()), start.elapsed(), None);
@@ -772,10 +830,18 @@ impl Keeper {
                 };
             }
             Err(error) => {
-                if let Some(entry) = known.logs.get_mut(name)
-                    && entry.log.as_ref() == Some(log)
-                {
-                    self.failed(entry, name, log, &error, away.is_some());
+                if let Some(entry) = known.logs.get_mut(name) {
+                    let is_made = error.is::<Unopened>();
+                    if is_made {
+                        // Then only that file is tried again.
+                        (entry.unopened, entry.problem) = (Some(1), None);
+                    }
+                    if entry.unopened.is_some() {
+                        (entry.lost, entry.remade) = (false, true);
+                    }
+                    if !is_made && entry.log.as_ref() == Some(log) {
+                        self.failed(entry, name, log, &error, away.is_some());
+                    }
                 }
             }
         }
@@ -848,8 +914,9 @@ impl Keeper {
             }
         };
         match open_converted(&dir) {
-            Err(error) if !is_for_now(&error) => Err(error.context(Unusable)),
-            app => Ok((app?, stats.stopped)),
+            Err(error) if is_for_now(&error) => Err(error.context(Unopened)),
+            Err(error) => Err(error.context(Unusable)),
+            Ok(app) => Ok((app, stats.stopped)),
         }
     }
 
@@ -870,7 +937,7 @@ impl Keeper {
 
     /// Waits until this attempt has a history file, and converts its log before the others. When the
     /// log only grew, this converts it again, and doesn't wait long. Gives up after `patience`, when
-    /// the log can't be converted, and when the storage is away.
+    /// the log can't be converted, and when the storage is away or doesn't give the history file.
     pub async fn ready(&self, id: &str, attempt: Option<&str>, patience: Duration) -> Arc<Library> {
         let start = Instant::now();
         let mut shown = self.shown.subscribe();
@@ -883,7 +950,8 @@ impl Keeper {
                 Some(_) => patience.min(PATIENCE),
                 None => patience,
             };
-            if library.away.is_some() || (found.app.is_some() && !found.stale) {
+            let is_closed = found.app.is_none() && found.later == Some(Later::File);
+            if library.away.is_some() || is_closed || (found.app.is_some() && !found.stale) {
                 return library;
             }
             if !self.ask(name) && found.app.is_some() {
@@ -971,6 +1039,21 @@ impl std::fmt::Display for Unusable {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(out, "the new history file can't be used")
     }
+}
+
+/// For the error of one that is there, while the storage gives no answer for it.
+#[derive(Debug)]
+struct Unopened;
+
+impl std::fmt::Display for Unopened {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(out, "the new history file can't be opened now")
+    }
+}
+
+/// How many tries this error is of.
+fn tried(error: &Error) -> usize {
+    usize::from(!error.is::<Untried>())
 }
 
 /// Whether the storage didn't answer, or the server had no more open files or memory. The next look

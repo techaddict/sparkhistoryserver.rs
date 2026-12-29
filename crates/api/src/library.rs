@@ -43,8 +43,16 @@ pub struct Attempt {
     pub file: Option<OsString>,
     /// Whether the log changed since then.
     pub stale: bool,
-    /// Whether the log could not be read, and the next look tries it again.
-    pub later: bool,
+    /// What the next look tries again. Until then the log is not converted.
+    pub later: Option<Later>,
+}
+
+/// What the storage did not give.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Later {
+    Log,
+    /// The history file. It may well be fine.
+    File,
 }
 
 #[derive(Default)]

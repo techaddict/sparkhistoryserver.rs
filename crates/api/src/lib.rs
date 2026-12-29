@@ -20,7 +20,7 @@ pub mod tasks;
 mod written;
 
 use anyhow::{Result, anyhow};
-use library::Library;
+use library::{Later, Library};
 use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
@@ -31,6 +31,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Spark version whose API this is: branch-4.4 at 972cdf7a.
 pub const SPARK_VERSION: &str = "4.4.0-SNAPSHOT";
+
+/// What someone is told who asks for an application whose history file can't be opened now.
+pub const NO_FILE: &str = "The storage gives no answer for the history file of this application. The \
+                           server tries it again when it looks for new logs the next time.";
 
 #[derive(Serialize)]
 struct Version {
@@ -67,10 +71,11 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
             }
             let found = library.find(id, attempt).ok_or_else(|| library.missing(id, attempt))?;
             let app = found.app.as_ref().ok_or_else(|| {
-                let reason = library.away.as_deref();
-                unavailable(
-                    reason.unwrap_or("The event log of this application is being converted."),
-                )
+                let reason = match found.later {
+                    Some(Later::File) => NO_FILE,
+                    _ => "The event log of this application is being converted.",
+                };
+                unavailable(library.away.as_deref().unwrap_or(reason))
             })?;
             app::handle(app, page, path, query)
         }

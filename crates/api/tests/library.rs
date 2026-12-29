@@ -6,7 +6,7 @@ use common::Fake;
 use serde_json::Value;
 use shs_api::get;
 use shs_api::keeper::Keeper;
-use shs_api::library::{Library, keep_apart};
+use shs_api::library::{Later, Library, keep_apart};
 use shs_api::settings::Settings;
 use shs_format::container::{BlockKind, LEFT_OVER, PART_NAME, Writer};
 use shs_format::place::Place;
@@ -1088,6 +1088,100 @@ fn history_files_that_could_not_be_opened_are_tried_again() {
     let opened =
         |fake: &Fake| fake.asked.lock().unwrap().iter().any(|asked| asked == "open /logs/7");
     assert!(opened(&fake));
+}
+
+/// As when S3 has too many requests: the folders still answer.
+#[test]
+fn logs_are_not_converted_again_while_their_history_files_give_no_answer() {
+    const LOGS: u64 = 300;
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    let real = fake.dir.path().join("logs");
+    fs::create_dir_all(&real).unwrap();
+    for id in 0..LOGS {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(real.join(id.to_string()), start + END).unwrap();
+        let file = fs::OpenOptions::new().append(true).open(real.join(id.to_string())).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(id)).unwrap();
+    }
+    Server::new(&logs, &store, None).refresh_well();
+    let ready = |library: &Library| {
+        (0..LOGS).filter(|id| library.attempt(&id.to_string(), None).is_some()).count()
+    };
+    let converted = || {
+        let mut asked = fake.asked.lock().unwrap();
+        asked.drain(..).filter(|asked| asked.starts_with("open /logs/")).count()
+    };
+    converted();
+    // All of them, or the newest 40.
+    for (first, others) in [(0, 0), (260, 260)] {
+        fake.fail(move |asked| {
+            let id = asked.strip_prefix("list /store/")?.parse::<u64>().ok()?;
+            (id >= first).then(|| no_answer(asked))
+        });
+        let server = Server::new(&logs, &store, None);
+        for look in 1..40 {
+            let library = server.refresh();
+            assert_eq!(library.len(), LOGS as usize, "look {look}");
+            if look > 1 {
+                assert_eq!(ready(&library), others, "look {look}");
+            }
+            let newest = library.find("299", None).unwrap();
+            assert!(newest.app.is_none() && newest.later == Some(Later::File));
+        }
+        assert_eq!(converted(), 0);
+        let problems = server.problems();
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("history files can't be opened"), "{problems:?}");
+        fake.fail(|_| None);
+        assert_eq!((ready(&server.refresh_well()), converted()), (LOGS as usize, 0));
+    }
+
+    // A few can be lost. Then new ones are made once, and those may give no answer either.
+    fake.fail(|asked| asked.starts_with("list /store/29").then(|| no_answer(asked)));
+    let server = Server::new(&logs, &store, None);
+    (0..12).for_each(|_| drop(server.refresh()));
+    assert_eq!((ready(&server.keeper.library()), converted()), (289, 11));
+    let (_, took) = wait_for(&server.keeper, "299", Duration::from_secs(20));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    fake.fail(|_| None);
+    server.problems();
+    assert_eq!((ready(&server.refresh_well()), converted()), (LOGS as usize, 0));
+}
+
+/// Another conversion would be work for nothing.
+#[test]
+fn a_new_history_file_without_an_answer_is_only_opened_again() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    let log = fake.dir.path().join("logs/app.inprogress");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(&log, [START, ENVIRONMENT].concat()).unwrap();
+    let is_made = |dir: &Path| dir.join("store/app.inprogress/app.shs").exists();
+    let dir = fake.dir.path().to_owned();
+    fake.fail(move |asked| {
+        (asked == "list /store/app.inprogress" && is_made(&dir)).then(|| no_answer(asked))
+    });
+    let server = Server::new(&logs, base.join("store"), None);
+    let converted = || {
+        let asked = fake.asked.lock().unwrap();
+        asked.iter().filter(|asked| *asked == "open /logs/app.inprogress").count()
+    };
+    for look in 0..8 {
+        // It grows all the time.
+        let text = fs::read_to_string(&log).unwrap() + ENVIRONMENT;
+        fs::write(&log, text).unwrap();
+        let library = server.refresh();
+        assert!(library.find("app", None).is_some_and(|app| app.app.is_none()), "look {look}");
+    }
+    assert_eq!(converted(), 1);
+    // The log can go before its file gives an answer.
+    fs::remove_file(&log).unwrap();
+    server.refresh();
+    fake.fail(|_| None);
+    server.problems();
+    assert!(server.refresh_well().attempt("app", None).is_some());
+    assert_eq!(converted(), 1);
 }
 
 /// While others are converted, or when it could not be converted yet.

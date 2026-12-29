@@ -4,7 +4,8 @@ use crate::layout::{Needs, server_page};
 use crate::request::Request;
 use crate::text::text;
 use maud::{Markup, PreEscaped, html};
-use shs_api::library::Attempt;
+use shs_api::NO_FILE;
+use shs_api::library::{Attempt, Later};
 use shs_api::queue::Position;
 
 /// The page asks again after this many milliseconds.
@@ -17,12 +18,16 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
     let content = html! {
         p { a href={ (request.root) "/" } { "Back to Main page" } }
         p {
-            "The event log of " (text(&attempt.info.id))
-            @if attempt.info.completed {
-                " is converted once, and after that its pages open at once."
+            @if attempt.later == Some(Later::File) {
+                (NO_FILE)
             } @else {
-                " is converted first. It still grows, so that happens again later when someone \
-                 opens a page."
+                "The event log of " (text(&attempt.info.id))
+                @if attempt.info.completed {
+                    " is converted once, and after that its pages open at once."
+                } @else {
+                    " is converted first. It still grows, so that happens again later when \
+                     someone opens a page."
+                }
             }
             " This page loads again by itself."
         }
@@ -43,7 +48,7 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
                 Some(Position::Waits(before)) => {
                     p { "Event logs that come before this one: " (before) }
                 }
-                None if attempt.later => {
+                None if attempt.later == Some(Later::Log) => {
                     p {
                         "The event log can't be read now. The server tries it again when it looks for \
                          new logs the next time."

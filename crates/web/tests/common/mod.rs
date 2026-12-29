@@ -3,6 +3,7 @@
 
 use shs_api::keeper::Keeper;
 use shs_api::library::Library;
+use shs_format::place::Place;
 use shs_replay::limits::Limits;
 use shs_web::server::Server;
 use shs_web::settings::Settings;
@@ -33,16 +34,15 @@ pub fn site(logs: &str, properties: &str) -> (Site, TempDir) {
 pub fn serve(logs: &str, properties: &str) -> (SocketAddr, Arc<Keeper>, TempDir) {
     let store = tempfile::tempdir().unwrap();
     let logs = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(logs);
+    let (address, keeper) = serve_places(&(&logs).into(), &store.path().into(), properties);
+    (address, keeper, store)
+}
+
+pub fn serve_places(logs: &Place, store: &Place, properties: &str) -> (SocketAddr, Arc<Keeper>) {
     let limits = Limits::from_properties(properties).unwrap();
     let report = |text: &str| eprintln!("{text}");
-    let keeper = Keeper::new(
-        (&logs).into(),
-        (&store.path()).into(),
-        None,
-        &limits,
-        Default::default(),
-        report,
-    );
+    let (logs, store) = (logs.clone(), store.clone());
+    let keeper = Keeper::new(logs, store, None, &limits, Default::default(), report);
     let keeper = Arc::new(keeper.unwrap());
     keeper.look().unwrap();
     let settings = Settings::from_properties(properties).unwrap().into();
@@ -56,7 +56,7 @@ pub fn serve(logs: &str, properties: &str) -> (SocketAddr, Arc<Keeper>, TempDir)
             shs_web::server::serve(listener, server).await
         })
     });
-    (receive.recv().unwrap(), keeper, store)
+    (receive.recv().unwrap(), keeper)
 }
 
 pub fn send(address: SocketAddr, method: &str, path: &str, headers: &str) -> Vec<u8> {
