@@ -16,7 +16,13 @@ cargo build --release
 ./target/release/shs [--properties-file <file>] serve <folder of event logs> <folder for history files> [address]
 ```
 
-`bench` times opening the converted job and sorting its largest stage. See the [speed and size results](bench/README.md). `serve` converts the logs in a folder and shows them on `127.0.0.1:18080`, unless you give another address.
+`bench` times opening the converted job and sorting its largest stage. See the [speed and size results](bench/README.md). `serve` shows the logs in a folder on `127.0.0.1:18080`, unless you give another address.
+
+`serve` answers at once and converts the logs meanwhile, two at a time, or four with S3 or HDFS. Each job is listed as soon as the start of its log is read. When you open a job that isn't converted yet, it is converted next to the others, up to 8 at once, and a page shows how far it is. A REST request waits for its job. When too many wait, the others get an error 503 and can ask again later. The server looks for new and changed logs every 10 seconds, or as often as `spark.history.fs.update.interval` says. The log of a job that still runs is converted again when someone opens the job.
+
+A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files.
+
+The "Show server log" link shows the files in `SPARK_LOG_DIR`, as Spark does. When that isn't set, it shows the last messages of the server. Everyone who can open the pages can read them.
 
 Spark shows only the newest jobs, stages, tasks and queries. We keep every row in the file and leave the same ones out. If your history server has its own limits, such as `spark.ui.retainedJobs`, put `--properties-file <file>` before the command, with the same file that you give to Spark. The title of the server, `spark.history.ui.maxApplications` and the `spark.ui.timeline` settings come from there too, and so do:
 
@@ -26,7 +32,7 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
 - `spark.ui.groupSQLSubExecutionEnabled`, which shows SQL queries below the one that started them
 - `spark.sql.streaming.ui.retainedProgressUpdates` and `spark.sql.streaming.ui.enabledCustomMetricList`, for the charts of streaming queries
 
-The limits count when a log is converted. To use new ones for old jobs, delete the folder for history files and start again.
+The limits count when a log is converted. To use new ones for old jobs, stop the server, delete the folders of those jobs in the folder for history files, and start again. Their event logs must still be there.
 
 ## S3 and HDFS
 
@@ -65,7 +71,7 @@ Put the same `spark.fasthistory.dir` in the properties file of the server, and s
 ./target/release/shs --properties-file shs.conf serve <folder of event logs> <folder for history files>
 ```
 
-If you have no event logs, give it an empty folder. `spark.fasthistory.dir` can't be the folder for the history files that the server makes from event logs. The server starts also when the folder isn't there yet, and says so. It looks for changes every 10 seconds, so it also shows jobs that still run. It must run as a user who can read the files, for example one in the group that owns them. When a job also has an event log, the server shows the plugin's file, unless that lacks something and the log is complete. New event logs are only found when the server starts.
+If you have no event logs, give it an empty folder. `spark.fasthistory.dir` can't be the folder for the history files that the server makes from event logs. The server starts also when the folder isn't there yet, and says so. It looks there as often as for event logs, so it also shows jobs that still run. It must run as a user who can read the files, for example one in the group that owns them. When a job also has an event log, the server shows the plugin's file, unless that lacks something and the log is complete.
 
 The plugin starts a small program next to the driver and passes it the events that Spark would write to an event log, with the same secrets hidden. The program applies the same rules as the converter. If it fails, the driver's log says why, and the job goes on. More settings:
 
@@ -88,11 +94,12 @@ What else to know:
 
 Spark's scripts, styles and images in `crates/web/assets` are unchanged copies from Spark `branch-4.4`. Their licenses are next to them.
 
-Three tools compare this server with a running Spark history server that reads the same logs:
+Four tools compare this server with a running Spark history server that reads the same logs:
 
 - `tools/compare_api.py` compares the REST API
 - `tools/compare_pages.py` follows every link and compares the HTML
 - `tools/compare_browser.js` opens pages in Chromium, sorts and searches the tables, opens the graphs, plans and timelines, and compares what is on the screen
+- `tools/compare_live.py` writes, renames and deletes event logs while both servers run
 
 - [Design](docs/superpowers/specs/2026-12-23-fast-spark-history-server-design.md)
 - [Plan 1: file format and speed test](docs/superpowers/plans/2026-12-24-history-file-format-and-speed-test.md)

@@ -21,8 +21,6 @@ DEPTH = 3
 start = time.time()
 # These don't start a new line or box, so a space next to them can be seen.
 INLINE = {"a", "b", "br", "i", "span", "strong", "sup"}
-# Pages of a later plan.
-LATER = re.compile(r"/logPage/")
 DURATION = re.compile(r"(?=\d)(?:(\d+) years?)? *(?:(\d+) weeks?)? *(?:(\d+) days?)? *(?:(\d+) hours?)? *(?:(\d+) minutes?)? *(?:(\d+) seconds?)?")
 SECONDS = [365 * 86400, 7 * 86400, 86400, 3600, 60, 1]
 
@@ -159,6 +157,10 @@ def compare(path):
         if error(body) != error(our_body):
             found.append(f"{error(body)}  /  {error(our_body)}")
         return found, set()
+    if headers.get("content-type", "").startswith("text/plain"):
+        first = next((at for at, pair in enumerate(zip(body, our_body)) if pair[0] != pair[1]), min(len(body), len(our_body)))
+        same = body == our_body
+        return found + ([] if same else [f"{body[max(first - 40, 0):first + 80]!r}  /  {our_body[max(first - 40, 0):first + 80]!r}"]), set()
     pages = [tokens(*page) for page in ((body, nonces[0]), (our_body, nonces[1]))]
     pages = [without_trace(page) for page in pages]
     hide_ages(pages)
@@ -232,6 +234,12 @@ def probes(path):
 def fixed(apps):
     yield from ("/", "/?showIncomplete=true", "/?showIncomplete=x", "/nope", "/history", "/history/", "/history/nope", "/history/nope/x/")
     yield from ("/json", "/json/", "/static/nope", "/static/webui.css", "/history/nope/jobs/")
+    # Both servers need the same folder in SPARK_LOG_DIR.
+    yield from ("/logPage", "/logPage/", "/logPage/json/", "/log", "/log/?logType=nope", "/logPage/?logType=%3Cb%3E%26%27")
+    for kind in ("out", "stdout", "stderr"):
+        for more in ("", "&byteLength=0", "&byteLength=1", "&byteLength=-1", "&byteLength=x", "&byteLength=5000000", "&offset=0", "&offset=-7",
+                     "&offset=7&byteLength=300", "&offset=99999999", "&offset=x", "&offset=99999999999999999999", "&offset=2990&byteLength=9000"):
+            yield from (f"/{page}/?self&logType={kind}{more}" for page in ("logPage", "log"))
     for app in apps:
         base = f"/history/{urllib.parse.quote(app['id'])}"
         yield from (base + "/", f"{base}/?a=1", f"{base}/7", f"{base}/7/jobs/")
@@ -262,7 +270,7 @@ with ProcessPoolExecutor() as pool:
         for path in waiting:
             page, _, query = path.partition("?")
             kind = re.sub(r"\d+", "0", page), *sorted({re.sub(r"\d+", "0", part.split("=")[0]) for part in query.split("&")})
-            if path in seen or LATER.search(path) or not pattern.search(path) or (only and path.startswith("/history/") and only not in path):
+            if path in seen or not pattern.search(path) or (only and path.startswith("/history/") and only not in path):
                 continue
             seen.add(path)
             kinds[kind] += 1

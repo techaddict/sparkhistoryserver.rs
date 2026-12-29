@@ -96,7 +96,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 The converter replays each log once, by the same rules as Spark’s `branch-4.4`, and writes the history files.
 
 1. **Find:** scan the configured folders for single-file and rolling logs, including compacted ones.
-2. **Queue:** convert finished logs newest first. A job that someone opens moves to the front.
+2. **Queue:** convert finished logs newest first, two at a time, or four with S3 or HDFS. A job that someone opens doesn’t wait for them, until 8 logs are converted at once.
 3. **Read:** decompress zstd, lz4, lzf or snappy as a stream, and split it into lines.
 4. **Parse:** read the JSON on several threads, and fill in fields that older Spark versions didn’t write.
 5. **Apply:** update the UI state on one thread, in log order, because Spark’s rules depend on order.
@@ -163,6 +163,11 @@ Spark’s JavaScript, CSS and images are used unchanged, with their Apache 2.0 n
 | Case | Spark | Ours |
 | --- | --- | --- |
 | Opening a job that isn’t converted yet | the browser waits | a progress page, then the job |
+| A log that isn’t converted yet | the job isn’t listed | the job is listed as soon as the start of its log is read, and until the conversion its end is the time of the log |
+| Deleting an event log | the job is gone | the job stays while its history file is there |
+| A log that got smaller, because a compacted file replaced others | the old state until the log grows again | the new state |
+| The server’s log when `SPARK_LOG_DIR` isn’t set | the files in `logs`, or an error | the last messages of the server |
+| More than 1 MB of the server’s log on one page | all that was asked for | the last 1 MB, and “Load More” gets the rest |
 | Downloading a job’s event log | a zip file | the same, or “not found” once the log is deleted |
 
 ## Match test
@@ -182,7 +187,7 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 
 **Plugin check:** run the same job on each of 4.0 to 4.4 with the event log and the plugin both on. The converted log and the plugin’s files must hold the same data.
 
-**Report:** each difference shows both values, links to both pages, and the log it came from. The reviewed list starts with the current time, one-time security codes in the HTML, and the two cases in the section above.
+**Report:** each difference shows both values, links to both pages, and the log it came from. The reviewed list starts with the current time, one-time security codes in the HTML, and the cases in the section above.
 
 ## When something goes wrong
 
@@ -192,8 +197,9 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 | Damaged history file | The checksum fails. The server names the file, and for one made from an event log it says how to convert that again. |
 | Cut-off last line in a log | It is skipped, as Spark does for unfinished logs. |
 | Unreadable log | The server’s log says why it is left out, and other jobs carry on. |
-| Server stops during a conversion | The temporary file is ignored and the conversion restarts. |
-| Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. |
+| Server stops during a conversion | The conversion restarts. The temporary file is removed when it is 10 minutes old, as another server with the same folder may still write it. After `kill -9` with history files on S3 or HDFS, temporary files stay there and in the folder `shs-*` of the system’s temporary folder. |
+| Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. Conversions wait until the storage answers. When only some history files give no answer, those jobs are still listed. |
+| Many requests wait for conversions | At most 1,000 REST requests wait, or a quarter of the files that the server may have open. Others get an error 503. |
 | Odd file in the plugin’s folder | It is named and left out. Only regular files are opened, as everyone who runs jobs can write there. |
 
 ## Build order
