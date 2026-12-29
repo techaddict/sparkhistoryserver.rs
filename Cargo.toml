@@ -38,6 +38,7 @@ protox = "0.9"
 rayon = "1"
 regex = "1"
 roxmltree = "0.21"
+rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value", "unbounded_depth"] }
 serde_stacker = "0.1"

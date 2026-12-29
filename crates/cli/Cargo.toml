@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+rustix.workspace = true
 shs-api = { path = "../api" }
 shs-format = { path = "../format" }
 shs-replay = { path = "../replay" }

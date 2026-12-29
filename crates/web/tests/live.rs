@@ -1,7 +1,7 @@
 //! What the server shows while event logs are converted.
 mod common;
 
-use common::{send, serve};
+use common::{WAITS, send, serve};
 use std::fs;
 use std::net::SocketAddr;
 use std::thread;
@@ -85,4 +85,28 @@ fn a_history_file_can_be_deleted_while_the_server_runs() {
     fs::remove_file(&file).unwrap();
     assert!(get(address, environment).contains("404"));
     assert!(get(address, "/api/v1/applications?minDate=1960-01-01").ends_with("\r\n\r\n[]"));
+}
+
+/// Else they take all connections that the server can have.
+#[test]
+fn only_some_programs_can_wait_at_once() {
+    let logs = tempfile::tempdir().unwrap();
+    fs::write(logs.path().join("app"), LOG).unwrap();
+    let (address, keeper, _store) = serve(logs.path().to_str().unwrap(), "");
+    let environment = "/api/v1/applications/app/environment";
+    let programs: Vec<_> =
+        (0..WAITS).map(|_| thread::spawn(move || get(address, environment))).collect();
+    thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    let answer = get(address, environment).to_lowercase();
+    assert!(answer.contains("503 service") && answer.contains("retry-after: 5\r\n"), "{answer}");
+    assert!(get(address, "/").contains("200 OK"));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(programs.iter().all(|program| !program.is_finished()));
+    keeper.convert_all();
+    for program in programs {
+        assert!(program.join().unwrap().contains("200 OK"));
+    }
+    // Nobody waits any more, and what is ready needs no wait.
+    assert!(get(address, environment).contains("200 OK"));
 }

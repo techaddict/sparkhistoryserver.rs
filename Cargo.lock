@@ -2325,6 +2325,7 @@ name = "shs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rustix",
  "shs-api",
  "shs-format",
  "shs-replay",

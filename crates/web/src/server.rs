@@ -23,6 +23,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::time::{Sleep, sleep};
 use tower_http::compression::CompressionLayer;
 
@@ -50,6 +51,8 @@ const SOON: Duration = Duration::from_secs(1);
 /// How often a history file is opened that was replaced while it was read. Several servers can do that
 /// for a running application.
 const TRIES: usize = 5;
+/// When a program should ask again that can't wait, in seconds.
+const LATER: &str = "5";
 /// The client gives up before.
 const FOREVER: Duration = Duration::from_secs(86_400);
 
@@ -62,6 +65,9 @@ pub struct Server {
     pub keeper: Arc<Keeper>,
     pub settings: Arc<Settings>,
     pub clock: Clock,
+    /// How many requests of programs can wait for conversions at once. Each holds a connection, and
+    /// there can only be so many.
+    pub waits: Arc<Semaphore>,
 }
 
 impl Server {
@@ -191,12 +197,20 @@ async fn answer_path(
 ) -> HttpResponse {
     let needs = server.site(server.keeper.library()).needs(&path);
     let is_api = path.starts_with("/api/");
-    let patience = if is_api { FOREVER } else { SOON };
     let request = Arc::new((visit, path, uri, headers));
     let mut tries = 1;
     loop {
         let library = match &needs {
-            Some((id, attempt)) => server.keeper.ready(id, attempt.as_deref(), patience).await,
+            Some((id, attempt)) => {
+                let wait = is_api.then(|| server.waits.try_acquire());
+                let patience = match &wait {
+                    None => SOON,
+                    Some(Ok(_)) => FOREVER,
+                    // Too many wait already, so this one only gets what is there.
+                    Some(Err(_)) => Duration::ZERO,
+                };
+                server.keeper.ready(id, attempt.as_deref(), patience).await
+            }
             None => server.keeper.library(),
         };
         let (site, request) = (server.site(library), request.clone());
@@ -305,6 +319,11 @@ fn page_response(answer: Answer, path: &str, headers: &HeaderMap) -> HttpRespons
 fn api_response(response: Response) -> HttpResponse {
     let status = StatusCode::from_u16(response.status).expect("a valid status");
     let content_type = [(header::CONTENT_TYPE, response.content_type)];
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        // The connection is needed for others.
+        let headers = [(header::RETRY_AFTER, LATER), (header::CONNECTION, "close")];
+        return (status, content_type, headers, response.body).into_response();
+    }
     let Some(download) = response.download else {
         return (status, content_type, response.body).into_response();
     };

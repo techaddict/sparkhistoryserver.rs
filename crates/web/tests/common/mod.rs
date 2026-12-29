@@ -15,6 +15,9 @@ use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 
+/// How many programs can wait for a conversion at once.
+pub const WAITS: usize = 3;
+
 /// The server for a folder of logs in this repository. The folder must live as long as the server.
 pub fn site(logs: &str, properties: &str) -> (Site, TempDir) {
     let store = tempfile::tempdir().unwrap();
@@ -43,7 +46,8 @@ pub fn serve(logs: &str, properties: &str) -> (SocketAddr, Arc<Keeper>, TempDir)
     let keeper = Arc::new(keeper.unwrap());
     keeper.look().unwrap();
     let settings = Settings::from_properties(properties).unwrap().into();
-    let server = Server { keeper: keeper.clone(), settings, clock: Clock::utc() };
+    let waits = Arc::new(tokio::sync::Semaphore::new(WAITS));
+    let server = Server { keeper: keeper.clone(), settings, clock: Clock::utc(), waits };
     let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async {

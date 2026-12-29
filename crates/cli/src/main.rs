@@ -1,4 +1,5 @@
 use anyhow::{Context, Error, Result, bail, ensure};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use shs_api::keeper::Keeper;
 use shs_api::library::keep_apart;
 use shs_api::settings::Settings as ApiSettings;
@@ -22,12 +23,15 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot::Sender;
 
 /// How often the server looks for new logs, as Spark's.
 const INTERVAL: Duration = Duration::from_secs(10);
 /// How often the server checks whether it has converted all logs, to say so.
 const READY: Duration = Duration::from_millis(100);
+/// How many requests can wait for conversions at once, if there can be enough open files.
+const MOST_WAITS: usize = 1000;
 
 const USAGE: &str = "usage:
   shs convert <event log> <output folder>
@@ -130,7 +134,10 @@ fn run_serve(
     web.log_dir = std::env::var("SPARK_LOG_DIR").ok().filter(|dir| !dir.is_empty());
     let keeper = Keeper::new(logs.clone(), store.clone(), written, limits, api, report)?;
     let keeper = Arc::new(keeper);
-    let server = Server { keeper: keeper.clone(), settings: Arc::new(web), clock: Clock::system() };
+    // The other files are for everyone else, for the conversions and for the looks.
+    let waits = Arc::new(Semaphore::new((open_files() / 4).clamp(1, MOST_WAITS)));
+    let (settings, clock) = (Arc::new(web), Clock::system());
+    let server = Server { keeper: keeper.clone(), settings, clock, waits };
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(address).await?;
         say(&format!("listening on http://{}", listener.local_addr()?));
@@ -161,6 +168,15 @@ fn run_serve(
             }
         }
     })
+}
+
+/// How many files we may have open, after raising that as far as we can. Each connection is one, and
+/// the usual limit of 1,024 is for programs that can't have more.
+fn open_files() -> usize {
+    let limit = getrlimit(Resource::Nofile);
+    let raised = Rlimit { current: limit.maximum, ..limit };
+    let limit = if setrlimit(Resource::Nofile, raised).is_ok() { raised } else { limit };
+    limit.current.map_or(usize::MAX, |files| files as usize)
 }
 
 /// Like `println`, but the server also starts when nobody reads this.
