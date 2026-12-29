@@ -1114,6 +1114,35 @@ fn a_log_that_is_not_converted_yet_is_listed_as_it_changes() {
     assert_eq!(b.info.duration, modified - 1);
 }
 
+/// Someone has to make room first.
+#[test]
+fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    let log = fake.dir.path().join("logs/app.inprogress");
+    fs::write(&log, START).unwrap();
+    fake.fail(|asked| asked.starts_with("put ").then(|| ErrorKind::StorageFull.into()));
+    let server = Server::new(&logs, &store, None);
+    server.refresh();
+    let look = || {
+        server.keeper.look().unwrap();
+        server.keeper.library()
+    };
+    let is_told =
+        |library: Arc<Library>| library.is_empty() && library.problems.contains_key("app");
+    for _ in 0..2 {
+        assert!(is_told(look()));
+        assert!(is_told(server.refresh()));
+    }
+    // Also when the log grows.
+    fs::write(&log, [START, ENVIRONMENT].concat()).unwrap();
+    assert!(is_told(look()));
+    fake.fail(|_| None);
+    let library = server.refresh();
+    assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
+}
+
 /// Two servers can have read a different part of a log that was growing.
 #[test]
 fn a_history_file_with_other_blocks_is_opened_again() {

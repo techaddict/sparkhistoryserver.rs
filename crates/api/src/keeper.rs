@@ -105,6 +105,9 @@ struct Log {
     unread: bool,
     /// Why this state of the log can't be converted.
     problem: Option<String>,
+    /// Whether it is tried again although there was a problem. That stays until the outcome is known,
+    /// so that the application doesn't come and go in the list.
+    retry: bool,
     /// Whether it failed in a way that can pass. The next look tries it again, and until then nobody
     /// else does, as many may wait for it.
     again: bool,
@@ -149,7 +152,9 @@ impl Log {
     /// Whether nothing is known against a conversion. Until its history file could be looked for, that
     /// can be work for nothing.
     fn is_free(&self) -> bool {
-        self.problem.is_none() && !self.again && (self.unopened == 0 || self.unopened >= LOOKS)
+        (self.problem.is_none() || self.retry)
+            && !self.again
+            && (self.unopened == 0 || self.unopened >= LOOKS)
     }
 
     /// Sets what its start says. The rest is only known after the conversion.
@@ -325,7 +330,7 @@ impl Keeper {
         let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
         // What fails from here on can be because this look doesn't know yet that the log is gone.
         for log in self.known().logs.values_mut().filter(|log| log.again) {
-            (log.again, log.problem) = (false, None);
+            (log.again, log.retry) = (false, true);
         }
         let entries: Vec<Entry> = self.logs.list()?;
         let first = self.known().scanned.is_none();
@@ -524,7 +529,12 @@ impl Keeper {
         entry.folder = folder;
         if entry.log.as_ref() != Some(&log) {
             entry.log = Some(log.clone());
-            (entry.problem, entry.again, entry.missed, entry.unusable) = (None, false, 0, 0);
+            (entry.again, entry.missed, entry.unusable) = (false, 0, 0);
+            entry.retry = true;
+            // Then the application may only have started to write it.
+            if entry.start.is_none() {
+                entry.problem = None;
+            }
         }
         let mut start = None;
         if !matches!(before, None | Some(Before::Unopened(_))) {
@@ -719,7 +729,7 @@ impl Keeper {
             }
             return;
         }
-        entry.problem = Some(format!("{error:#}"));
+        (entry.problem, entry.retry) = (Some(format!("{error:#}")), false);
         // The application may only have started to write it.
         let has_started = log.completed || entry.start.is_some() || entry.converted.is_some();
         let text = Some(format!("skipped {shown}: {error:#}"));
