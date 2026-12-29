@@ -202,3 +202,20 @@ fn it_deletes_logs_only_when_told_and_never_for_files_in_memory() {
         assert_eq!(std::path::Path::new(&path("logs/app")).exists(), !is_deleted);
     }
 }
+
+/// The kept file would still count, and can be all that is left of a deleted log.
+#[test]
+fn a_log_is_not_converted_into_a_folder_with_a_kept_file() {
+    let log = concat!(env!("CARGO_MANIFEST_DIR"), "/../api/tests/rules/logs/app-rules.zstd");
+    let out = tempfile::tempdir().unwrap();
+    let convert = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shs"));
+        command.args(["convert", log]).arg(out.path()).output().unwrap()
+    };
+    assert!(convert().status.success());
+    std::fs::rename(out.path().join("app.shs"), out.path().join("kept-1-1-1.shs")).unwrap();
+    let output = convert();
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success() && text.contains("kept-1-1-1.shs"), "{text}");
+    assert!(!out.path().join("app.shs").exists());
+}

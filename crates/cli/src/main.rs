@@ -7,7 +7,7 @@ use shs_api::library::{keep_apart, keep_out};
 use shs_api::settings::Settings as ApiSettings;
 use shs_api::{caught, report};
 use shs_format::columns::{METRICS, TASK_ID, metric};
-use shs_format::container::{BlockKind, FILE_NAME, Reader};
+use shs_format::container::{BlockKind, FILE_NAME, Reader, is_kept};
 use shs_format::place::{Place, is_not_found};
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
@@ -85,6 +85,15 @@ fn main() -> Result<()> {
 }
 
 fn run_convert(log: &Place, out: &Path, limits: &Limits) -> Result<()> {
+    // It would count in place of the new one, and can be all that is left of a deleted log.
+    for file in Place::from(out).list().unwrap_or_default() {
+        ensure!(
+            !is_kept(&file.name),
+            "{} has {}, of a server that deletes event logs. Give another folder",
+            out.display(),
+            file.name.display()
+        );
+    }
     let start = Instant::now();
     let stats = convert(&EventLog::find(log)?, out, limits)?;
     if let Some(stopped) = &stats.stopped {
