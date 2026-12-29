@@ -502,9 +502,14 @@ impl Reader {
     /// Returns `None` when the job has no such block.
     pub fn read(&self, kind: BlockKind, key_a: u64, key_b: u64) -> Result<Option<Vec<u8>>> {
         let Some(block) = self.blocks.get(&(kind as u32, key_a, key_b)) else { return Ok(None) };
+        self.read_block(block, &|| format!("{kind:?} block {key_a}/{key_b}")).map(Some)
+    }
+
+    fn read_block(&self, block: &BlockRef, name: &dyn Fn() -> String) -> Result<Vec<u8>> {
         ensure!(
             block.len <= MOST_PACKED,
-            "{kind:?} block {key_a}/{key_b} of {} is over {} MB",
+            "{} of {} is over {} MB",
+            name(),
             self.path(),
             MOST_PACKED >> 20
         );
@@ -518,19 +523,33 @@ impl Reader {
                 index[block.offset as usize..][..len].to_vec()
             }
             Files::Saved(dir, _) => {
-                return read_part(dir, block).map(Some).with_context(|| {
-                    format!("read {kind:?} block {key_a}/{key_b} of {}", dir.display())
-                });
+                return read_part(dir, block)
+                    .with_context(|| format!("read {} of {}", name(), dir.display()));
             }
             Files::Remote { dir, parts, .. } => read_remote(dir, parts, block)?,
         };
         ensure!(
             crc32c::crc32c(&bytes) == block.crc32c,
-            "{kind:?} block {key_a}/{key_b} of {} is damaged{}",
+            "{} of {} is damaged{}",
+            name(),
             self.path(),
             self.advice
         );
-        Ok(Some(bytes))
+        Ok(bytes)
+    }
+
+    /// The keys of all blocks of this kind.
+    pub fn keys(&self, kind: BlockKind) -> impl Iterator<Item = (u64, u64)> {
+        let of_kind = self.blocks.keys().filter(move |(other, _, _)| *other == kind as u32);
+        of_kind.map(|(_, key_a, key_b)| (*key_a, *key_b))
+    }
+
+    /// Reads every block, and fails when one is damaged.
+    pub fn check(&self) -> Result<()> {
+        for ((kind, key_a, key_b), block) in &self.blocks {
+            self.read_block(block, &|| format!("block {kind}/{key_a}/{key_b}"))?;
+        }
+        Ok(())
     }
 
     fn path(&self) -> Place {

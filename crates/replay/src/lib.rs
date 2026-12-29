@@ -3,6 +3,7 @@ mod accumulables;
 mod codecs;
 mod columns;
 pub mod convert;
+pub mod count;
 pub mod events;
 pub mod follow;
 pub mod limits;

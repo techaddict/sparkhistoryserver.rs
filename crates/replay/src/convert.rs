@@ -17,7 +17,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 const CHUNK_BYTES: usize = 4 << 20;
 /// Spark skips longer lines.
-const MAX_LINE_BYTES: usize = 256 << 20;
+pub(crate) const MAX_LINE_BYTES: usize = 256 << 20;
 /// `spark.history.fs.endEventReparseChunkSize`. Spark takes it off the size of the file on disk,
 /// also when that is compressed.
 const LIST_TAIL_BYTES: u64 = 1 << 20;
@@ -117,7 +117,8 @@ pub fn convert_counted(
                     let error = problem.error.context(format!("{file}, line {line}"));
                     match problem.kind {
                         Kind::Unexpected => {
-                            stats.stopped = Some(format!("{error:#}"));
+                            state.stopped = format!("{error:#}");
+                            stats.stopped = Some(state.stopped.clone());
                             return Ok(());
                         }
                         // An application that was killed can leave half a line.

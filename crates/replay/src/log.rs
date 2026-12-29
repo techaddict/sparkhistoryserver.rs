@@ -93,6 +93,39 @@ impl EventLog {
         }
         Ok(files.into_iter().map(|entry| (self.path.join(entry.name), entry.size)).collect())
     }
+
+    /// Whether the log is still as it was found.
+    pub fn is_unchanged(&self) -> Result<bool> {
+        let mut now = Self::find(&self.path)?;
+        // S3 has milliseconds in the list of a folder, but not for a single file.
+        if self.path.local().is_none() && now.modified == self.modified / 1000 * 1000 {
+            now.modified = self.modified;
+        }
+        Ok(now == *self)
+    }
+
+    /// Deletes all its files for good.
+    pub fn delete(&self) -> Result<()> {
+        let mut files: Vec<_> = self.all_files()?.into_iter().map(|(file, _)| file).collect();
+        let is_own = |name: &str| name.starts_with("appstatus_") || name.starts_with("events_");
+        files.retain(|file| self.folder.is_none() || is_own(&file.name()));
+        // A folder without this file is no log any more. So when we don't get to the end, nobody takes
+        // the rest for the whole log. On S3 there can be one from when it was in progress too, and that
+        // must not be left alone.
+        let order = |name: &str| (!name.starts_with("appstatus_"), !name.ends_with(IN_PROGRESS));
+        files.sort_by_key(|file| order(&file.name()));
+        for file in &files {
+            file.remove()?;
+        }
+        if self.folder.is_some() {
+            // Few files have one. S3 has no folders, and someone else may have put something there.
+            for file in &files {
+                let _ = self.path.join(format!(".{}.crc", file.name())).remove();
+            }
+            let _ = self.path.remove();
+        }
+        Ok(())
+    }
 }
 
 fn visible(mut files: Vec<Entry>) -> Vec<Entry> {
