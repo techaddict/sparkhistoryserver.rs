@@ -8,6 +8,7 @@ mod java_pattern;
 pub mod library;
 mod quantiles;
 mod query;
+pub mod queue;
 pub mod response;
 pub mod settings;
 pub mod sql;
