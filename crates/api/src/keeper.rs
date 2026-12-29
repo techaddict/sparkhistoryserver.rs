@@ -10,11 +10,12 @@ use crate::many::{Misses, Untried, at_once, start_all};
 use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
-use anyhow::{Error, Result, bail};
-use shs_format::container::{FILE_NAME, LEFT_OVER, remove_left_overs};
+use anyhow::{Error, Result, ensure};
+use shs_format::container::{FILE_NAME, LEFT_OVER, is_kept, remove_left_overs};
 use shs_format::place::{Entry, Place, is_away, is_denied, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
 use shs_replay::convert::{convert_checked, read_start};
+use shs_replay::count::Has;
 use shs_replay::limits::Limits;
 use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
@@ -32,7 +33,7 @@ use tokio::sync::watch;
 /// is gone, and that can be long after it was opened.
 const ADVICE: &str = ". Delete this file to convert the event log again, unless that log is gone";
 /// For a history file that is kept although there is another log.
-const ANYWAY: &str = ". Delete this file to convert that log anyway";
+const ANYWAY: &str = ". Move this file to another place to convert that log anyway";
 /// How much of what a look has read it takes in at once. The requests wait meanwhile.
 const PART: usize = 256;
 /// When the storage gave nothing for this long, a look lists the applications without waiting for their
@@ -140,8 +141,12 @@ struct Known {
     show_at: Option<Instant>,
     /// Whether some logs rest after `QUICK` failures.
     resting: bool,
-    /// Whether the last look could list all folders of event logs.
+    /// Whether the last look could list all folders of event logs, and whether it was reported that
+    /// nothing is deleted meanwhile.
     all_listed: bool,
+    told_unlisted: bool,
+    /// What is no log, but can be the rest of one that was not deleted to its end. By the address.
+    rests: HashMap<OsString, delete::Rest>,
 }
 
 /// An event log, or the history file that is left of one.
@@ -700,14 +705,18 @@ impl Keeper {
         }
         let mut listed = Listed::default();
         let mut told = std::mem::take(&mut looks.odd);
+        let mut rests = std::mem::take(&mut self.known().rests);
         for (path, name, error) in problems {
             let shown = name.to_string_lossy().into_owned();
             // Of one that is no log, a history file still counts, as that of a log that is gone.
             if is_away(&error) {
                 listed.there.insert(name);
             }
-            let path = OsString::from(path.to_string());
+            let place = path;
+            let path = OsString::from(place.to_string());
             let mut before = told.remove(&path);
+            let rest = rests.remove(&path).unwrap_or_else(|| delete::Rest::new(place));
+            self.known().rests.insert(path.clone(), rest);
             if !is_away(&error) {
                 before = Some(self.skip(before, &shown, &error, first));
             } else {
@@ -994,8 +1003,12 @@ impl Keeper {
             Err(error) if is_not_found(&error) => {}
             // Nothing can be done, but it can be all that is left of a job.
             Err(error) => {
-                let file = self.store.join(&name).join(FILE_NAME);
-                let is_ours = file.start(MAGIC.len()).is_ok_and(|start| start == MAGIC);
+                let dir = self.store.join(&name);
+                let is_ours = dir.list().unwrap_or_default().iter().any(|file| {
+                    let is_whole = file.name == FILE_NAME || is_kept(&file.name);
+                    let start = || dir.join(&file.name).start(MAGIC.len());
+                    is_whole && start().is_ok_and(|start| start == MAGIC)
+                });
                 if is_ours && looks.stored.told.insert(name.clone()) {
                     (self.report)(&format!("skipped {}: {error:#}", name.to_string_lossy()));
                 }
@@ -1020,7 +1033,10 @@ impl Keeper {
         // When two have the same attempt, the last one stays. Files whose log is gone come first, as
         // Spark renames a log at its end.
         logs.sort_by_key(|(name, one)| {
-            (one.log.is_some(), one.log.as_ref().map(|log| Reverse(log.modified)), *name)
+            // A killed run can have left one with the same ID as a later run.
+            let alone = one.converted.as_ref().filter(|_| one.log.is_none());
+            let alone = alone.map(|made| made.info.log_modified);
+            (one.log.is_some(), one.log.as_ref().map(|log| Reverse(log.modified)), alone, *name)
         });
         for (name, one) in logs {
             let (info, app) = match (&one.converted, &one.start) {
@@ -1178,20 +1194,18 @@ impl Keeper {
         match done {
             Ok((app, made)) => {
                 let shown = name.to_string_lossy();
-                let is_kept = matches!(made, Made::Kept(_));
+                let kept = matches!(made, Made::Kept(_)).then(|| log.clone());
                 match made {
                     Made::New(None) | Made::Kept(None) => {}
                     Made::New(Some(stopped)) => {
                         (self.report)(&format!("the rest of {shown} was not read: {stopped}"));
                     }
                     Made::Kept(Some(why)) => {
-                        (self.report)(&format!(
-                            "kept the history file of {shown}, as {why}{ANYWAY}"
-                        ));
+                        (self.report)(&format!("kept the history file of {shown}, as {why}"));
                     }
                 }
-                let kept = is_kept.then(|| log.clone());
-                let of = kept.is_none().then(|| log.clone());
+                // Another server can have put another one in its place. Then this log is converted again.
+                let of = fits(&app.info, log).then(|| log.clone());
                 let converted = Converted { took, ..Converted::new(app, of, &self.settings) };
                 let entry = known.logs.entry(name.clone()).or_default();
                 *entry = Log {
@@ -1287,8 +1301,9 @@ impl Keeper {
         }
     }
 
-    /// Returns the history file that is there afterwards. A good one is never replaced by one with less,
-    /// as it can be all that is left of a log.
+    /// Returns the history file that is there afterwards. A good one is never replaced by one with less
+    /// of the same run, as it can be all that is left of a log. For a new run with the same ID, Spark
+    /// writes over the old log, and shows the new one. So does this, unless we deleted the old log.
     fn convert_one(
         &self,
         name: &OsStr,
@@ -1301,14 +1316,13 @@ impl Keeper {
         let kept = |why: String| Made::Kept(log.is_unchanged().unwrap_or(false).then_some(why));
         // Another server can have made it since the last look, and someone can have deleted it.
         let before = match open_converted(&dir) {
-            Ok(before) if is_later(&before.info, log) => {
-                let why = format!("it is of a later log than {}", log.path);
-                return Ok((before, kept(why)));
-            }
             // From another server, which may delete the log now. Then this file is all there is, so it is
             // not replaced, not even by the same from a server with other limits.
             Ok(before) if fits(&before.info, log) => return Ok((before, Made::New(None))),
-            Ok(before) => Some(before),
+            Ok(before) => match must_stay(&before, log) {
+                Some(why) => return Ok((before, kept(why))),
+                None => Some(before),
+            },
             Err(error) => {
                 let is_lost = self.known().logs.get(name).is_some_and(|one| one.lost);
                 if self.can_be_fine(&error) && !is_lost {
@@ -1317,15 +1331,18 @@ impl Keeper {
                 None
             }
         };
-        let check = |new: &App| {
-            if before.as_ref().is_some_and(|before| lacks_end(new, &before.info)) {
-                bail!(Less);
-            }
-            // The same, when another server was faster than this one.
-            match open_converted(&dir) {
-                Ok(now) if fits(&now.info, log) => bail!(Less),
-                _ => Ok(()),
-            }
+        let check = |new: &App, has: &mut dyn FnMut() -> Result<Has>| {
+            // Another server can have been faster than this one.
+            let now = open_converted(&dir).ok();
+            let Some(now) = now.as_ref().or(before.as_ref()) else { return Ok(()) };
+            let stays = fits(&now.info, log) || must_stay(now, log).is_some();
+            ensure!(!stays, Less("is older"));
+            ensure!(!lacks_end(new, &now.info), Less("lacks the end of the application"));
+            let lacks_some = same_run(new, &now.info)
+                && has_end(&now.info)
+                && has()?.lacks_some_of(&Has::of(&now.reader)?);
+            ensure!(!lacks_some, Less("lacks jobs, stages or tasks that this file has"));
+            Ok(())
         };
         let made = match dir.local() {
             // The folder is new when the log could never be converted. This keeps one with files.
@@ -1339,20 +1356,25 @@ impl Keeper {
             }),
         };
         let stats = match made {
-            Err(error) if error.is::<Less>() => {
-                if let Some(now) = open_converted(&dir).ok().filter(|now| fits(&now.info, log)) {
+            Err(error) => {
+                let Some(Less(why)) = error.downcast_ref() else { return Err(error) };
+                let now = open_converted(&dir)?;
+                if fits(&now.info, log) {
                     return Ok((now, Made::New(None)));
                 }
-                let Some(before) = before else { return Err(error) };
-                let why = format!("{} lacks the end of the application", log.path);
-                return Ok((before, kept(why)));
+                let why =
+                    must_stay(&now, log).unwrap_or_else(|| format!("{} {why}{ANYWAY}", log.path));
+                return Ok((now, kept(why)));
             }
-            made => made?,
+            Ok(stats) => stats,
         };
         match open_converted(&dir) {
             Err(error) if self.can_be_fine(&error) => Err(error.context(Unopened { new: true })),
             Err(error) => Err(error.context(Unusable)),
-            Ok(app) => Ok((app, Made::New(stats.stopped))),
+            Ok(app) => Ok(match must_stay(&app, log).filter(|_| !fits(&app.info, log)) {
+                Some(why) => (app, kept(why)),
+                None => (app, Made::New(stats.stopped)),
+            }),
         }
     }
 
@@ -1431,22 +1453,30 @@ impl Keeper {
         if !now.and_then(|now| now.app).is_some_and(|now| Arc::ptr_eq(&now, &used)) {
             return true;
         }
-        let Some(name) = file else { return false };
-        let opened = open_converted(&self.store.join(&name));
+        let is_new = file.is_some_and(|name| self.reopen(&name, &used));
+        if is_new {
+            self.show(&mut self.known());
+        }
+        is_new
+    }
+
+    /// Takes what is there now in place of `used`. Returns false when that is the same.
+    fn reopen(&self, name: &OsStr, used: &Arc<OpenApp>) -> bool {
+        let opened = open_converted(&self.store.join(name));
         let mut known = self.known();
-        let Some(one) = known.logs.get_mut(&name) else {
-            // The log was renamed, and what was made from its new name may not be shown yet.
-            self.show(&mut known);
-            return true;
-        };
+        // The log was renamed, and what was made from its new name may not be shown yet.
+        let Some(one) = known.logs.get_mut(name) else { return true };
         // A conversion can have ended meanwhile.
-        if !one.converted.as_ref().is_some_and(|now| Arc::ptr_eq(&now.app, &used)) {
-            self.show(&mut known);
+        if !one.converted.as_ref().is_some_and(|now| Arc::ptr_eq(&now.app, used)) {
             return true;
         }
+        let is_same = |app: &OpenApp| {
+            let is_there = app.reader.path() == used.reader.path();
+            is_there && app.info == used.info && app.reader.is_same(&used.reader)
+        };
         match opened {
             // Another server can have made the same from a log that grew while it was read.
-            Ok(app) if app.info == used.info && app.reader.is_same(&used.reader) => return false,
+            Ok(app) if is_same(&app) => return false,
             Ok(app) => {
                 let of = one.log.clone().filter(|log| fits(&app.info, log));
                 one.kept = None;
@@ -1461,11 +1491,10 @@ impl Keeper {
                 one.start = start;
             }
         }
-        self.queue.add(one.due(&name).into_iter().collect());
+        self.queue.add(one.due(name).into_iter().collect());
         if one.log.is_none() && one.converted.is_none() {
-            known.logs.remove(&name);
+            known.logs.remove(name);
         }
-        self.show(&mut known);
         true
     }
 }
@@ -1496,11 +1525,11 @@ impl std::fmt::Display for Unopened {
 
 /// For the error of a log that has less than its history file.
 #[derive(Debug)]
-struct Less;
+struct Less(&'static str);
 
 impl std::fmt::Display for Less {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(out, "the log has less than its history file")
+        write!(out, "the log {}", self.0)
     }
 }
 
@@ -1596,13 +1625,32 @@ fn is_later(info: &App, log: &EventLog) -> bool {
     is_later && (info.log_completed || !log.completed)
 }
 
+/// Why no other history file may take the place of this one, whatever is in this log.
+fn must_stay(before: &OpenApp, log: &EventLog) -> Option<String> {
+    let path = &log.path;
+    if before.reader.is_kept() {
+        return Some(format!(
+            "it is all that is left of a deleted log. {path} is another one, or another state of it, so \
+             it is not converted and not deleted{ANYWAY}"
+        ));
+    }
+    is_later(&before.info, log).then(|| format!("it is of a later log than {path}{ANYWAY}"))
+}
+
 /// Whether `new` lacks the end of the application, and `before` has it. That happens with a copy of a
 /// log that is cut off, or that was made while the application ran.
 fn lacks_end(new: &App, before: &App) -> bool {
+    same_run(new, before) && has_end(before) && !has_end(new)
+}
+
+fn has_end(app: &App) -> bool {
+    (app.completed && !app.end_not_replayed) || app.unlisted_end_time.is_some()
+}
+
+/// A client can give the same ID to each of its runs, and two clusters can start one in the same second.
+fn same_run(one: &App, other: &App) -> bool {
     let run = |app: &App| (app.id.clone(), app.attempt_id.clone(), app.start_time);
-    let has_end =
-        |app: &App| (app.completed && !app.end_not_replayed) || app.unlisted_end_time.is_some();
-    run(new) == run(before) && has_end(before) && !has_end(new)
+    run(one) == run(other)
 }
 
 fn open_converted(dir: &Place) -> Result<OpenApp> {
@@ -1622,7 +1670,8 @@ fn take_old(known: &mut Known, name: &OsStr) -> Option<(OsString, Arc<OpenApp>)>
     let new = known.logs.get(&new)?.converted.as_ref()?.app.clone();
     let left = known.logs.get(&old)?;
     // Spark can leave both, and then each has its history file.
-    let is_done = |left: &OpenApp| same(left, &new) && !lacks_end(&new.info, &left.info);
+    let is_done =
+        |left: &OpenApp| same_run(&left.info, &new.info) && !lacks_end(&new.info, &left.info);
     if left.log.is_some() || !left.converted.as_ref().is_some_and(|left| is_done(&left.app)) {
         return None;
     }
@@ -1631,19 +1680,19 @@ fn take_old(known: &mut Known, name: &OsStr) -> Option<(OsString, Arc<OpenApp>)>
 }
 
 /// Removes the history file that was made before the application ended. A file that is not of the same
-/// application attempt is not ours, so it stays, and so does a folder with other files.
+/// run is not ours, so it stays. So does one with more, and a folder with other files.
 fn remove_old(dir: &Place, app: &OpenApp) {
+    let has_less = |old: &OpenApp| {
+        let (new, old) = (Has::of(&app.reader)?, Has::of(&old.reader)?);
+        Ok::<_, Error>(new.lacks_some_of(&old))
+    };
     if let Ok(old) = OpenApp::open(dir)
-        && same(&old, app)
+        && same_run(&old.info, &app.info)
+        && !(has_end(&old.info) && has_less(&old).unwrap_or(true))
         && dir.join(FILE_NAME).remove().is_ok()
     {
         let _ = dir.remove();
     }
-}
-
-/// Whether both are of the same application attempt.
-fn same(one: &OpenApp, other: &OpenApp) -> bool {
-    (&one.info.id, one.attempt()) == (&other.info.id, other.attempt())
 }
 
 #[cfg(test)]

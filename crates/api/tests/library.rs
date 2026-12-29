@@ -130,6 +130,27 @@ fn the_history_file_of_a_log_goes_when_the_log_is_renamed() {
     assert!(!store.join("app.inprogress").exists());
 }
 
+/// A client can use the same ID again.
+#[test]
+fn the_history_file_of_a_killed_run_stays_when_another_run_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app.inprogress"), START).unwrap();
+    let server = Server::new(&logs, &store, None);
+    server.refresh_well();
+    fs::remove_file(logs.join("app.inprogress")).unwrap();
+    let second = START.replace("\"Timestamp\":1", "\"Timestamp\":5");
+    fs::write(logs.join("app"), [&second, END].concat()).unwrap();
+    server.refresh_well();
+    fs::remove_file(logs.join("app")).unwrap();
+    for server in [&server, &Server::new(&logs, &store, None)] {
+        let library = server.refresh_well();
+        assert_eq!(library.find("app", None).unwrap().info.start_time, 5);
+        assert!(store.join("app.inprogress/app.shs").exists());
+    }
+}
+
 /// Spark can leave both, and then each has its history file.
 #[test]
 fn the_history_file_of_a_log_that_is_still_there_stays() {

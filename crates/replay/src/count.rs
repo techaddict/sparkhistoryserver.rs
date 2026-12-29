@@ -4,7 +4,7 @@ use crate::limits::{LINE_SETTING, MAX_LINE};
 use crate::log::{self, EventLog};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, Reader, Writer, unpack};
 use shs_format::proto::{App, Jobs, Stages};
 use shs_format::tasks::TaskBlock;
 use std::collections::HashSet;
@@ -136,6 +136,48 @@ pub fn in_log(log: &EventLog, made: &App) -> Result<Counts> {
     Ok(counts)
 }
 
+/// What a history file has, to tell whether another one of the same application lacks some of it.
+pub struct Has {
+    jobs: HashSet<i32>,
+    stages: HashSet<StageKey>,
+    tasks: u64,
+}
+
+impl Has {
+    fn new(jobs: &Jobs, stages: &Stages, tasks: u64) -> Self {
+        Self {
+            jobs: jobs.jobs.iter().map(|job| job.job_id).collect(),
+            stages: stages.stages.iter().map(|stage| (stage.stage_id, stage.attempt_id)).collect(),
+            tasks,
+        }
+    }
+
+    pub fn of(file: &Reader) -> Result<Self> {
+        let mut tasks = 0;
+        // Not by the stages, as a log can have tasks of a stage that it doesn't have.
+        for (stage, attempt) in file.keys(BlockKind::Tasks) {
+            let block = TaskBlock::read(|kind, a, b| file.read(kind, a, b), stage, attempt)?;
+            tasks += block.map_or(0, |block| block.rows() as u64);
+        }
+        let jobs = file.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
+        let stages = file.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
+        Ok(Self::new(&jobs, &stages, tasks))
+    }
+
+    /// Of a file that is all but complete.
+    pub(crate) fn written(file: &mut Writer, tasks: u64) -> Result<Self> {
+        let jobs = file.read(BlockKind::Jobs, 0, 0)?.map(|all| unpack(&all)).transpose()?;
+        let stages = file.read(BlockKind::Stages, 0, 0)?.map(|all| unpack(&all)).transpose()?;
+        Ok(Self::new(&jobs.unwrap_or_default(), &stages.unwrap_or_default(), tasks))
+    }
+
+    pub fn lacks_some_of(&self, other: &Self) -> bool {
+        !other.jobs.is_subset(&self.jobs)
+            || !other.stages.is_subset(&self.stages)
+            || self.tasks < other.tasks
+    }
+}
+
 /// Also reads every block of the file, so that a damaged one is an error. So is a file for which
 /// the log was not read to its end.
 pub fn in_file(file: &Reader) -> Result<Counts> {
@@ -146,16 +188,6 @@ pub fn in_file(file: &Reader) -> Result<Counts> {
         "an earlier version made it. Delete it, so that the log is converted again"
     );
     ensure!(app.stopped.is_empty(), "the rest of the events was not read: {}", app.stopped);
-    let jobs: Jobs = file.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
-    let stages: Stages = file.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
-    let jobs: HashSet<i32> = jobs.jobs.iter().map(|job| job.job_id).collect();
-    let stages: HashSet<StageKey> =
-        stages.stages.iter().map(|stage| (stage.stage_id, stage.attempt_id)).collect();
-    let mut tasks = 0;
-    // Not by the stages, as a log can have tasks of a stage that it doesn't have.
-    for (stage, attempt) in file.keys(BlockKind::Tasks) {
-        let block = TaskBlock::read(|kind, a, b| file.read(kind, a, b), stage, attempt)?;
-        tasks += block.map_or(0, |block| block.rows() as u64);
-    }
+    let Has { jobs, stages, tasks } = Has::of(file)?;
     Ok(Counts { applications: 1, jobs: jobs.len() as u64, stages: stages.len() as u64, tasks })
 }

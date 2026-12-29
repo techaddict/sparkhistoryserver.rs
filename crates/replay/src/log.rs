@@ -121,20 +121,28 @@ impl EventLog {
         // A folder without this file is no log any more. So when we don't get to the end, nobody takes
         // the rest for the whole log. On S3 there can be one from when it was in progress too, and that
         // must not be left alone.
+        // The last event file goes last, as its time tells of what state of the log the rest is.
+        let is_last = |file: &Place| self.files.last() == Some(file);
         let order = |name: &str| (!name.starts_with("appstatus_"), !name.ends_with(IN_PROGRESS));
-        files.sort_by_key(|file| order(&file.name()));
-        for file in &files {
-            file.remove()?;
+        files.sort_by_key(|file| (is_last(file), order(&file.name())));
+        match self.folder {
+            Some(_) => delete_files(&self.path, files),
+            None => files.iter().try_for_each(Place::remove),
         }
-        if self.folder.is_some() {
-            // Few files have one. S3 has no folders, and someone else may have put something there.
-            for file in &files {
-                let _ = self.path.join(format!(".{}.crc", file.name())).remove();
-            }
-            let _ = self.path.remove();
-        }
-        Ok(())
     }
+}
+
+/// Deletes files of a rolling log in this order, and its folder.
+pub fn delete_files(folder: &Place, files: Vec<Place>) -> Result<()> {
+    for file in &files {
+        file.remove()?;
+    }
+    // Few files have one. S3 has no folders, and someone else may have put something there.
+    for file in &files {
+        let _ = folder.join(format!(".{}.crc", file.name())).remove();
+    }
+    let _ = folder.remove();
+    Ok(())
 }
 
 fn visible(mut files: Vec<Entry>) -> Vec<Entry> {

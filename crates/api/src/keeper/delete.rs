@@ -3,24 +3,32 @@ use super::{FIRST_REST, Keeper, Log, fits};
 use crate::caught;
 use anyhow::{Context, Error, Result, bail, ensure};
 use rustix::fs::{Advice, fadvise};
-use shs_format::container::{BlockKind, FILE_NAME, Reader, remove_left_overs};
+use shs_format::container::{
+    BlockKind, FILE_NAME, KEPT_START, Reader, TEMP_END, is_kept, kept_name, kept_start,
+    remove_left_overs,
+};
 use shs_format::place::{Place, is_away, is_not_found};
 use shs_format::proto::App;
 use shs_replay::count;
-use shs_replay::log::{EventLog, IN_PROGRESS};
+use shs_replay::log::{EventLog, IN_PROGRESS, delete_files};
 use std::ffi::OsStr;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tempfile::NamedTempFile;
 
 /// A file on HDFS is complete when its servers have it in memory. This long after that it is on their
 /// disks too, so that a power cut can't take both the log and its history file.
 const SETTLED: Duration = Duration::from_mins(1);
 /// The longest time between two tries. Each can read a large log.
 const LONGEST_REST: Duration = Duration::from_hours(24);
+/// A temporary file on other storage that is so old, in milliseconds, is left from a server that was
+/// killed. Nobody needs that long to send one, and if so, they only have to send it again.
+const LEFT_OVER: i64 = 24 * 3600 * 1000;
 
 /// Why a log was not deleted.
 pub struct Stays {
@@ -30,6 +38,19 @@ pub struct Stays {
     tries: u32,
     /// `None` when only a change of the log can help.
     again: Option<Instant>,
+}
+
+/// What can be left of a rolling log.
+pub struct Rest {
+    place: Place,
+    tries: u32,
+    again: Instant,
+}
+
+impl Rest {
+    pub fn new(place: Place) -> Self {
+        Self { place, tries: 0, again: Instant::now() }
+    }
 }
 
 /// For the error of a log that can be deleted later, although it doesn't change.
@@ -73,15 +94,23 @@ impl Keeper {
     /// more before that, and so is its history file. A log that has to stay is tried again when it
     /// changes, or after a while when the reason can pass.
     pub fn delete_logs(&self, after: Duration) {
+        self.delete_rests();
         let until = crate::now().saturating_sub_unsigned(after.as_millis() as u64);
         let settled =
             if self.store.to_string().starts_with("hdfs://") { SETTLED } else { Duration::ZERO };
-        let known = self.known();
+        let mut known = self.known();
         let due = known.logs.iter().filter(|(_, one)| one.due_for_deletion(until, settled));
-        let due: Vec<_> =
-            due.filter_map(|(name, one)| Some((name.clone(), one.log.clone()?))).collect();
+        let due = due.filter_map(|(name, one)| {
+            Some((name.clone(), one.log.clone()?, one.converted.as_ref()?.app.clone()))
+        });
+        let due: Vec<_> = due.collect();
+        let is_held_up = !known.all_listed && !due.is_empty() && known.away.is_none();
+        if is_held_up && !known.told_unlisted {
+            (self.report)("no event log is deleted until all folders of event logs can be listed");
+        }
+        known.told_unlisted = !known.all_listed && (known.told_unlisted || is_held_up);
         drop(known);
-        for (name, log) in due {
+        for (name, log, app) in due {
             {
                 let known = self.known();
                 // The missing folder can have a log of the same name.
@@ -89,7 +118,11 @@ impl Keeper {
                     return;
                 }
             }
-            match caught(|| self.delete_log(&name, &log)) {
+            let done = caught(|| self.delete_log(&name, &log, &app.reader));
+            // There is a kept file now, or one that another server made of another state of the log. Then
+            // this converts the log again.
+            self.reopen(&name, &app);
+            match done {
                 Ok(()) => (self.report)(&format!(
                     "deleted {}, as its history file has all of it",
                     name.to_string_lossy()
@@ -122,7 +155,7 @@ impl Keeper {
         let (mut told, tries) = last.map_or((false, 0), |last| (last.told, last.tries));
         if !is_there {
             // Mostly it changed, or another server has deleted it. The next look finds out more.
-            if error.is::<Deleting>() && !is_not_found(error) {
+            if error.is::<Deleting>() && is_io && !is_not_found(error) {
                 (self.report)(&format!("{shown} is no log any more, but {error:#}"));
             }
         } else if !can_pass || (!told && (!is_short || tries > 0)) {
@@ -130,12 +163,13 @@ impl Keeper {
             (self.report)(&format!("{shown} is not deleted: {error:#}"));
             told = true;
         }
-        let rest = FIRST_REST.saturating_mul(1 << tries.min(20)).min(LONGEST_REST);
-        let again = can_pass.then(|| Instant::now() + rest);
+        let again = can_pass.then(|| Instant::now() + rest_after(tries));
         one.stays = Some(Stays { of: log, told, tries: tries + 1, again });
     }
 
-    fn delete_log(&self, name: &OsStr, log: &EventLog) -> Result<()> {
+    /// Before the log goes, a copy of its history file gets a name that no server writes again. So
+    /// whoever still writes `app.shs`, it can't replace the only record, and all checks are of the copy.
+    fn delete_log(&self, name: &OsStr, log: &EventLog, known: &Reader) -> Result<()> {
         ensure!(log.is_unchanged()?, "it has just changed");
         // Such as after an unpacked archive without times. Then nobody knows how old it is.
         ensure!(log.modified > 0, "nobody knows when it last changed");
@@ -143,22 +177,23 @@ impl Keeper {
         let place = self.store.join(name);
         if let Some(dir) = place.local() {
             remove_left_overs(dir);
-            keep_on_disk(&dir.join(FILE_NAME))?;
         }
         // Not the open one, as the file can have been replaced or damaged since then. And of other
         // storage we keep in memory what we read, so this gets all of it once more.
-        let temp;
-        let file = match place.local() {
-            Some(dir) => Reader::open(dir)?,
-            None => {
-                temp = self.temp()?;
-                let mut copy = File::create(temp.path().join(FILE_NAME))?;
-                std::io::copy(&mut place.join(FILE_NAME).open()?, &mut copy)?;
-                Reader::open(temp.path())?
-            }
-        };
+        let source = Reader::open(&place)?;
+        let waits = self.store.to_string().starts_with("hdfs://");
+        // Another server can have made it a moment ago. For one that we know we have waited.
+        if waits && source.is_kept() && source.path() != known.path() {
+            bail!(NotNow::short("its history file is new".into()));
+        }
+        let temp = self.temp()?;
+        let mut copy = temp_copy(place.local().unwrap_or(temp.path()))?;
+        std::io::copy(&mut source.path().open()?, &mut copy)?;
+        let file = Reader::open_file(copy.path().to_owned())?;
         let app: App = file.message(BlockKind::App, 0, 0)?.context("no application block")?;
-        ensure!(fits(&app, log), "its history file is of another state of it");
+        if !fits(&app, log) {
+            bail!(NotNow::short("its history file is of another state of it".into()));
+        }
         ensure!(app.completed && !app.end_not_replayed, "the end of the application is not known");
         let (ours, all) = (count::in_file(&file)?, count::in_log(log, &app)?);
         ensure!(ours == all, "it has {all}, and its history file has {ours}");
@@ -167,18 +202,110 @@ impl Keeper {
         self.is_alone(name, log)?;
         for entry in place.list()? {
             let other = entry.name.to_string_lossy();
-            if other.ends_with(".tmp") || other == "index.shs" || other.starts_with("part-") {
+            let is_temp = other.ends_with(TEMP_END);
+            if is_temp && place.local().is_none() && entry.modified < crate::now() - LEFT_OVER {
+                place.join(&entry.name).remove()?;
+            } else if (is_temp && !other.starts_with(KEPT_START))
+                || other == "index.shs"
+                || other.starts_with("part-")
+            {
                 bail!(NotNow::short(format!(
                     "{} is there, of someone who writes this history file or was killed",
                     place.join(&entry.name)
                 )));
             }
         }
-        if !Reader::open(&place)?.is_same(&file) {
-            bail!(NotNow::short("its history file was replaced meanwhile".into()));
+        let is_same = |now: &Reader| match now.is_same(&file) {
+            true => Ok(()),
+            false => bail!(NotNow::short("its history file was replaced meanwhile".into())),
+        };
+        let now = Reader::open(&place)?;
+        is_same(&now)?;
+        if !now.is_kept() {
+            let kept = place.join(kept_name(app.log_modified, app.log_size));
+            match kept.local() {
+                Some(path) => {
+                    copy.as_file().sync_all()?;
+                    copy.persist(path)?;
+                }
+                None => kept.put(copy.path())?,
+            }
+        }
+        if waits && !source.is_kept() {
+            bail!(NotNow::short("its history file is new".into()));
+        }
+        let now = Reader::open(&place)?;
+        is_same(&now)?;
+        if let Some(path) = now.path().local() {
+            keep_on_disk(path)?;
+        }
+        now.check()?;
+        // After ours is there. So of two servers with different logs of this name, at most one deletes.
+        let ours = kept_start(app.log_modified, app.log_size);
+        for entry in place.list()? {
+            if is_kept(&entry.name) && !entry.name.to_string_lossy().starts_with(&ours) {
+                bail!(NotNow::new(format!(
+                    "{} is all that is left of another log with this name",
+                    place.join(&entry.name)
+                )));
+            }
         }
         ensure!(log.is_unchanged()?, "it has just changed");
-        log.delete().context(Deleting)
+        log.delete().context(Deleting)?;
+        // Nobody needs it, and this may fail.
+        let _ = place.join(FILE_NAME).remove();
+        Ok(())
+    }
+
+    /// Goes on where a deletion was interrupted. What is left is no log any more, so this only looks at
+    /// what can't be read as one.
+    fn delete_rests(&self) {
+        let known = self.known();
+        let rests = known.rests.iter().filter(|(_, rest)| rest.again <= Instant::now());
+        let rests: Vec<_> = rests.map(|(path, rest)| (path.clone(), rest.place.clone())).collect();
+        drop(known);
+        for (path, place) in rests {
+            let done = caught(|| self.delete_rest(&place));
+            let mut known = self.known();
+            let Some(rest) = known.rests.get_mut(&path) else { continue };
+            match done {
+                Ok(true) => (self.report)(&format!("deleted the rest of {place}")),
+                // Another server can be at work.
+                Err(error) if rest.tries == 0 && !is_away(&error) && !is_not_found(&error) => {
+                    (self.report)(&format!("the rest of {place} is not deleted: {error:#}"));
+                }
+                _ => {}
+            }
+            rest.again = Instant::now() + rest_after(rest.tries);
+            rest.tries += 1;
+        }
+    }
+
+    /// Returns false when this is not the rest of a log that was checked. The file with the last change
+    /// goes last, so it is there and tells.
+    fn delete_rest(&self, place: &Place) -> Result<bool> {
+        let kept = match Reader::open(self.store.join(&*place.name())) {
+            Err(error) if is_not_found(&error) => return Ok(false),
+            kept => kept?,
+        };
+        if !kept.is_kept() {
+            return Ok(false);
+        }
+        let app: App = kept.message(BlockKind::App, 0, 0)?.context("no application block")?;
+        let files = place.list()?;
+        let is_event = |name: &OsStr| name.to_string_lossy().starts_with("events_");
+        let is_checksum = |name: &OsStr| name.to_string_lossy().ends_with(".crc");
+        let events: Vec<_> = files.iter().filter(|file| is_event(&file.name)).collect();
+        let is_rest = files.iter().all(|file| is_event(&file.name) || is_checksum(&file.name))
+            && events.iter().map(|file| file.modified).max() == Some(app.log_modified)
+            && events.iter().map(|file| file.size).sum::<u64>() <= app.log_size as u64;
+        if is_rest {
+            let mut events = events;
+            events.sort_by_key(|file| file.modified);
+            let events = events.into_iter().map(|file| place.join(&file.name)).collect();
+            delete_files(place, events)?;
+        }
+        Ok(is_rest)
     }
 
     /// Fails when there can be another log for the same history file. That one would be converted
@@ -222,9 +349,25 @@ impl Log {
             && !self.unlisted
             && self.unopened.is_none()
             && made.of.as_ref() == Some(log)
-            && made.at.elapsed() >= settled
+            && (!made.app.reader.is_kept() || made.at.elapsed() >= settled)
             && self.stays.as_ref().is_none_or(is_free)
     }
+}
+
+fn rest_after(tries: u32) -> Duration {
+    FIRST_REST.saturating_mul(1 << tries.min(20)).min(LONGEST_REST)
+}
+
+/// A file for a copy that is not checked yet. It goes when this is dropped, and `remove_left_overs`
+/// removes it after a kill, unless it is locked.
+fn temp_copy(dir: &Path) -> Result<NamedTempFile> {
+    let mut named = tempfile::Builder::new();
+    let copy = named.prefix(KEPT_START).suffix(TEMP_END).rand_bytes(16).tempfile_in(dir);
+    let copy = copy.with_context(|| format!("write to {}", dir.display()))?;
+    let _ = copy.as_file().try_lock();
+    // Not every disk can do it.
+    let _ = copy.as_file().set_permissions(Permissions::from_mode(0o660));
+    Ok(copy)
 }
 
 /// Waits until the file and all names in its path are on the disk. The conversion does that for what

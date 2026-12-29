@@ -531,7 +531,7 @@ fn a_damaged_file_that_is_all_that_is_left_is_told_once() {
     refresh(&keeper);
     keeper.delete_logs(DAY);
     assert_eq!(site.told().len(), 1);
-    let file = site.path("store/app/app.shs");
+    let file = fs::read_dir(site.path("store/app")).unwrap().next().unwrap().unwrap().path();
     let bytes = fs::read(&file).unwrap();
     fs::write(&file, &bytes[..bytes.len() - 1]).unwrap();
     let keeper = site.start();
@@ -539,4 +539,219 @@ fn a_damaged_file_that_is_all_that_is_left_is_told_once() {
     refresh(&keeper);
     let told = site.told();
     assert!(matches!(&told[..], [one] if one.starts_with("skipped app: ")), "{told:?}");
+}
+
+/// With so many jobs, and a time for this run of the application.
+fn log_of(start: i64, jobs: usize) -> String {
+    let full = log().replacen("\"Timestamp\":1,", &format!("\"Timestamp\":{start},"), 1);
+    let lines: Vec<_> = full.lines().collect();
+    let all = (0..jobs).flat_map(|job| {
+        lines[1..3]
+            .iter()
+            .map(move |line| line.replace("\"Job ID\":0", &format!("\"Job ID\":{job}")))
+    });
+    let start = std::iter::once(lines[0].to_owned());
+    start.chain(all).chain([lines[3].to_owned()]).map(|line| line + "\n").collect()
+}
+
+fn jobs(keeper: &Keeper) -> usize {
+    let answer = shs_api::get(&keeper.library(), "/api/v1/applications/app/jobs", "");
+    assert_eq!(answer.status, 200);
+    String::from_utf8(answer.body).unwrap().matches("\"jobId\"").count()
+}
+
+/// Such as of another cluster that started it in the same second, or of a client that uses an ID again.
+#[test]
+fn another_log_with_the_name_of_a_deleted_one_replaces_nothing_and_stays() {
+    for store in ["fake", "disk"] {
+        let site = Site::new();
+        let store =
+            if store == "disk" { (&site.path("store")).into() } else { site.base.join("store") };
+        write(&site.path("one/app"), &log_of(1, 5));
+        let keeper = site.start_with(store.clone(), &Limits::default());
+        refresh(&keeper);
+        keeper.delete_logs(DAY);
+        assert!(!site.has_log());
+        refresh(&keeper);
+        site.told();
+        let other = site.path("two/app");
+        write(&other, &log_of(900, 3));
+        for keeper in [&keeper, &site.start_with(store.clone(), &Limits::default())] {
+            for _ in 0..2 {
+                refresh(keeper);
+                keeper.delete_logs(DAY);
+                assert!(other.exists() && jobs(keeper) == 5);
+            }
+            let told = site.told();
+            assert!(
+                matches!(&told[..], [one] if one.contains("all that is left of a deleted log")),
+                "{told:?}"
+            );
+        }
+    }
+}
+
+/// Spark can compact a log after its end, and someone can have a copy that is not whole.
+#[test]
+fn a_log_with_fewer_jobs_does_not_replace_a_file_with_more_and_stays() {
+    let site = Site::new();
+    write(&site.path("one/app"), &log_of(1, 5));
+    let keeper = site.start();
+    refresh(&keeper);
+    fs::write(site.path("one/app"), log_of(1, 3)).unwrap();
+    for keeper in [&keeper, &site.start()] {
+        refresh(keeper);
+        keeper.delete_logs(Duration::ZERO);
+        assert!(site.has_log() && jobs(keeper) == 5);
+        let told = site.told();
+        assert!(matches!(&told[..], [one] if one.contains("lacks jobs")), "{told:?}");
+    }
+    // One with more is fine.
+    fs::write(site.path("one/app"), log_of(1, 6)).unwrap();
+    refresh(&keeper);
+    keeper.delete_logs(Duration::ZERO);
+    assert!(!site.has_log() && jobs(&keeper) == 6);
+}
+
+/// It can be paused for any time before it sends its file, and the storage can take long.
+#[test]
+fn a_file_that_a_slow_server_writes_after_the_log_is_gone_hides_no_job() {
+    let site = Site::new();
+    let slow = site.start();
+    slow.look().unwrap();
+    let (dir, late) = (site.path(""), Arc::new(Mutex::new(false)));
+    let is_late = late.clone();
+    site.fake.before(move |_, asked| {
+        let is_it = asked == "put /store/app/app.shs";
+        if is_it {
+            write(&dir.join("one/app"), &log_of(1, 5));
+            let logs = Folders::one((&dir.join("one")).into()).unwrap();
+            let store = (&dir.join("store")).into();
+            let limits = Limits::default();
+            let fast = Keeper::new(logs, store, None, &limits, Default::default(), |_| {}).unwrap();
+            refresh(&fast);
+            fast.delete_logs(DAY);
+            *is_late.lock().unwrap() = !dir.join("one/app").exists();
+        }
+        is_it
+    });
+    slow.convert_all();
+    assert!(*late.lock().unwrap());
+    assert!(site.path("store/app/app.shs").exists());
+    for keeper in [&slow, &site.start()] {
+        refresh(keeper);
+        assert_eq!(jobs(keeper), 5);
+    }
+}
+
+#[test]
+fn a_log_is_converted_again_when_another_server_put_an_older_state_in_place() {
+    let site = Site::new();
+    let keeper = site.start();
+    refresh(&keeper);
+    let (file, older) = (site.path("store/app/app.shs"), site.path("older"));
+    fs::copy(&file, &older).unwrap();
+    fs::write(site.path("one/app"), log_of(1, 5)).unwrap();
+    refresh(&keeper);
+    fs::copy(&older, &file).unwrap();
+    keeper.delete_logs(Duration::ZERO);
+    assert!(site.has_log());
+    refresh(&keeper);
+    keeper.delete_logs(Duration::ZERO);
+    assert!(!site.has_log() && jobs(&keeper) == 5);
+}
+
+#[test]
+fn what_a_killed_server_left_long_ago_keeps_no_log() {
+    let set_time = |path: &Path, time| {
+        fs::File::options().append(true).open(path).unwrap().set_modified(time).unwrap();
+    };
+    let hour = Duration::from_secs(3600);
+    let (now, name) = (SystemTime::now(), "app.shs.0123456789abcdef.tmp");
+    // The clock of a disk can be wrong.
+    for (is_on_disk, time) in [(false, now - 2 * DAY), (true, now + hour), (true, now - hour)] {
+        let site = Site::new();
+        let store =
+            if is_on_disk { Place::from(&site.path("store")) } else { site.base.join("store") };
+        let keeper = site.start_with(store, &Limits::default());
+        refresh(&keeper);
+        let left = site.path("store/app").join(name);
+        fs::write(&left, "half").unwrap();
+        set_time(&left, time);
+        keeper.delete_logs(DAY);
+        assert!(!site.has_log() && !left.exists());
+    }
+}
+
+#[test]
+fn the_rest_of_a_log_is_deleted_later_and_no_other_one() {
+    let site = Site::new();
+    fs::remove_file(site.path("one/app")).unwrap();
+    let folder = site.path("one/eventlog_v2_app");
+    fs::create_dir(&folder).unwrap();
+    let text = log();
+    let (first, second) = text.split_at(text.find("{\"Event\":\"SparkListenerJobEnd").unwrap());
+    write(&folder.join("appstatus_app"), "");
+    write(&folder.join("events_1_app"), first);
+    write(&folder.join("events_2_app"), second);
+    let time = SystemTime::now() - DAY;
+    let last = fs::File::options().append(true).open(folder.join("events_2_app")).unwrap();
+    last.set_modified(time).unwrap();
+    let keeper = site.start();
+    refresh(&keeper);
+    site.fail("remove /one/eventlog_v2_app/events_2", ErrorKind::PermissionDenied);
+    keeper.delete_logs(Duration::ZERO);
+    assert!(folder.join("events_2_app").exists() && !folder.join("events_1_app").exists());
+    site.fail("", ErrorKind::Other);
+    // It could be the start of a new log.
+    write(&folder.join("events_2_app"), second);
+    let keeper = site.start();
+    refresh(&keeper);
+    keeper.delete_logs(Duration::ZERO);
+    assert!(folder.join("events_2_app").exists());
+    let last = fs::File::options().append(true).open(folder.join("events_2_app")).unwrap();
+    last.set_modified(time).unwrap();
+    let keeper = site.start();
+    refresh(&keeper);
+    keeper.delete_logs(Duration::ZERO);
+    assert!(!folder.exists() && has_job(&keeper));
+}
+
+#[test]
+fn it_is_told_once_that_a_missing_folder_keeps_all_logs() {
+    let site = Site::new();
+    fs::remove_dir(site.path("two")).unwrap();
+    let keeper = site.start();
+    refresh(&keeper);
+    for _ in 0..2 {
+        keeper.look().unwrap();
+        keeper.delete_logs(DAY);
+    }
+    let told = site.told();
+    let count =
+        told.iter().filter(|text| text.starts_with("no event log is deleted until")).count();
+    assert!(count == 1 && site.has_log(), "{told:?}");
+}
+
+/// On other storage, names that are no text can become the same.
+#[test]
+fn of_two_logs_with_the_same_name_there_one_stays() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let site = Site::new();
+    let logs = tempfile::tempdir().unwrap();
+    let store = site.base.join("store");
+    let start = || {
+        let (folders, limits) = (Folders::one(logs.path().into()).unwrap(), Limits::default());
+        Keeper::new(folders, store.clone(), None, &limits, Default::default(), |_| {}).unwrap()
+    };
+    let path = |name: &[u8]| logs.path().join(OsStr::from_bytes(name));
+    write(&path(b"a\xff"), &log_of(1, 5));
+    write(&path(b"a\xfe"), &log_of(900, 3).replace("\"App ID\":\"app\"", "\"App ID\":\"other\""));
+    for _ in 0..3 {
+        let keeper = start();
+        refresh(&keeper);
+        keeper.delete_logs(DAY);
+    }
+    assert_eq!(fs::read_dir(&logs).unwrap().count(), 1);
 }

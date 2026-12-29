@@ -21,7 +21,7 @@ use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
@@ -43,7 +43,13 @@ pub const INDEX_TEMP_NAME: &str = "index.shs.tmp";
 /// `app.shs` while a server makes it from an event log, with a number between these. Several servers
 /// can do that in the same folder at the same time.
 const OWN_START: &str = "app.shs.";
-const OWN_END: &str = ".tmp";
+pub const TEMP_END: &str = ".tmp";
+/// A checked copy of `app.shs`, made before its event log is deleted. It counts in place of `app.shs`.
+/// Each has a name of its own that no writer uses again. So a server that still writes `app.shs`, however
+/// slow it is, can't replace the only record of a job. That needs no lock and nothing that only some
+/// storage has.
+pub const KEPT_START: &str = "kept-";
+const KEPT_END: &str = ".shs";
 /// A temporary file that did not change for so long, and that nobody has locked, is left from a writer
 /// that was killed. The lock alone doesn't tell, as on some network disks another host doesn't see it.
 pub const LEFT_OVER: Duration = Duration::from_mins(10);
@@ -189,7 +195,7 @@ impl Writer {
                 Err(error) if is_race(&error) && tries < 100 => continue,
                 made => made.with_context(|| format!("create {}", dir.display()))?,
             }
-            let name = format!("{OWN_START}{:016x}{OWN_END}", RandomState::new().hash_one(0));
+            let name = format!("{OWN_START}{:016x}{TEMP_END}", RandomState::new().hash_one(0));
             let path = dir.join(&name);
             let file = match options().create_new(true).open(&path) {
                 Ok(file) => file,
@@ -366,6 +372,21 @@ fn options() -> std::fs::OpenOptions {
     options
 }
 
+/// The start of the names of all kept files of this state of an event log. The one of the latest state
+/// comes last by its name.
+pub fn kept_start(modified: i64, size: i64) -> String {
+    format!("{KEPT_START}{modified:016}-{size:016}-")
+}
+
+/// A name for a new one.
+pub fn kept_name(modified: i64, size: i64) -> String {
+    format!("{}{:016x}{KEPT_END}", kept_start(modified, size), RandomState::new().hash_one(0))
+}
+
+pub fn is_kept(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| name.starts_with(KEPT_START) && name.ends_with(KEPT_END))
+}
+
 /// Removes what is left in a folder of killed writers, but nothing that a reader needs or that a
 /// living writer uses, also one of another server. Then removes the folder if it is empty.
 pub fn remove_left_overs(dir: &Path) {
@@ -375,7 +396,8 @@ pub fn remove_left_overs(dir: &Path) {
     for file in files.flatten() {
         let (name, path) = (file.file_name(), file.path());
         let is_own = name.to_str().is_some_and(|name| {
-            let number = name.strip_prefix(OWN_START).and_then(|name| name.strip_suffix(OWN_END));
+            let number = name.strip_prefix(OWN_START).or_else(|| name.strip_prefix(KEPT_START));
+            let number = number.and_then(|name| name.strip_suffix(TEMP_END));
             number.is_some_and(|number| number.len() == 16)
         });
         // Older servers use `app.shs.tmp` without a lock. With an index, it is what was saved.
@@ -385,7 +407,9 @@ pub fn remove_left_overs(dir: &Path) {
         }
         let Ok(file) = open_to_lock(&path) else { continue };
         let modified = file.metadata().and_then(|meta| meta.modified());
-        let is_old = modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LEFT_OVER));
+        // A time in the future can be because the clocks differ, but not by this much.
+        let age = |time: SystemTime| time.elapsed().unwrap_or_else(|ahead| ahead.duration());
+        let is_old = modified.is_ok_and(|time| age(time) > LEFT_OVER);
         let is_left = is_old && !matches!(file.try_lock(), Err(TryLockError::WouldBlock));
         removed |= is_left && std::fs::remove_file(&path).is_ok();
     }
@@ -426,7 +450,7 @@ struct Part {
 }
 
 impl Reader {
-    /// Opens `app.shs`, or what was saved while the application ran.
+    /// Opens the kept file or `app.shs`, or what was saved while the application ran.
     pub fn open(dir: impl Into<Place>) -> Result<Self> {
         let place = dir.into();
         let open_once = || match place.local() {
@@ -445,7 +469,9 @@ impl Reader {
     }
 
     fn open_once(dir: &Path) -> Result<Self> {
-        match Self::open_done(dir.join(FILE_NAME)) {
+        let names = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let kept = names.map(|file| file.file_name()).filter(|name| is_kept(name)).max();
+        match Self::open_file(dir.join(kept.as_deref().unwrap_or(OsStr::new(FILE_NAME)))) {
             Err(error) if is_not_found(&error) => match Self::open_saved(dir) {
                 Err(other) if is_not_found(&other) => Err(error),
                 found => found,
@@ -454,7 +480,8 @@ impl Reader {
         }
     }
 
-    fn open_done(path: PathBuf) -> Result<Self> {
+    /// Opens a whole file on a disk, whatever its name is.
+    pub fn open_file(path: PathBuf) -> Result<Self> {
         let file = open_file(&path).with_context(|| format!("open {}", path.display()))?;
         let sizes = [file.metadata()?.len()];
         let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
@@ -477,7 +504,7 @@ impl Reader {
         let mut parts = parts(dir)?;
         let (blocks, mut index);
         if let Some(done) = done(&parts) {
-            let path = dir.join(FILE_NAME);
+            let path = dir.join(&done.name);
             index = Vec::new();
             blocks = read_index(&path, &[done.size], |at, len| path.read(done, at, len))?;
         } else {
@@ -552,11 +579,19 @@ impl Reader {
         Ok(())
     }
 
-    fn path(&self) -> Place {
+    /// Whether its event log was deleted, or may be at any time.
+    pub fn is_kept(&self) -> bool {
+        is_kept(OsStr::new(&*self.path().name()))
+    }
+
+    pub fn path(&self) -> Place {
         match &self.files {
             Files::Done(path) => path.into(),
             Files::Saved(dir, _) => (&dir.join(INDEX_NAME)).into(),
-            Files::Remote { dir, index, .. } if index.is_empty() => dir.join(FILE_NAME),
+            Files::Remote { dir, parts, index } if index.is_empty() => {
+                let parts = parts.read().unwrap_or_else(PoisonError::into_inner);
+                dir.join(done(&parts).map_or(OsStr::new(FILE_NAME), |entry| &entry.name))
+            }
             Files::Remote { dir, .. } => dir.join(INDEX_NAME),
         }
     }
@@ -667,10 +702,11 @@ fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
     bail!("the file is gone or damaged, or was written again")
 }
 
-/// The files that have what the writer has in `app.shs.tmp` or `app.shs`, in their order.
+/// The kept file, or those that have what the writer has in `app.shs.tmp` or `app.shs`, in their order.
 fn parts(dir: &Place) -> Result<Vec<Part>> {
     let found = dir.list()?;
-    if let Some(entry) = found.iter().find(|entry| entry.name == FILE_NAME) {
+    let kept = found.iter().filter(|entry| is_kept(&entry.name)).max_by_key(|entry| &entry.name);
+    if let Some(entry) = kept.or_else(|| found.iter().find(|entry| entry.name == FILE_NAME)) {
         return Ok(vec![Part { start: 0, entry: entry.clone() }]);
     }
     let start = |name: &OsStr| {
@@ -682,9 +718,10 @@ fn parts(dir: &Place) -> Result<Vec<Part>> {
     Ok(parts)
 }
 
-/// `app.shs`, if there is one.
+/// The kept file or `app.shs`, if there is one.
 fn done(parts: &[Part]) -> Option<&Entry> {
-    parts.first().map(|part| &part.entry).filter(|entry| entry.name == FILE_NAME)
+    let is_whole = |entry: &&Entry| entry.name == FILE_NAME || is_kept(&entry.name);
+    parts.first().map(|part| &part.entry).filter(is_whole)
 }
 
 /// Up to where there is no gap between the parts.

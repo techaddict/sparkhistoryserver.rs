@@ -1,4 +1,5 @@
 //! Reads a log once: chunks are parsed in parallel, then applied in log order.
+use crate::count::Has;
 use crate::events::{AppEnd, Event, parse};
 use crate::limits::Limits;
 use crate::log::{self, EventLog};
@@ -54,17 +55,17 @@ pub fn convert_counted(
     limits: &Limits,
     read: &Arc<AtomicU64>,
 ) -> Result<Stats> {
-    convert_checked(log, out_dir, limits, read, |_| Ok(()))
+    convert_checked(log, out_dir, limits, read, |_, _| Ok(()))
 }
 
-/// The same, but writes no file when `check` fails. That gets the application as it is after all
-/// events.
+/// The same, but leaves no file when `check` fails. That gets the application, and a way to find out
+/// what else the file has, which takes a while for a large one.
 pub fn convert_checked(
     log: &EventLog,
     out_dir: &Path,
     limits: &Limits,
     read: &Arc<AtomicU64>,
-    check: impl Fn(&App) -> Result<()>,
+    check: impl Fn(&App, &mut dyn FnMut() -> Result<Has>) -> Result<()>,
 ) -> Result<Stats> {
     let mut writer = Writer::create_own(out_dir)?;
     let mut state = State::new(log, limits.clone());
@@ -150,11 +151,16 @@ pub fn convert_checked(
     {
         state.listed_end(end);
     }
-    state.app().map_or(Ok(()), check)?;
-    stats.tasks = state.finish(writer).map_err(|error| match &stats.stopped {
+    let app = state.app().cloned();
+    let (tasks, mut writer) = state.write(writer).map_err(|error| match &stats.stopped {
         Some(stopped) => error.context(stopped.clone()),
         None => error,
     })?;
+    stats.tasks = tasks;
+    if let Some(app) = app {
+        check(&app, &mut || Has::written(&mut writer, tasks))?;
+    }
+    writer.finish()?;
     Ok(stats)
 }
 

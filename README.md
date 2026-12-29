@@ -21,7 +21,7 @@ cargo build --release
 
 `serve` answers at once and converts the logs meanwhile, two at a time, or four with S3 or HDFS. Each job is listed as soon as the start of its log is read. When you open a job that isn't converted yet, it is converted next to the others, up to 8 at once, and a page shows how far it is. A REST request waits for its job. When too many wait, the others get an error 503 and can ask again later. So does a request for a job that isn't listed, until the server has looked at all logs once. The server looks for new and changed logs every 10 seconds, or as often as `spark.history.fs.update.interval` says. The log of a job that still runs is converted again when someone opens the job.
 
-A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files. A history file is not replaced by one of an older log, or of a copy that lacks the end of the job.
+A job stays when its event log is deleted, as long as its history file is there. To convert a log again, delete its folder in the folder for history files, and open the job. Several servers can use the same folder for history files. A history file is not replaced by one of an older log, or of a copy that lacks the end of the job or some of its jobs, stages or tasks. When a new run uses the ID of an old one again, Spark writes over the old log, and we show the new run too.
 
 ### In place of Spark's server
 
@@ -42,7 +42,7 @@ What you may have set up for Spark's server and is not used here:
 - `SPARK_HISTORY_OPTS`. Put what it sets with `-D` into the properties file.
 - `conf/spark-env.sh`. Set `SPARK_LOCAL_IP`, `SPARK_LOG_DIR` and `HADOOP_CONF_DIR` where you start the server.
 - `spark.history.fs.cleaner.enabled`. Old jobs stay until you delete their folders in the folder for history files, and their logs.
-- View permissions (`spark.history.ui.acls.enable`), `spark.ui.filters`, HTTPS (`spark.ssl`) and Kerberos. Everyone who reaches the server can see all jobs. Put a proxy in front for logins or HTTPS.
+- View permissions (`spark.history.ui.acls.enable`, which the server says at its start), `spark.ui.filters`, HTTPS (`spark.ssl`) and Kerberos. Everyone who reaches the server can see all jobs. Put a proxy in front for logins or HTTPS.
 
 ### Deleting event logs
 
@@ -52,7 +52,7 @@ The server never deletes an event log, unless you add this:
 spark.fasthistory.deleteEventLogsAfter   7d
 ```
 
-Then a log goes this long after its last change, once it is converted. The time needs a unit, such as `7d` or `12h`, and `0s` means at once. Before it deletes a log, the server reads the history file again from the storage and checks all of it. Then it reads the log once more, and compares how many applications, jobs, stages and tasks both have.
+Then a log goes this long after its last change, once it is converted. The time needs a unit, such as `7d` or `12h`, and `0s` means at once. Before it deletes a log, the server reads the history file again from the storage and checks all of it. Then it reads the log once more, and compares how many applications, jobs, stages and tasks both have. A copy of the checked file goes next to `app.shs` under a name of its own, `kept-<numbers>.shs`, and is read again. Only then the log goes, and `app.shs` too. No server ever replaces a kept file, so another one that is slow or was paused can't put an older state in its place, whatever the storage is. On HDFS the log goes a minute after the copy is made.
 
 A log stays when
 
@@ -60,6 +60,10 @@ A log stays when
 - the counts differ, the history file is damaged or of another state of the log, or a part of the log could not be read or was left out, such as a line above `spark.history.fs.eventLog.maxLineLength`.
 - an earlier version of this server made the history file. To convert the log again, delete its folder there and open the job.
 - one of the folders of event logs is missing or can't be listed, or another one has a log of the same name.
+- the history file has jobs, stages or tasks that the log lacks. Spark can compact a log after its end.
+- a log of the same name was deleted before, such as of another cluster, or of an earlier run with the same `spark.app.id`. The first job stays, and the new one is not shown. Don't turn this on if you set `spark.app.id` yourself and use it again.
+
+When a deletion stops in the middle, the server deletes the rest of that log later. It leaves alone what it isn't sure about, and says so.
 
 When a log stays although its time has come, the server's log mostly says why, once. It doesn't for jobs that still run or were killed.
 
@@ -67,6 +71,7 @@ When a log stays although its time has come, the server's log mostly says why, o
 
 - Compare your logs with the [match test](#the-match-test).
 - Back up the folder for history files like you did the logs.
+- Use this version or a later one for all servers that use this folder. Earlier ones don't know kept files.
 - Give all servers that read these logs the same `spark.fasthistory.store`. A server with another one can only show the jobs that it converted before the logs were gone.
 - Make sure that this folder is mounted before the server starts. One that isn't looks like an empty one. The server would convert all logs into it, delete them, and those jobs are hidden once the right one is mounted. The server only refuses a folder that is in memory, as `/tmp` often is.
 
