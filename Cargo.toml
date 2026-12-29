@@ -48,7 +48,7 @@ tower-http = { version = "0.6", features = ["compression-gzip"] }
 uuid = { version = "1", features = ["v4"] }
 whoami = "1"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-tokio = { version = "1", features = ["net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "signal", "sync", "time"] }
 zstd = "0.13"
 
 [profile.release]

@@ -19,7 +19,17 @@ pub fn show(request: &Request) -> Result<Markup> {
             ul.list-unstyled {
                 li { strong { "Event log directory:" } " " (text(&library.log_dir)) }
             }
-            p { "Last updated: " span #last-updated { (library.scanned) } }
+            @let count = library.in_work();
+            @if count > 0 {
+                p {
+                    "There are " (count) " event log(s) currently being processed which may \
+                     result in additional applications getting listed on this page. Refresh the \
+                     page to view updates. "
+                }
+            }
+            @if let Some(scanned) = library.scanned {
+                p { "Last updated: " span #last-updated { (scanned) } }
+            }
             p { "Client local time zone: " span #time-zone {} }
         }
         .container-fluid {
@@ -55,6 +65,12 @@ pub fn show(request: &Request) -> Result<Markup> {
 
 /// For an application that isn't there.
 pub fn not_found(request: &Request, id: &str) -> Markup {
-    let content = html! { .row { "Application " (text(id)) " not found." } };
+    let problem = request.site.library.problems.get(id);
+    let content = html! {
+        .row { "Application " (text(id)) " not found." }
+        @if let Some(problem) = problem {
+            .row { "Its event log can't be converted: " (text(problem)) }
+        }
+    };
     server_page(request, "Not Found", Needs::default(), content)
 }

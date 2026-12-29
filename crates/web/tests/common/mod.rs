@@ -1,13 +1,18 @@
 //! Not every test file uses all of this.
 #![allow(dead_code)]
 
+use shs_api::keeper::Keeper;
 use shs_api::library::Library;
 use shs_replay::limits::Limits;
+use shs_web::server::Server;
 use shs_web::settings::Settings;
 use shs_web::text::Clock;
 use shs_web::{Answer, Site, Visit};
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// The server for a folder of logs in this repository. The folder must live as long as the server.
@@ -17,7 +22,46 @@ pub fn site(logs: &str, properties: &str) -> (Site, TempDir) {
     let limits = Limits::from_properties(properties).unwrap();
     let library = Library::open(&logs, store.path(), &limits, |text| panic!("{text}")).unwrap();
     let settings = Settings::from_properties(properties).unwrap();
-    (Site { library, settings, clock: Clock::utc() }, store)
+    (Site { library, settings: settings.into(), clock: Clock::utc() }, store)
+}
+
+/// A server on the network, for a folder of logs in this repository or elsewhere. It has looked for
+/// logs once, and has not converted them.
+pub fn serve(logs: &str, properties: &str) -> (SocketAddr, Arc<Keeper>, TempDir) {
+    let store = tempfile::tempdir().unwrap();
+    let logs = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(logs);
+    let limits = Limits::from_properties(properties).unwrap();
+    let report = |text: &str| eprintln!("{text}");
+    let keeper = Keeper::new(
+        (&logs).into(),
+        (&store.path()).into(),
+        None,
+        &limits,
+        Default::default(),
+        report,
+    );
+    let keeper = Arc::new(keeper.unwrap());
+    keeper.look().unwrap();
+    let settings = Settings::from_properties(properties).unwrap().into();
+    let server = Server { keeper: keeper.clone(), settings, clock: Clock::utc() };
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            send.send(listener.local_addr().unwrap()).unwrap();
+            shs_web::server::serve(listener, server).await
+        })
+    });
+    (receive.recv().unwrap(), keeper, store)
+}
+
+pub fn send(address: SocketAddr, method: &str, path: &str, headers: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n")
+        .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    answer
 }
 
 /// The answer in one line, or the whole page.

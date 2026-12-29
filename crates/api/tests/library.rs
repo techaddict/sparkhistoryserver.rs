@@ -5,14 +5,19 @@ mod common;
 use common::Fake;
 use serde_json::Value;
 use shs_api::get;
+use shs_api::keeper::Keeper;
 use shs_api::library::{Library, keep_apart};
+use shs_api::settings::Settings;
 use shs_format::container::{BlockKind, PART_NAME, Writer};
 use shs_format::place::Place;
 use shs_replay::events::parse;
 use shs_replay::limits::Limits;
 use shs_replay::state::State;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const START: &str = r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app","Timestamp":1,"User":"u"}
 "#;
@@ -20,6 +25,56 @@ const ENVIRONMENT: &str = r#"{"Event":"SparkListenerEnvironmentUpdate"}
 "#;
 const END: &str = r#"{"Event":"SparkListenerApplicationEnd","Timestamp":9}
 "#;
+
+/// A server whose looks and conversions happen when the test says so.
+struct Server {
+    keeper: Keeper,
+    problems: Arc<Mutex<Vec<String>>>,
+}
+
+impl Server {
+    fn new(logs: impl Into<Place>, store: impl Into<Place>, plugin: Option<Place>) -> Self {
+        let problems: Arc<Mutex<Vec<String>>> = Arc::default();
+        let told = problems.clone();
+        let report = move |text: &str| told.lock().unwrap().push(text.to_owned());
+        let (limits, settings) = (Limits::default(), Settings::default());
+        let keeper =
+            Keeper::new(logs.into(), store.into(), plugin, &limits, settings, report).unwrap();
+        Self { keeper, problems }
+    }
+
+    /// Looks for changes, converts what is new, and returns what there is then.
+    fn refresh(&self) -> Arc<Library> {
+        self.keeper.look().unwrap();
+        self.keeper.convert_all();
+        self.keeper.library()
+    }
+
+    /// Opens an application while another thread converts.
+    fn ready(&self, id: &str, attempt: Option<&str>) -> Arc<Library> {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build();
+        let ready = async {
+            let wanted = self.keeper.ready(id, attempt, Duration::from_secs(20));
+            let convert = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                self.keeper.convert_all();
+            };
+            tokio::join!(wanted, convert).0
+        };
+        runtime.unwrap().block_on(ready)
+    }
+
+    fn problems(&self) -> Vec<String> {
+        std::mem::take(&mut *self.problems.lock().unwrap())
+    }
+
+    /// The same, when nothing may go wrong.
+    fn refresh_well(&self) -> Arc<Library> {
+        let library = self.refresh();
+        assert_eq!(self.problems(), Vec::<String>::new());
+        library
+    }
+}
 
 /// Starts the server and returns whether its only application is shown as completed.
 fn completed(dir: &Path) -> bool {
@@ -63,6 +118,12 @@ fn the_history_file_of_a_log_goes_when_the_log_is_renamed() {
     assert!(store.join("app/app.shs").exists());
     assert!(!store.join("app.inprogress").exists());
     assert!(store.join("other.inprogress/app.shs").exists());
+
+    // Also when the server ended before it could remove it.
+    fs::create_dir(store.join("app.inprogress")).unwrap();
+    fs::copy(store.join("app/app.shs"), store.join("app.inprogress/app.shs")).unwrap();
+    assert!(completed(dir.path()));
+    assert!(!store.join("app.inprogress").exists());
 }
 
 /// Spark can leave both, and then each has its history file.
@@ -121,35 +182,34 @@ fn files_of_the_plugin_are_shown_as_they_change() {
     fs::create_dir_all(plugin.join("starting")).unwrap();
     fs::write(plugin.join("a file"), "").unwrap();
     let store = dir.path().join("store");
-    let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
-    let mut library = library.unwrap().with_written(&plugin);
-    let mut problems = Vec::new();
-    let mut states = |library: &mut Library| {
-        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+    let server = Server::new(&logs, &store, Some(Place::from(&plugin)));
+    let states = |server: &Server| {
+        let library = server.refresh();
         let apps: Value = serde_json::from_slice(
-            &get(library, "/api/v1/applications", "minDate=1960-01-01&minEndDate=1960-01-01").body,
+            &get(&library, "/api/v1/applications", "minDate=1960-01-01&minEndDate=1960-01-01").body,
         )
         .unwrap();
         let apps = apps.as_array().unwrap().iter();
         let state = |app: &Value| app["attempts"][0]["completed"].as_bool().unwrap();
-        (apps.map(state).collect::<Vec<_>>(), std::mem::take(&mut problems))
+        (apps.map(state).collect::<Vec<_>>(), server.problems())
     };
-    assert_eq!(states(&mut library), (vec![], vec![]));
+    assert_eq!(states(&server), (vec![], vec![]));
     written(&plugin, "app", &[START, ENVIRONMENT], false);
-    assert_eq!(states(&mut library), (vec![false], vec![]));
+    assert_eq!(states(&server), (vec![false], vec![]));
+    let library = server.keeper.library();
     assert_eq!(get(&library, "/api/v1/applications/app/jobs", "").status, 200);
     assert_eq!(get(&library, "/api/v1/applications/app/logs", "").status, 404);
 
     // It stays as it was when the new file is bad, and the problem is told once.
     fs::write(plugin.join("app/app.shs"), "text").unwrap();
-    let (apps, problems) = states(&mut library);
+    let (apps, problems) = states(&server);
     assert_eq!((apps, problems.len()), (vec![false], 1));
-    assert_eq!(states(&mut library), (vec![false], vec![]));
+    assert_eq!(states(&server), (vec![false], vec![]));
 
     let dropped = "{\"Event\":\"SparkFastHistoryEnd\",\"Dropped Events\":3}\n";
     written(&plugin, "app", &[START, ENVIRONMENT, END, dropped], true);
     let lacks = "app lacks 3 events that Spark dropped".to_owned();
-    assert_eq!(states(&mut library), (vec![true], vec![lacks]));
+    assert_eq!(states(&server), (vec![true], vec![lacks]));
 
     let mut writer = Writer::create(&plugin.join("app")).unwrap();
     let mut state = State::live(Limits::default());
@@ -157,9 +217,9 @@ fn files_of_the_plugin_are_shown_as_they_change() {
     state.stopped = "no memory".into();
     state.finish(writer).unwrap();
     let lacks = "app lacks its last events: no memory".to_owned();
-    assert_eq!(states(&mut library), (vec![false], vec![lacks]));
+    assert_eq!(states(&server), (vec![false], vec![lacks]));
     fs::remove_dir_all(plugin.join("app")).unwrap();
-    assert_eq!(states(&mut library), (vec![], vec![]));
+    assert_eq!(states(&server), (vec![], vec![]));
 }
 
 #[test]
@@ -171,9 +231,8 @@ fn an_application_with_both_files_is_shown_once() {
     let store = dir.path().join("store");
     for ended in [false, true] {
         written(&plugin, "app", if ended { &[START, END] } else { &[START] }, ended);
-        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
-        let mut library = library.unwrap().with_written(&plugin);
-        library.refresh(|text| panic!("{text}")).unwrap();
+        let server = Server::new(&logs, &store, Some(Place::from(&plugin)));
+        let library = server.refresh_well();
         assert_eq!(library.len(), 1);
         assert!(library.has_any(true) && !library.has_any(false));
         assert_eq!(get(&library, "/api/v1/applications/app/logs", "").status, 200);
@@ -189,16 +248,15 @@ fn a_file_of_the_plugin_is_tried_again_after_an_error() {
     written(&plugin, "app", &[START], false);
     let (part, away) = (plugin.join("app").join(PART_NAME), dir.path().join("away"));
     fs::rename(&part, &away).unwrap();
-    let library = Library::open(&logs, &dir.path().join("store"), &Limits::default(), |_| {});
-    let mut library = library.unwrap().with_written(&plugin);
-    let mut problems = Vec::new();
+    let server = Server::new(&logs, &dir.path().join("store"), Some(Place::from(&plugin)));
     for _ in 0..2 {
-        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        let library = server.refresh();
         assert!(library.is_empty());
     }
+    let problems = server.problems();
     assert_eq!(problems.len(), 1, "{problems:?}");
     fs::rename(&away, &part).unwrap();
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert_eq!(library.len(), 1);
 }
 
@@ -210,10 +268,9 @@ fn a_folder_of_the_plugin_that_cannot_be_opened_is_told() {
     fs::create_dir_all(&logs).unwrap();
     fs::create_dir_all(&plugin).unwrap();
     std::os::unix::fs::symlink("app", plugin.join("app")).unwrap();
-    let library = Library::open(&logs, &dir.path().join("store"), &Limits::default(), |_| {});
-    let mut library = library.unwrap().with_written(&plugin);
-    let mut problems = Vec::new();
-    library.refresh(|text| problems.push(text.to_owned())).unwrap();
+    let server = Server::new(&logs, &dir.path().join("store"), Some(Place::from(&plugin)));
+    server.refresh();
+    let problems = server.problems();
     assert!(problems.len() == 1 && problems[0].starts_with("skipped app: open "), "{problems:?}");
 }
 
@@ -229,13 +286,12 @@ fn an_odd_folder_of_the_plugin_does_not_stop_the_others() {
     assert!(std::process::Command::new("mkfifo").arg(fifo).status().unwrap().success());
     std::os::unix::fs::symlink("/dev/zero", plugin.join("zeros/index.shs")).unwrap();
     written(&plugin, "zz", &[START], false);
-    let library = Library::open(&logs, &dir.path().join("store"), &Limits::default(), |_| {});
-    let mut library = library.unwrap().with_written(&plugin);
-    let mut problems = Vec::new();
+    let server = Server::new(&logs, &dir.path().join("store"), Some(Place::from(&plugin)));
     for _ in 0..2 {
-        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        let library = server.refresh();
         assert_eq!(library.len(), 1);
     }
+    let problems = server.problems();
     assert_eq!(problems.len(), 3, "{problems:?}");
     assert!(problems.iter().all(|problem| problem.ends_with("not a file")), "{problems:?}");
 }
@@ -251,9 +307,8 @@ fn only_a_damaged_file_of_a_log_may_be_deleted() {
     written(&plugin, "other", &[&START.replace("\"app\"", "\"other\""), ENVIRONMENT, END], true);
     // The second time it is not converted.
     for _ in 0..2 {
-        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
-        let mut library = library.unwrap().with_written(&plugin);
-        library.refresh(|text| panic!("{text}")).unwrap();
+        let server = Server::new(&logs, &store, Some(Place::from(&plugin)));
+        let library = server.refresh_well();
         for (id, file) in [("app", store.join("app")), ("other", plugin.join("other"))] {
             let file = file.join("app.shs");
             let good = fs::read(&file).unwrap();
@@ -283,9 +338,8 @@ fn a_complete_log_stays_when_the_file_of_the_plugin_lacks_events() {
     ] {
         fs::write(logs.join(name), log).unwrap();
         let store = dir.path().join("store");
-        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
-        let mut library = library.unwrap().with_written(&plugin);
-        library.refresh(|_| {}).unwrap();
+        let server = Server::new(&logs, &store, Some(Place::from(&plugin)));
+        let library = server.refresh();
         assert!(library.len() == 1 && library.has_any(true));
         let answer = get(&library, "/api/v1/applications/app/environment", "");
         assert_eq!(answer.status, status, "{name}");
@@ -348,14 +402,14 @@ fn logs_and_history_files_can_be_on_other_storage() {
     fake.asked.lock().unwrap().clear();
     written(dir.path(), "other", &[&START.replace("\"app\"", "\"other\""), END], true);
     plugin.join("other/app.shs").put(&dir.path().join("other/app.shs")).unwrap();
-    let mut library = open().with_written(&plugin);
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let server = Server::new(&logs, &store, Some(plugin.clone()));
+    let library = server.refresh_well();
     assert_eq!(library.len(), 2);
     let asked = std::mem::take(&mut *fake.asked.lock().unwrap());
     assert!(!asked.iter().any(|asked| asked.starts_with("open ")), "{asked:?}");
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert_eq!(library.len(), 2);
-    assert_eq!(*fake.asked.lock().unwrap(), ["folders /plugin"]);
+    assert_eq!(*fake.asked.lock().unwrap(), ["list /logs", "folders /plugin"]);
 }
 
 /// Writes what our Spark plugin does on other storage, for an application with this ID.
@@ -383,10 +437,10 @@ fn put(plugin: &Place, id: &str, ended: bool) {
     }
 }
 
-fn library_of(plugin: &Place) -> Library {
+/// Without event logs. Their folder must live as long as the server.
+fn server_of(plugin: &Place) -> (Server, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
-    let library = Library::open(dir.path(), &dir.path().join("store"), &Limits::default(), |_| {});
-    library.unwrap().with_written(plugin)
+    (Server::new(dir.path(), &dir.path().join("store"), Some(plugin.clone())), dir)
 }
 
 #[test]
@@ -397,16 +451,16 @@ fn a_bad_folder_on_other_storage_is_tried_again_and_stops_no_other() {
     let part = fake.dir.path().join("bad/part-0000000000000000.shs");
     let away = tempfile::tempdir().unwrap();
     fs::rename(&part, away.path().join("part")).unwrap();
-    let mut library = library_of(&plugin);
-    let mut problems = Vec::new();
+    let (server, _logs) = server_of(&plugin);
     for _ in 0..3 {
-        library.refresh(|text| problems.push(text.to_owned())).unwrap();
+        let library = server.refresh();
         assert_eq!(library.len(), 1);
     }
+    let problems = server.problems();
     assert!(problems.len() == 1 && problems[0].starts_with("skipped bad: "), "{problems:?}");
     // The time of the folder can stay the same, and then its files are not listed.
     fs::rename(away.path().join("part"), &part).unwrap();
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert_eq!(library.len(), 2);
 }
 
@@ -415,8 +469,8 @@ fn a_bad_folder_on_other_storage_is_tried_again_and_stops_no_other() {
 fn an_application_that_ends_during_a_look_stays() {
     let (fake, plugin) = Fake::new();
     put(&plugin, "app", false);
-    let mut library = library_of(&plugin);
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let (server, _logs) = server_of(&plugin);
+    let library = server.refresh_well();
     assert!(library.has_any(false));
     let real = fake.dir.path().to_owned();
     let other = tempfile::tempdir().unwrap();
@@ -429,7 +483,7 @@ fn an_application_that_ends_during_a_look_stays() {
         }
         missed
     });
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert_eq!(library.len(), 1);
 
     // It ends between the listing and the opening.
@@ -450,28 +504,42 @@ fn an_application_that_ends_during_a_look_stays() {
         }
         now
     });
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert!(library.has_any(true) && library.len() == 1);
     fs::remove_dir_all(real.join("app")).unwrap();
-    library.refresh(|text| panic!("{text}")).unwrap();
+    let library = server.refresh_well();
     assert!(library.is_empty());
 }
 
 /// HDFS keeps the time of a log until it is closed.
 #[test]
-fn a_log_that_grew_is_converted_again_when_its_time_is_the_same() {
+fn a_log_that_grew_is_converted_again_when_someone_asks() {
     let dir = tempfile::tempdir().unwrap();
     let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
     fs::create_dir_all(&logs).unwrap();
     let write = |text: String| {
         fs::write(logs.join("app.inprogress"), text).unwrap();
         let file = fs::OpenOptions::new().append(true).open(logs.join("app.inprogress")).unwrap();
-        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(9)).unwrap();
-        let library = Library::open(&logs, &store, &Limits::default(), |text| panic!("{text}"));
-        get(&library.unwrap(), "/api/v1/applications/app/environment", "").status
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(9)).unwrap();
     };
-    assert_eq!(write(START.into()), 404);
-    assert_eq!(write([START, ENVIRONMENT].concat()), 200);
+    let environment =
+        |library: &Library| get(library, "/api/v1/applications/app/environment", "").status;
+    write(START.into());
+    let server = Server::new(&logs, &store, None);
+    assert_eq!(environment(&server.refresh_well()), 404);
+    write([START, ENVIRONMENT].concat());
+    // Also when the server starts again.
+    for server in [server, Server::new(&logs, &store, None)] {
+        let library = server.refresh_well();
+        assert!(library.find("app", None).unwrap().stale);
+        assert_eq!(environment(&library), 404);
+        assert_eq!(library.in_work(), 0);
+    }
+    let server = Server::new(&logs, &store, None);
+    server.refresh_well();
+    let library = server.ready("app", None);
+    assert_eq!(environment(&library), 200);
+    assert!(!library.find("app", None).unwrap().stale);
 }
 
 fn no_answer(what: &str) -> std::io::Error {
@@ -495,33 +563,45 @@ fn logs_and_files_are_tried_again_when_the_storage_answers() {
     put(&plugin, "d", true);
     put(&plugin, "e", true);
 
-    // Each fails in another way: when it is found, read, or its history file is written.
-    let away = ["entry /logs/a", "open /logs/b", "put /store/c/app.shs", "list /plugin/d"];
+    // Each fails in another way: when its start or all is read, or its history file is written.
+    let away =
+        ["read /logs/a", "open /logs/a", "open /logs/b", "put /store/c/app.shs", "list /plugin/d"];
     fake.fail(move |asked| away.contains(&asked).then(|| no_answer(asked)));
-    let mut problems = Vec::new();
-    let mut report = |text: &str| problems.push(text.to_owned());
-    let library = Library::open(&logs, &store, &Limits::default(), &mut report).unwrap();
-    let mut library = library.with_written(&plugin);
-    assert!(library.is_empty());
-    for _ in 0..3 {
-        library.refresh(&mut report).unwrap();
-        assert_eq!(library.len(), 1);
+    let server = Server::new(&logs, &store, Some(plugin.clone()));
+    for _ in 0..4 {
+        let library = server.refresh();
+        // The start of three logs could be read, but nothing more.
+        let ready = |id| library.attempt(id, None).is_some();
+        assert_eq!(["a", "b", "c", "d", "e"].map(ready), [false, false, false, false, true]);
+        assert!(library.find("b", None).is_some() && library.find("a", None).is_none());
     }
-    assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(problems[0].starts_with("skipped damaged: "), "{problems:?}");
+    let mut problems = server.problems();
+    problems.sort();
+    let expected = [
+        "a can't be read, ",
+        "b can't be read, ",
+        "c can't be read, ",
+        "open ",
+        "skipped damaged: ",
+    ];
+    assert_eq!(problems.len(), expected.len(), "{problems:?}");
+    for (problem, start) in problems.iter().zip(expected) {
+        assert!(problem.starts_with(start), "{problems:?}");
+    }
     let again = "This is tried again until the storage answers";
-    assert!(problems[1].contains("no answer to ") && problems[1].ends_with(again), "{problems:?}");
+    assert!(problems[3].contains("no answer to ") && problems[3].ends_with(again), "{problems:?}");
 
     fake.fail(|asked| (asked == "folders /plugin").then(|| no_answer(asked)));
-    library.refresh(|text| panic!("{text}")).unwrap();
-    assert_eq!(library.len(), 4);
+    server.refresh();
+    assert_eq!(server.keeper.library().len(), 4);
     fake.fail(|_| None);
-    library.refresh(|text| panic!("{text}")).unwrap();
+    server.problems();
+    let library = server.refresh_well();
     assert_eq!(library.len(), 5);
     fake.fail(|asked| Some(no_answer(asked)));
-    let mut problems = 0;
-    library.refresh(|_| problems += 1).unwrap();
-    assert_eq!((library.len(), problems), (5, 1));
+    let library = server.refresh();
+    assert_eq!((library.len(), server.problems().len()), (5, 1));
+    assert!(library.away.is_some());
 }
 
 /// Thirty logs, of which the newest three can't be read, as when HDFS lost their blocks.
@@ -545,13 +625,15 @@ fn logs_that_can_not_be_read_hide_no_others() {
     let (fake, base) = Fake::new();
     let (logs, store) = logs_with_unreadable_ones(&fake, &base);
     fake.fail(|asked| UNREADABLE.contains(&asked).then(|| no_answer(asked)));
-    let mut problems = Vec::new();
-    let mut report = |text: &str| problems.push(text.to_owned());
-    let mut library = Library::open(&logs, &store, &Limits::default(), &mut report).unwrap();
-    assert_eq!(library.len(), 27);
-    for _ in 0..3 {
-        library.refresh(&mut report).unwrap();
+    let server = Server::new(&logs, &store, None);
+    for _ in 0..4 {
+        let library = server.refresh();
+        assert_eq!(
+            (10..40).filter(|id| library.attempt(&id.to_string(), None).is_some()).count(),
+            27
+        );
     }
+    let mut problems = server.problems();
     // Each is named once.
     problems.sort();
     assert_eq!(problems.len(), 3, "{problems:?}");
@@ -560,8 +642,8 @@ fn logs_that_can_not_be_read_hide_no_others() {
         assert!(problem.contains(&format!("no answer to open /logs/{name}")), "{problems:?}");
     }
     fake.fail(|_| None);
-    library.refresh(|text| panic!("{text}")).unwrap();
-    assert_eq!((library.len(), library.can_change()), (30, false));
+    let library = server.refresh_well();
+    assert!((10..40).all(|id| library.attempt(&id.to_string(), None).is_some()));
 }
 
 /// Each look gives up after one that fails, as the storage seems to be away.
@@ -572,17 +654,19 @@ fn logs_that_were_not_tried_come_before_those_that_failed() {
     fake.fail(|asked| {
         (asked == "entry /logs" || UNREADABLE.contains(&asked)).then(|| no_answer(asked))
     });
-    let mut problems = 0;
-    let mut library = Library::open(&logs, &store, &Limits::default(), |_| problems += 1).unwrap();
+    let server = Server::new(&logs, &store, None);
     let opened = |fake: &Fake| {
         let mut asked = fake.asked.lock().unwrap();
         asked.drain(..).filter(|asked| asked.starts_with("open /logs/")).count()
     };
-    assert_eq!((library.len(), problems, opened(&fake)), (0, 1, 1));
-    for _ in 0..8 {
-        library.refresh(|_| {}).unwrap();
-    }
-    assert_eq!(library.len(), 27);
+    let ready = |library: &Library| {
+        (10..40).filter(|id| library.attempt(&id.to_string(), None).is_some()).count()
+    };
+    assert_eq!((ready(&server.refresh()), server.problems().len(), opened(&fake)), (0, 1, 1));
+    // Nothing is converted until the storage answers.
+    assert_eq!((ready(&server.refresh()), server.problems().len(), opened(&fake)), (0, 0, 0));
+    fake.fail(|asked| UNREADABLE.contains(&asked).then(|| no_answer(asked)));
+    assert_eq!(ready(&server.refresh()), 27);
 }
 
 /// Each would hold a thread for half a minute.
@@ -594,10 +678,9 @@ fn not_all_files_are_tried_while_the_storage_is_away() {
         fs::write(fake.dir.path().join(format!("{id}/app.shs")), "").unwrap();
     }
     fake.fail(|asked| asked.starts_with("list ").then(|| no_answer(asked)));
-    let mut library = library_of(&plugin);
-    let mut problems = 0;
-    library.refresh(|_| problems += 1).unwrap();
-    assert_eq!(problems, 1);
+    let (server, _logs) = server_of(&plugin);
+    server.refresh();
+    assert_eq!(server.problems().len(), 1);
     let asked = fake.asked.lock().unwrap().len();
     assert!(asked < 70, "{asked}");
 }
@@ -617,14 +700,287 @@ fn the_folder_of_the_plugin_can_come_later() {
             "is not there yet. The first job with the plugin makes it",
         ),
     ] {
-        let mut library = library_of(&plugin);
-        let mut problems = Vec::new();
+        let (server, _logs) = server_of(&plugin);
         for _ in 0..2 {
-            library.refresh(|text| problems.push(text.to_owned())).unwrap();
+            server.refresh();
         }
+        let problems = server.problems();
         assert_eq!(problems, [format!("{plugin} {expected}")]);
         written(&real, "app", &[START, END], true);
-        library.refresh(|text| panic!("{text}")).unwrap();
+        let library = server.refresh_well();
         assert_eq!(library.len(), 1);
     }
+}
+
+/// What the server lists before it converts anything.
+#[test]
+fn new_logs_are_listed_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    fs::write(
+        logs.join("b.inprogress"),
+        [&START.replace("\"app\"", "\"b\""), ENVIRONMENT].concat(),
+    )
+    .unwrap();
+    fs::write(logs.join("c.inprogress"), "").unwrap();
+    let server = Server::new(&logs, &store, None);
+    assert!(server.keeper.library().scanned.is_none());
+    server.keeper.look().unwrap();
+    let library = server.keeper.library();
+    assert!(library.scanned.is_some());
+    assert_eq!((library.len(), library.in_work()), (2, 3));
+    let app = library.find("app", None).unwrap();
+    assert!(app.app.is_none() && app.info.completed && app.info.end_time > 1);
+    let answer = get(&library, "/api/v1/applications/app/jobs", "");
+    assert_eq!(answer.status, 503);
+    assert_eq!(get(&library, "/api/v1/applications/app/logs", "").status, 200);
+
+    server.keeper.convert_all();
+    let library = server.keeper.library();
+    assert_eq!((library.len(), library.in_work()), (2, 0));
+    assert_eq!(library.find("app", None).unwrap().info.end_time, 9);
+    assert!(!library.find("b", None).unwrap().info.completed);
+    assert_eq!(server.problems(), Vec::<String>::new());
+
+    // A running application is not converted each time that its log grows.
+    let grow = |name: &str| {
+        let mut log = fs::OpenOptions::new().append(true).open(logs.join(name)).unwrap();
+        std::io::Write::write_all(&mut log, ENVIRONMENT.as_bytes()).unwrap();
+    };
+    grow("b.inprogress");
+    fs::write(logs.join("c.inprogress"), START.replace("\"app\"", "\"c\"")).unwrap();
+    server.keeper.look().unwrap();
+    let library = server.keeper.library();
+    assert_eq!((library.len(), library.in_work()), (2, 1));
+    assert!(library.find("b", None).unwrap().stale);
+    assert_eq!(server.refresh_well().len(), 3);
+}
+
+/// Then the history file is all there is. Spark's server forgets the application.
+#[test]
+fn an_application_stays_when_its_log_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    fs::write(logs.join("new"), START.replace("\"app\"", "\"new\"")).unwrap();
+    let server = Server::new(&logs, &store, None);
+    server.refresh_well();
+    fs::write(logs.join("gone"), START.replace("\"app\"", "\"gone\"")).unwrap();
+    server.keeper.look().unwrap();
+    assert_eq!(server.keeper.library().len(), 3);
+    for name in ["app", "new", "gone"] {
+        fs::remove_file(logs.join(name)).unwrap();
+    }
+    fs::create_dir(store.join("not ours")).unwrap();
+    for server in [server, Server::new(&logs, &store, None)] {
+        let library = server.refresh_well();
+        assert_eq!(library.len(), 2);
+        assert_eq!(get(&library, "/api/v1/applications/app/environment", "").status, 200);
+        assert_eq!(get(&library, "/api/v1/applications/app/logs", "").status, 404);
+    }
+}
+
+/// By another server, or after someone deleted it.
+#[test]
+fn a_history_file_that_was_replaced_is_opened_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    let write = |name: &str| {
+        let start = START.replace("\"App Name\":\"a\"", &format!("\"App Name\":\"{name}\""));
+        fs::write(logs.join("app"), [&start, ENVIRONMENT, END].concat()).unwrap();
+    };
+    write("a");
+    let server = Server::new(&logs, &store, None);
+    let used = server.refresh_well();
+    assert!(!server.keeper.renew(&used, "app", None));
+    write("other name");
+    Server::new(&logs, &store, None).refresh_well();
+    assert!(server.keeper.renew(&used, "app", None));
+    let library = server.keeper.library();
+    assert_eq!(library.newest("app").unwrap().1, "other name");
+    // Whoever still has the old one only needs to ask again.
+    assert!(server.keeper.renew(&used, "app", None));
+    assert_eq!(server.refresh_well().in_work(), 0);
+}
+
+#[test]
+fn threads_convert_all_logs_and_show_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    for id in 10..40 {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        fs::write(logs.join(id.to_string()), start + ENVIRONMENT + END).unwrap();
+    }
+    let server = Server::new(&logs, &dir.path().join("store"), None);
+    let keeper = Arc::new(server.keeper);
+    for asked in [false, false, true] {
+        let keeper = keeper.clone();
+        std::thread::spawn(move || keeper.convert_forever(asked));
+    }
+    keeper.look().unwrap();
+    let start = Instant::now();
+    let done =
+        |library: &Library| (10..40).all(|id| library.attempt(&id.to_string(), None).is_some());
+    while !done(&keeper.library()) {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Opens an application that the threads of the server convert, and waits this long for it.
+fn wait_for(keeper: &Keeper, id: &str, patience: Duration) -> (Arc<Library>, Duration) {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let start = Instant::now();
+    (runtime.block_on(keeper.ready(id, None, patience)), start.elapsed())
+}
+
+/// A log can be gone, or its storage can lack it, while someone waits for it.
+#[test]
+fn a_log_that_someone_waits_for_is_tried_once_for_each_look() {
+    for kind in [ErrorKind::NotFound, ErrorKind::TimedOut] {
+        let (fake, base) = Fake::new();
+        let logs = base.join("logs");
+        fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+        fs::write(fake.dir.path().join("logs/app"), [START, END].concat()).unwrap();
+        fake.fail(move |asked| (asked == "open /logs/app").then(|| kind.into()));
+        let Server { keeper, .. } = Server::new(&logs, base.join("store"), None);
+        let keeper = Arc::new(keeper);
+        let converts = keeper.clone();
+        std::thread::spawn(move || converts.convert_forever(false));
+        keeper.look().unwrap();
+        for looks in 1..3 {
+            let (library, _) = wait_for(&keeper, "app", Duration::from_millis(300));
+            assert!(library.attempt("app", None).is_none());
+            let asked = fake.asked.lock().unwrap();
+            let opened = asked.iter().filter(|asked| *asked == "open /logs/app").count();
+            drop(asked);
+            assert_eq!(opened, looks, "{kind}");
+            keeper.look().unwrap();
+        }
+        fake.fail(|_| None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                keeper.look().unwrap();
+            });
+            let (library, _) = wait_for(&keeper, "app", Duration::from_secs(20));
+            assert!(library.attempt("app", None).is_some());
+        });
+    }
+}
+
+/// Then the older state is all there is.
+#[test]
+fn nobody_waits_for_a_log_that_grew_and_can_not_be_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    let mut log = START.to_owned();
+    fs::write(logs.join("app.inprogress"), &log).unwrap();
+    let Server { keeper, problems } = Server::new(&logs, &store, None);
+    let keeper = Arc::new(keeper);
+    keeper.look().unwrap();
+    keeper.convert_all();
+    let converts = keeper.clone();
+    std::thread::spawn(move || converts.convert_forever(true));
+    for _ in 0..3 {
+        log += "broken\n{}\n";
+        fs::write(logs.join("app.inprogress"), &log).unwrap();
+        keeper.look().unwrap();
+        for _ in 0..2 {
+            let (library, took) = wait_for(&keeper, "app", Duration::from_secs(20));
+            assert!(library.attempt("app", None).is_some());
+            assert!(took < Duration::from_secs(3), "{took:?}");
+        }
+    }
+    // The first bad line stays the same.
+    let problems = problems.lock().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+}
+
+/// While many logs are converted, not each is shown at once.
+#[test]
+fn a_log_that_is_converted_but_not_shown_yet_is_not_converted_again() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    for (id, time) in [("a", 9), ("b", 8)] {
+        let path = fake.dir.path().join("logs").join(id);
+        fs::write(&path, [&START.replace("\"app\"", &format!("\"{id}\"")), END].concat()).unwrap();
+        let file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(time)).unwrap();
+    }
+    let Server { keeper, .. } = Server::new(&logs, base.join("store"), None);
+    let keeper = Arc::new(keeper);
+    keeper.look().unwrap();
+    // The storage takes long for the second one.
+    let (started, starts) = std::sync::mpsc::channel();
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    fake.before(move |_, asked| {
+        let is_second = asked == "open /logs/b";
+        if is_second {
+            started.send(()).unwrap();
+            let _ = ends.recv();
+        }
+        is_second
+    });
+    let converts = keeper.clone();
+    std::thread::spawn(move || converts.convert_forever(false));
+    starts.recv().unwrap();
+    let (library, _) = wait_for(&keeper, "a", Duration::from_secs(3));
+    assert!(library.attempt("a", None).is_some());
+    drop(end);
+}
+
+/// Spark can just be making the folder, so the first look doesn't say anything.
+#[test]
+fn a_new_folder_that_is_no_log_is_told_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(logs.join("eventlog_v2_old")).unwrap();
+    let server = Server::new(&logs, &dir.path().join("store"), None);
+    let told = |server: &Server| {
+        server.refresh();
+        server.problems().len()
+    };
+    assert_eq!([told(&server), told(&server)], [1, 0]);
+    fs::create_dir_all(logs.join("eventlog_v2_new")).unwrap();
+    assert_eq!([(); 4].map(|()| told(&server)), [0, 1, 0, 0]);
+}
+
+/// The time of the log stays the same when someone allows us to read it, or makes room.
+#[test]
+fn a_log_that_may_be_read_later_is_tried_again() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    fake.fail(|asked| (asked == "open /logs/app").then(|| ErrorKind::PermissionDenied.into()));
+    let server = Server::new(&logs, base.join("store"), None);
+    for _ in 0..3 {
+        let library = server.refresh();
+        // Whoever asks is told why.
+        assert!(library.find("app", None).is_none() && library.problems.contains_key("app"));
+    }
+    let problems = server.problems();
+    assert!(problems.len() == 1 && problems[0].starts_with("skipped app: "), "{problems:?}");
+    fake.fail(|_| None);
+    let library = server.refresh_well();
+    assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
+}
+
+#[test]
+fn a_log_that_can_not_be_converted_leaves_no_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, "broken\n", END].concat()).unwrap();
+    let server = Server::new(&logs, &store, None);
+    server.refresh();
+    assert!(server.problems().len() == 1 && !store.join("app").exists());
 }

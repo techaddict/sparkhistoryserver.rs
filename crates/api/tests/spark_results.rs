@@ -4,16 +4,17 @@ use serde_json::{Value, json};
 use shs_api::library::Library;
 use shs_replay::limits::Limits;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn tests(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name)
 }
 
-fn open(logs: &str) -> (tempfile::TempDir, Library) {
+fn open(logs: &str) -> (tempfile::TempDir, Arc<Library>) {
     open_limited(logs, &Limits::default())
 }
 
-fn open_limited(logs: &str, limits: &Limits) -> (tempfile::TempDir, Library) {
+fn open_limited(logs: &str, limits: &Limits) -> (tempfile::TempDir, Arc<Library>) {
     let store = tempfile::tempdir().unwrap();
     let mut problems = Vec::new();
     let library =

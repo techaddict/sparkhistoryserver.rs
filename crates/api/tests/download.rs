@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 fn write_log(path: &Path, id: &str, attempt: Option<&str>) {
     let attempt = attempt.map(|attempt| format!(r#","App Attempt ID":"{attempt}""#));
@@ -17,7 +18,7 @@ fn write_log(path: &Path, id: &str, attempt: Option<&str>) {
     fs::write(path, line).unwrap();
 }
 
-fn library(dir: &Path) -> Library {
+fn library(dir: &Path) -> Arc<Library> {
     let logs = dir.join("logs");
     Library::open(&logs, &dir.join("store"), &Limits::default(), |text| panic!("{text}")).unwrap()
 }

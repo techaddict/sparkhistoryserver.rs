@@ -5,7 +5,9 @@ pub mod connect;
 mod dates;
 pub mod download;
 mod java_pattern;
+pub mod keeper;
 pub mod library;
+mod many;
 mod quantiles;
 mod query;
 pub mod queue;
@@ -14,13 +16,14 @@ pub mod settings;
 pub mod sql;
 mod stages;
 pub mod tasks;
+mod written;
 
 use anyhow::{Result, anyhow};
 use library::Library;
 use percent_encoding::percent_decode_str;
 use query::Query;
 pub use response::Response;
-use response::{Reply, json, not_found};
+use response::{Reply, json, not_found, unavailable};
 use serde::Serialize;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -62,10 +65,30 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
             if page == ["logs"] {
                 return library.logs(id, attempt);
             }
-            let app = library.attempt(id, attempt).ok_or_else(|| app::no_such_app(id, attempt))?;
+            let found = library.find(id, attempt).ok_or_else(|| app::no_such_app(id, attempt))?;
+            let app = found.app.as_ref().ok_or_else(|| {
+                let reason = library.away.as_deref();
+                unavailable(
+                    reason.unwrap_or("The event log of this application is being converted."),
+                )
+            })?;
             app::handle(app, page, path, query)
         }
         _ => Err(not_found("")),
+    }
+}
+
+/// The application attempt whose history file a request needs, by its ID.
+pub fn needs(path: &str) -> Option<(String, Option<String>)> {
+    let raw: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let text = |part: &str| percent_decode_str(part).decode_utf8_lossy().into_owned();
+    let ["api", "v1", "applications", id, rest @ ..] = &raw[..] else { return None };
+    match rest {
+        ["logs", ..] => None,
+        [page, ..] if PAGES.contains(page) => Some((text(id), None)),
+        // These only need what the list has.
+        [] | [_] | [_, "logs"] => None,
+        [attempt, ..] => Some((text(id), Some(text(attempt)))),
     }
 }
 

@@ -1,13 +1,15 @@
 //! The settings of Spark's history server that change what the REST API shows. Checked on a Spark
 //! server built from branch-4.4 at 972cdf7a.
 use serde_json::{Value, json};
+use shs_api::keeper::Keeper;
 use shs_api::library::Library;
 use shs_api::settings::Settings;
 use shs_replay::limits::Limits;
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// The server for one application, with these attributes for its only executor.
-fn open(attributes: Value, more: &str, properties: &str) -> (Library, TempDir) {
+fn open(attributes: Value, more: &str, properties: &str) -> (Arc<Library>, TempDir) {
     let lines = [
         json!({"Event": "SparkListenerApplicationStart", "App Name": "a", "App ID": "app",
             "Timestamp": 1, "User": "u"}),
@@ -21,8 +23,12 @@ fn open(attributes: Value, more: &str, properties: &str) -> (Library, TempDir) {
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
     std::fs::write(dir.path().join("app"), text + more).unwrap();
     let report = |text: &str| panic!("{text}");
-    let library = Library::open(dir.path(), &dir.path().join(".store"), &Limits::default(), report);
-    (library.unwrap().with_settings(Settings::from_properties(properties).unwrap()), dir)
+    let (logs, store) = (dir.path().into(), (&dir.path().join(".store")).into());
+    let settings = Settings::from_properties(properties).unwrap();
+    let keeper = Keeper::new(logs, store, None, &Limits::default(), settings, report).unwrap();
+    keeper.look().unwrap();
+    keeper.convert_all();
+    (keeper.library(), dir)
 }
 
 fn ask(library: &Library, page: &str) -> Value {

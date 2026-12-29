@@ -1,5 +1,7 @@
 //! The HTTP side of the server.
 use crate::request::plain_path;
+use crate::settings::Settings;
+use crate::text::Clock;
 use crate::{Answer, Site, Visit, error_page};
 use anyhow::Result;
 use axum::Router;
@@ -11,10 +13,12 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use shs_api::keeper::Keeper;
+use shs_api::library::Library;
 use shs_api::response::Response;
 use std::io::{ErrorKind, IoSlice};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -44,30 +48,26 @@ const PATIENCE: Patience =
 /// The longest address. In Spark's web server it is the limit for all of a request's head.
 const MAX_ADDRESS: usize = 8192;
 
-/// The site that new requests get. Those that have started keep theirs.
+/// What a server needs to make a `Site` for each request.
 #[derive(Clone)]
-pub struct Current(Arc<RwLock<Arc<Site>>>);
+pub struct Server {
+    pub keeper: Arc<Keeper>,
+    pub settings: Arc<Settings>,
+    pub clock: Clock,
+}
 
-impl Current {
-    pub fn new(site: Site) -> Self {
-        Self(Arc::new(RwLock::new(Arc::new(site))))
-    }
-
-    pub fn get(&self) -> Arc<Site> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    pub fn set(&self, site: Site) {
-        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(site);
+impl Server {
+    fn site(&self, library: Arc<Library>) -> Site {
+        Site { library, settings: self.settings.clone(), clock: self.clock.clone() }
     }
 }
 
 /// Serves until the process ends.
-pub async fn serve(listener: TcpListener, site: Current) -> Result<()> {
+pub async fn serve(listener: TcpListener, server: Server) -> Result<()> {
     let router = Router::new()
         .fallback(axum::routing::get(answer).fallback(other_method))
         .layer(CompressionLayer::new())
-        .with_state(site);
+        .with_state(server);
     serve_router(listener, router, PATIENCE).await
 }
 
@@ -149,8 +149,8 @@ impl AsyncWrite for Client {
     }
 }
 
-async fn answer(State(site): State<Current>, uri: Uri, headers: HeaderMap) -> HttpResponse {
-    let site = site.get();
+async fn answer(State(server): State<Server>, uri: Uri, headers: HeaderMap) -> HttpResponse {
+    let site = server.site(server.keeper.library());
     // Knox, a proxy for Hadoop clusters, sends its own path along.
     let root = headers.get("X-Forwarded-Context").and_then(|root| root.to_str().ok());
     let mut visit = Visit::new(root.unwrap_or_default());

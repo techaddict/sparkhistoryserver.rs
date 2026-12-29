@@ -1,39 +1,18 @@
 //! What only a real connection shows.
 mod common;
 
-use shs_web::Site;
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use common::send;
+use std::net::SocketAddr;
 use tempfile::TempDir;
 
 fn start() -> (SocketAddr, TempDir) {
-    let (site, store) = common::site("api/tests/rules/logs", "");
-    (serve(site), store)
-}
-
-fn serve(site: Site) -> SocketAddr {
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            send.send(listener.local_addr().unwrap()).unwrap();
-            shs_web::server::serve(listener, shs_web::server::Current::new(site)).await
-        })
-    });
-    receive.recv().unwrap()
+    let (address, keeper, store) = common::serve("api/tests/rules/logs", "");
+    keeper.convert_all();
+    (address, store)
 }
 
 fn ask(address: SocketAddr, path: &str, headers: &str) -> Vec<u8> {
     send(address, "GET", path, headers)
-}
-
-fn send(address: SocketAddr, method: &str, path: &str, headers: &str) -> Vec<u8> {
-    let mut stream = TcpStream::connect(address).unwrap();
-    write!(stream, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\r\n")
-        .unwrap();
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).unwrap();
-    answer
 }
 
 /// The status line, the headers in lower case, and the body.
@@ -116,8 +95,9 @@ fn an_id_can_have_any_letters() {
     let start = r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"ï日😀\n","Timestamp":1,"User":"u"}"#;
     std::fs::create_dir(dir.path().join("logs")).unwrap();
     std::fs::write(dir.path().join("logs/x"), start).unwrap();
-    let (site, _store) = common::site(dir.path().join("logs").to_str().unwrap(), "");
-    let answer = ask(serve(site), "/api/v1/applications/%C3%AF%E6%97%A5%F0%9F%98%80%0A/logs", "");
+    let (address, keeper, _store) = common::serve(dir.path().join("logs").to_str().unwrap(), "");
+    keeper.convert_all();
+    let answer = ask(address, "/api/v1/applications/%C3%AF%E6%97%A5%F0%9F%98%80%0A/logs", "");
     assert!(answer.starts_with(b"HTTP/1.1 200 "), "{}", answer.escape_ascii());
     let name = b"filename=eventLogs-\xef    .zip\r\n";
     let found = answer.windows(name.len()).any(|bytes| bytes == name);

@@ -7,8 +7,9 @@ use shs_format::columns as c;
 use shs_format::tasks::{Column, TaskBlock, encode};
 use shs_replay::limits::Limits;
 use std::path::Path;
+use std::sync::Arc;
 
-fn open(logs: &str) -> (tempfile::TempDir, Library) {
+fn open(logs: &str) -> (tempfile::TempDir, Arc<Library>) {
     let store = tempfile::tempdir().unwrap();
     let logs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(logs);
     let report = |text: &str| panic!("{text}");

@@ -4,6 +4,7 @@ use crate::text::{Clock, escape};
 use percent_encoding::percent_decode;
 use shs_api::library::Library;
 use shs_replay::scala_order::{mutable_map_order, string_map_order};
+use std::sync::Arc;
 
 /// Why a page can't be shown.
 #[derive(Debug)]
@@ -30,8 +31,8 @@ pub fn bad(message: impl Into<String>) -> Problem {
 /// The parts of the server that every page can use.
 #[derive(Clone)]
 pub struct Site {
-    pub library: Library,
-    pub settings: Settings,
+    pub library: Arc<Library>,
+    pub settings: Arc<Settings>,
     pub clock: Clock,
 }
 

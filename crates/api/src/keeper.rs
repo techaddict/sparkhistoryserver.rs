@@ -1,0 +1,831 @@
+//! Keeps the server up to date: looks for new and changed event logs, converts them, and gives out a
+//! `Library` with what there is.
+use crate::app::OpenApp;
+use crate::caught;
+use crate::library::{Attempt, Library};
+use crate::many::{Misses, at_once};
+use crate::queue::{Queue, Task};
+use crate::settings::Settings;
+use crate::written::Written;
+use anyhow::{Context, Error, Result};
+use shs_format::container::FILE_NAME;
+use shs_format::place::{Entry, Place, is_away, is_not_found};
+use shs_format::proto::App;
+use shs_replay::convert::{convert_counted, read_start};
+use shs_replay::limits::Limits;
+use shs_replay::log::{EventLog, IN_PROGRESS};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+/// For the files of logs only. What our Spark plugin wrote is the only copy.
+const ADVICE: &str = ". Delete this file to convert the event log again";
+/// How many logs a look handles before it shows them.
+const PART: usize = 256;
+/// While many logs are converted, their applications are shown this often, as each time takes a
+/// while when there are thousands.
+const PAUSE: Duration = Duration::from_millis(250);
+/// Who opens an application whose log grew waits for the conversion of a log up to this size. For a
+/// larger one they get what there was before.
+const SMALL: u64 = 32 << 20;
+/// Who waits for a log that grew gets what there was before after this time.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// A log that keeps growing is not converted again before this many times the last conversion's time
+/// went by.
+const REST: u32 = 5;
+
+type Report = Box<dyn Fn(&str) + Send + Sync>;
+
+pub struct Keeper {
+    logs: Place,
+    store: Place,
+    limits: Limits,
+    settings: Arc<Settings>,
+    report: Report,
+    log_dir: String,
+    queue: Arc<Queue>,
+    /// For history files on their way to other storage.
+    temp: Mutex<Option<TempDir>>,
+    /// For one look at a time.
+    looks: Mutex<Looks>,
+    known: Mutex<Known>,
+    shown: watch::Sender<Arc<Library>>,
+}
+
+struct Looks {
+    written: Option<Written>,
+    /// Logs that are none, with the reason, and whether that was reported.
+    odd: Odd,
+}
+
+type Odd = HashMap<OsString, (String, bool)>;
+
+#[derive(Default)]
+struct Known {
+    /// By the name in the folder.
+    logs: BTreeMap<OsString, Log>,
+    /// From our Spark plugin.
+    written: Vec<Arc<OpenApp>>,
+    scanned: Option<i64>,
+    /// What keeps us from the files, also from those of our Spark plugin.
+    problem: Option<Problem>,
+    /// Why nothing can be converted.
+    away: Option<String>,
+    shown: Option<Instant>,
+    /// Whether something changed since then.
+    later: bool,
+}
+
+/// An event log, or the history file that is left of one.
+#[derive(Default)]
+struct Log {
+    /// As the last look found it. `None` when it is gone.
+    log: Option<Arc<EventLog>>,
+    /// When its folder changed. 0 for a single file.
+    folder: i64,
+    /// What its start says, until it is converted.
+    start: Option<Arc<App>>,
+    converted: Option<Converted>,
+    /// Why this state of the log can't be converted.
+    problem: Option<String>,
+    /// Whether it failed in a way that can pass. The next look tries it again, and until then nobody
+    /// else does, as many may wait for it.
+    again: bool,
+    /// How often the storage gave no answer for it.
+    missed: usize,
+    /// What was reported last.
+    told: Option<String>,
+}
+
+struct Converted {
+    app: Arc<OpenApp>,
+    /// That of `app`. When the log grew, with a new time of the last update.
+    info: Arc<App>,
+    /// The state of the log it was made from.
+    of: Option<Arc<EventLog>>,
+    took: Duration,
+    at: Instant,
+}
+
+impl Converted {
+    fn new(mut app: OpenApp, of: Option<Arc<EventLog>>, settings: &Arc<Settings>) -> Self {
+        app.settings = settings.clone();
+        let info = Arc::new(app.info.clone());
+        Self { app: Arc::new(app), info, of, took: Duration::ZERO, at: Instant::now() }
+    }
+}
+
+/// What keeps us from the files, and whether the storage didn't answer.
+#[derive(Clone, PartialEq)]
+struct Problem {
+    text: String,
+    away: bool,
+}
+
+impl Log {
+    fn stale(&self) -> bool {
+        self.log.is_some() && self.converted.as_ref().is_some_and(|made| made.of != self.log)
+    }
+
+    /// Whether it may be converted now. One that keeps growing has to wait after the last time.
+    fn has_rested(&self, log: &EventLog) -> bool {
+        let Some(made) = &self.converted else { return true };
+        let is_small = made.of.as_ref().is_none_or(|log| log.size <= SMALL);
+        self.stale() && (log.completed || is_small || made.at.elapsed() >= made.took * REST)
+    }
+
+    /// What the queue needs, when it is to be converted without being asked. A log in progress would
+    /// never be done.
+    fn due(&self, name: &OsStr) -> Option<Due> {
+        let log = self.log.as_ref()?;
+        let due = self.problem.is_none()
+            && !self.again
+            && (self.converted.is_none() || (self.stale() && log.completed));
+        due.then(|| (name.to_owned(), log.clone(), self.missed > 0))
+    }
+}
+
+type Due = (OsString, Arc<EventLog>, bool);
+
+/// What a look finds out about a log.
+struct Found {
+    name: OsString,
+    folder: i64,
+    log: Arc<EventLog>,
+}
+
+/// What there is of a new log.
+enum Before {
+    Stored(Box<OpenApp>),
+    Start(Option<Box<App>>),
+}
+
+impl Keeper {
+    /// `written` is the folder of our Spark plugin.
+    pub fn new(
+        logs: Place,
+        store: Place,
+        written: Option<Place>,
+        limits: &Limits,
+        settings: Settings,
+        report: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let log_dir = match logs.local() {
+            Some(path) => std::fs::canonicalize(path)
+                .with_context(|| format!("open {}", path.display()))?
+                .display()
+                .to_string(),
+            None => logs.to_string(),
+        };
+        let queue = Arc::<Queue>::default();
+        let library =
+            Library { log_dir: log_dir.clone(), queue: queue.clone(), ..Library::default() };
+        Ok(Self {
+            logs,
+            store,
+            limits: limits.clone(),
+            settings: Arc::new(settings),
+            report: Box::new(report),
+            log_dir,
+            queue,
+            temp: Mutex::default(),
+            looks: Mutex::new(Looks { written: written.map(Written::new), odd: HashMap::new() }),
+            known: Mutex::default(),
+            shown: watch::Sender::new(Arc::new(library)),
+        })
+    }
+
+    pub fn library(&self) -> Arc<Library> {
+        self.shown.borrow().clone()
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Looks for logs and files of our Spark plugin that are new, changed or gone. What can't be read
+    /// stays as it was. The error is only for a folder of event logs that is not there.
+    pub fn look(&self) -> Result<()> {
+        let mut looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        let looks = &mut *looks;
+        let scanned = crate::now();
+        let logs = self.look_at_logs(&mut looks.odd, scanned);
+        let gone = matches!(&logs, Err(error) if is_not_found(error));
+        let listed = logs.is_ok();
+        let mut problem = logs.err();
+        if gone && self.known().scanned.is_none() {
+            return Err(problem.expect("the folder is gone"));
+        }
+        if problem.is_none() && self.known().away.is_some() {
+            // Perhaps only the folder of the history files, which a look doesn't need.
+            problem = self.check().err();
+        }
+        let away =
+            problem.as_ref().filter(|error| is_away(error)).map(|error| format!("{error:#}"));
+        if let Some(written) = &mut looks.written {
+            let done = written.look(&self.settings, &self.report);
+            problem = problem.or(done.err());
+            self.known().written = written.apps().cloned().collect();
+        }
+        let mut known = self.known();
+        self.pause(&mut known, away);
+        if listed {
+            known.scanned = Some(scanned);
+        }
+        self.queue.found(0);
+        self.tell(&mut known, problem);
+        self.show(&mut known);
+        Ok(())
+    }
+
+    /// Fails when the storage is away, and not only some of the files.
+    fn check(&self) -> Result<()> {
+        self.logs.entry()?;
+        self.store.entry()?;
+        Ok(())
+    }
+
+    /// Reports a problem, but not again when it is still there. While the storage is away, each try
+    /// can fail in another way.
+    fn tell(&self, known: &mut Known, error: Option<Error>) {
+        let problem = error.map(|error| {
+            let away = is_away(&error);
+            let again = if away { ". This is tried again until the storage answers" } else { "" };
+            Problem { text: format!("{error:#}{again}"), away }
+        });
+        if let Some(new) = &problem
+            && !known.problem.as_ref().is_some_and(|old| old == new || (old.away && new.away))
+        {
+            (self.report)(&new.text);
+        }
+        known.problem = problem;
+    }
+
+    /// Nothing is converted while the storage of the logs or of their history files is away.
+    fn pause(&self, known: &mut Known, away: Option<String>) {
+        self.queue.pause(away.is_some());
+        known.away = away;
+    }
+
+    fn look_at_logs(&self, odd: &mut Odd, scanned: i64) -> Result<()> {
+        // Spark skips hidden files too.
+        let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
+        let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
+        // What fails from here on can be because this look doesn't know yet that the log is gone.
+        for log in self.known().logs.values_mut().filter(|log| log.again) {
+            (log.again, log.problem) = (false, None);
+        }
+        let entries: Vec<Entry> = self.logs.list()?;
+        let first = self.known().scanned.is_none();
+        let old: HashMap<OsString, (i64, Arc<EventLog>)> = {
+            let known = self.known();
+            let there = known.logs.iter();
+            there
+                .filter_map(|(name, one)| Some((name.clone(), (one.folder, one.log.clone()?))))
+                .collect()
+        };
+        let mut there = HashSet::new();
+        let mut found = Vec::new();
+        let mut away = None;
+        let mut add = |name: OsString, folder, log: Result<EventLog>| {
+            there.insert(name.clone());
+            match log {
+                Ok(log) => {
+                    odd.remove(&name);
+                    if old.get(&name).is_none_or(|(_, old)| **old != log) {
+                        found.push(Found { name, folder, log: Arc::new(log) });
+                    }
+                }
+                Err(error) if is_away(&error) => {
+                    away.get_or_insert(error);
+                }
+                Err(error) => {
+                    // Spark may just be making it, so only the second look says so.
+                    let text = format!("skipped {}: {error:#}", name.to_string_lossy());
+                    let before = odd.remove(&name);
+                    let mut told = before.as_ref().is_some_and(|(old, told)| *told && *old == text);
+                    if !told && (first || before.is_some()) {
+                        (self.report)(&text);
+                        told = true;
+                    }
+                    odd.insert(name, (text, told));
+                }
+            }
+        };
+        let mut folders = false;
+        for entry in entries {
+            if entry.folder {
+                folders |= rolling(&entry.name);
+            } else if !hidden(&entry.name) {
+                let log = EventLog::file(self.logs.join(&entry.name), &entry);
+                add(entry.name, 0, Ok(log));
+            }
+        }
+        if folders {
+            let is_known = |folder: &Entry| {
+                old.get(&folder.name)
+                    .is_some_and(|(time, log)| log.completed && *time == folder.modified)
+                    || !rolling(&folder.name)
+            };
+            for (folder, files) in self.logs.folders(&is_known)? {
+                if !rolling(&folder.name) {
+                    continue;
+                }
+                let log = match files {
+                    Ok(None) => match old.get(&folder.name) {
+                        Some((_, log)) => Ok((**log).clone()),
+                        None => continue,
+                    },
+                    Ok(Some(files)) => EventLog::folder(self.logs.join(&folder.name), files),
+                    Err(error) => Err(error),
+                };
+                add(folder.name, folder.modified, log);
+            }
+        }
+        odd.retain(|name, _| there.contains(name));
+        // Spark starts with the newest log too.
+        found.sort_by_cached_key(|found| (Reverse(found.log.modified), found.name.clone()));
+        let mut stored = HashSet::new();
+        if first {
+            stored = self.stored()?;
+            self.queue.found(found.len());
+        }
+        {
+            let mut known = self.known();
+            for (name, log) in known.logs.iter_mut().filter(|(name, _)| !there.contains(*name)) {
+                log.log = None;
+                odd.remove(name);
+            }
+            known.logs.retain(|_, log| log.log.is_some() || log.converted.is_some());
+            self.queue.keep(|name| there.contains(name));
+        }
+        // Logs that were deleted when their history files were there. Those are all that is left.
+        let without: Vec<_> =
+            stored.iter().filter(|name| !there.contains(*name)).cloned().collect();
+        let mut left = Vec::new();
+        for (name, app) in at_once(without, |name| open_converted(&self.store.join(name))) {
+            match app {
+                Ok(app) => {
+                    let converted = Some(Converted::new(app, None, &self.settings));
+                    let log = Log { converted, ..Log::default() };
+                    self.known().logs.insert(name.clone(), log);
+                    left.push(name);
+                }
+                Err(error) if is_away(&error) => {
+                    away.get_or_insert(error);
+                }
+                // Not ours, or damaged, and nothing can be done.
+                Err(_) => {}
+            }
+        }
+        let misses = Misses::default();
+        let mut found = found.into_iter().peekable();
+        while found.peek().is_some() {
+            let part: Vec<_> = found.by_ref().take(PART).collect();
+            let part = at_once(part, |found| match old.contains_key(&found.name) {
+                true => Ok(None),
+                false => {
+                    let stored = !first || stored.contains(&found.name);
+                    misses.count(|| self.before(found, stored)).map(Some)
+                }
+            });
+            let mut known = self.known();
+            let mut due = Vec::new();
+            for (found, before) in part {
+                due.extend(self.apply(&mut known, found, before, scanned, &mut away));
+            }
+            if first {
+                self.queue.found(found.len());
+            }
+            self.queue.add(due);
+            self.show_soon(&mut known);
+        }
+        // The server can have ended before it removed them.
+        for name in left {
+            let old = take_old(&mut self.known(), &name);
+            if let Some((old, new)) = old {
+                remove_old(&self.store.join(old), &new);
+            }
+        }
+        // Also those that failed before, and those of which a conversion missed the change.
+        let known = self.known();
+        self.queue.add(known.logs.iter().filter_map(|(name, log)| log.due(name)).collect());
+        drop(known);
+        // Else only these could not be read, and that is found out again when they are converted.
+        if away.is_some() { self.check() } else { Ok(()) }
+    }
+
+    /// The names of the folders with history files.
+    fn stored(&self) -> Result<HashSet<OsString>> {
+        let there = self.store.entry()?.map(|_| self.store.list()).transpose()?;
+        let there = there.unwrap_or_default().into_iter();
+        Ok(there.map(|entry| entry.name).collect())
+    }
+
+    /// What there is of a log without converting it.
+    fn before(&self, found: &Found, stored: bool) -> Result<Before> {
+        if stored {
+            match open_converted(&self.store.join(&found.name)) {
+                Ok(app) => return Ok(Before::Stored(Box::new(app))),
+                Err(error) if is_away(&error) => return Err(error),
+                // It is not there, or has to be made again.
+                Err(_) => {}
+            }
+        }
+        match caught(|| read_start(&found.log)) {
+            Err(error) if is_away(&error) => Err(error),
+            start => Ok(Before::Start(start.unwrap_or_default().map(Box::new))),
+        }
+    }
+
+    fn apply(
+        &self,
+        known: &mut Known,
+        found: Found,
+        before: Result<Option<Before>>,
+        scanned: i64,
+        away: &mut Option<Error>,
+    ) -> Option<Due> {
+        let Found { name, folder, log } = found;
+        let entry = known.logs.entry(name.clone()).or_default();
+        entry.log = Some(log.clone());
+        entry.folder = folder;
+        (entry.problem, entry.again, entry.missed) = (None, false, 0);
+        match before {
+            Ok(None) => {}
+            Ok(Some(Before::Stored(app))) => {
+                let of = fits(&app.info, &log).then(|| log.clone());
+                entry.converted = Some(Converted::new(*app, of, &self.settings));
+            }
+            Ok(Some(Before::Start(start))) => {
+                entry.start = start.map(|mut start| {
+                    // The rest is only known after the conversion.
+                    start.completed = log.completed;
+                    start.last_updated = if log.completed { log.modified } else { scanned };
+                    start.end_time = if log.completed { log.modified } else { -1 };
+                    start.duration = (start.end_time - start.start_time).max(0);
+                    Arc::new(*start)
+                });
+            }
+            Err(error) => {
+                entry.missed += 1;
+                away.get_or_insert(error);
+            }
+        }
+        if !log.completed
+            && entry.stale()
+            && let Some(converted) = &mut entry.converted
+        {
+            Arc::make_mut(&mut converted.info).last_updated = scanned;
+        }
+        entry.due(&name)
+    }
+
+    /// Puts all together and shows it.
+    fn show(&self, known: &mut Known) {
+        let mut library = Library {
+            log_dir: self.log_dir.clone(),
+            scanned: known.scanned,
+            queue: self.queue.clone(),
+            away: known.away.clone(),
+            ..Library::default()
+        };
+        let mut logs: Vec<_> = known.logs.iter().collect();
+        // When two have the same attempt, the last one stays. Files whose log is gone come first, as
+        // Spark renames a log at its end.
+        logs.sort_by_key(|(name, one)| {
+            (one.log.is_some(), one.log.as_ref().map(|log| Reverse(log.modified)), *name)
+        });
+        for (name, one) in logs {
+            let (info, app) = match (&one.converted, &one.start) {
+                (Some(converted), _) => (converted.info.clone(), Some(converted.app.clone())),
+                (None, Some(start)) => match &one.problem {
+                    Some(problem) => {
+                        library.problems.insert(start.id.clone(), problem.clone());
+                        continue;
+                    }
+                    None => (start.clone(), None),
+                },
+                (None, None) => continue,
+            };
+            let (name, log, stale) = (Some(name.clone()), one.log.clone(), one.stale());
+            library.add(Attempt { info, app, log, name, stale });
+        }
+        for app in &known.written {
+            let info = &app.info;
+            let mut log = None;
+            if let Some(other) = library.find(&info.id, info.attempt_id.as_deref()) {
+                let lacks = !info.completed || info.dropped_events > 0 || !info.stopped.is_empty();
+                if other.info.completed && lacks {
+                    continue;
+                }
+                log = other.log.clone();
+            }
+            let info = Arc::new(info.clone());
+            library.add(Attempt { info, app: Some(app.clone()), log, name: None, stale: false });
+        }
+        (known.shown, known.later) = (Some(Instant::now()), false);
+        self.shown.send_replace(Arc::new(library));
+    }
+
+    /// Converts logs until the process ends. With `asked`, only those that someone waits for.
+    pub fn convert_forever(&self, asked: bool) {
+        loop {
+            let task = self.queue.try_next(asked).unwrap_or_else(|| {
+                self.show_now();
+                self.queue.next(asked)
+            });
+            // The next result can take a while.
+            if task.log.size > SMALL {
+                self.show_now();
+            }
+            self.convert(&task);
+        }
+    }
+
+    /// Shows what changed now, or leaves it for later when the last time is not long ago.
+    fn show_soon(&self, known: &mut Known) {
+        known.later = true;
+        if known.shown.is_none_or(|shown| shown.elapsed() >= PAUSE) {
+            self.show(known);
+        }
+    }
+
+    /// Shows what was left for later.
+    fn show_now(&self) {
+        let mut known = self.known();
+        if known.later {
+            self.show(&mut known);
+        }
+    }
+
+    /// Returns when nothing is left to do now.
+    pub fn convert_all(&self) {
+        while let Some(task) = self.queue.try_next(false) {
+            self.convert(&task);
+        }
+        self.show(&mut self.known());
+    }
+
+    fn convert(&self, task: &Task) {
+        let Task { name, log, read, .. } = task;
+        let start = Instant::now();
+        let done = caught(|| self.convert_one(name, log, read));
+        let took = start.elapsed();
+        // When the storage is away, the other logs would fail too.
+        let away = match &done {
+            Err(error) if is_away(error) => self.check().err(),
+            _ => None,
+        };
+        let mut guard = self.known();
+        let known = &mut *guard;
+        match done {
+            Ok((app, stopped)) => {
+                if let Some(stopped) = stopped {
+                    let name = name.to_string_lossy();
+                    (self.report)(&format!("the rest of {name} was not read: {stopped}"));
+                }
+                let of = Some(log.clone());
+                let converted = Converted { took, ..Converted::new(app, of, &self.settings) };
+                let entry = known.logs.entry(name.clone()).or_default();
+                *entry = Log {
+                    log: entry.log.take(),
+                    folder: entry.folder,
+                    converted: Some(converted),
+                    ..Log::default()
+                };
+            }
+            Err(error) => {
+                if let Some(entry) = known.logs.get_mut(name)
+                    && entry.log.as_ref() == Some(log)
+                {
+                    self.failed(entry, name, log, &error, away.is_some());
+                }
+            }
+        }
+        if let Some(error) = away {
+            self.pause(known, Some(format!("{error:#}")));
+            self.tell(known, Some(error));
+        }
+        let asked = self.queue.finish(name);
+        match asked || self.queue.is_empty() {
+            true => self.show(known),
+            false => self.show_soon(known),
+        }
+        let old = take_old(known, name);
+        drop(guard);
+        if let Some((old, new)) = old {
+            remove_old(&self.store.join(old), &new);
+        }
+    }
+
+    fn failed(&self, entry: &mut Log, name: &OsStr, log: &EventLog, error: &Error, away: bool) {
+        let shown = name.to_string_lossy();
+        entry.again = can_pass(error);
+        // Once can be because the storage was away for a moment, or because Spark renamed the log. Then
+        // the next look finds out.
+        if is_away(error) || is_not_found(error) {
+            entry.missed += 1;
+            if !away && entry.missed > 1 && entry.told.is_none() {
+                let text = format!("{shown} can't be read, and is tried again: {error:#}");
+                (self.report)(&text);
+                entry.told = Some(text);
+            }
+            return;
+        }
+        entry.problem = Some(format!("{error:#}"));
+        // The application may only have started to write it.
+        let has_started = log.completed || entry.start.is_some() || entry.converted.is_some();
+        let text = Some(format!("skipped {shown}: {error:#}"));
+        // A log that grows fails each time in the same way.
+        if has_started && entry.told != text {
+            (self.report)(text.as_deref().unwrap_or_default());
+            entry.told = text;
+        }
+    }
+
+    /// Also returns why the conversion stopped early, if it did.
+    fn convert_one(
+        &self,
+        name: &OsStr,
+        log: &EventLog,
+        read: &Arc<AtomicU64>,
+    ) -> Result<(OpenApp, Option<String>)> {
+        read.store(0, Ordering::Relaxed);
+        let dir = self.store.join(name);
+        let stats = match dir.local() {
+            // The folder is new when the log could never be converted. This keeps one with files.
+            Some(dir) => convert_counted(log, dir, &self.limits, read).inspect_err(|_| {
+                let _ = std::fs::remove_dir(dir);
+            })?,
+            None => {
+                let temp = self.temp()?;
+                let stats = convert_counted(log, temp.path(), &self.limits, read)?;
+                dir.join(FILE_NAME).put(&temp.path().join(FILE_NAME))?;
+                stats
+            }
+        };
+        Ok((open_converted(&dir)?, stats.stopped))
+    }
+
+    /// All of these are in one folder, so that `stop` can remove them.
+    fn temp(&self) -> Result<TempDir> {
+        let mut all = self.temp.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = match &mut *all {
+            Some(all) => all,
+            none => none.insert(tempfile::Builder::new().prefix("shs-").tempdir()?),
+        };
+        Ok(tempfile::tempdir_in(all.path())?)
+    }
+
+    /// Removes the temporary files. The process should end after that.
+    pub fn stop(&self) {
+        self.temp.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    /// Waits until this attempt has a history file, and converts its log before the others. When the
+    /// log only grew, this converts it again, and doesn't wait long. Gives up after `patience`, when
+    /// the log can't be converted, and when the storage is away.
+    pub async fn ready(&self, id: &str, attempt: Option<&str>, patience: Duration) -> Arc<Library> {
+        let start = Instant::now();
+        let mut shown = self.shown.subscribe();
+        loop {
+            let library = shown.borrow_and_update().clone();
+            let Some(found) = library.find(id, attempt) else { return library };
+            let (Some(name), Some(log)) = (&found.name, &found.log) else { return library };
+            let patience = match &found.app {
+                Some(_) if !found.stale || log.size > SMALL => Duration::ZERO,
+                Some(_) => patience.min(PATIENCE),
+                None => patience,
+            };
+            if library.away.is_some() || (found.app.is_some() && !found.stale) {
+                return library;
+            }
+            if !self.ask(name) && found.app.is_some() {
+                return self.library();
+            }
+            let left = patience.saturating_sub(start.elapsed());
+            if left.is_zero() || tokio::time::timeout(left, shown.changed()).await.is_err() {
+                return self.library();
+            }
+        }
+    }
+
+    /// Puts a log before the others. Returns false when it is not converted before the next look, or is
+    /// converted by now, and then shows that.
+    fn ask(&self, name: &OsStr) -> bool {
+        // A conversion also ends under this lock, so none can end in between.
+        let mut known = self.known();
+        if let Some(one) = known.logs.get(name)
+            && let Some(log) = &one.log
+            && one.problem.is_none()
+            && !one.again
+            && one.has_rested(log)
+        {
+            self.queue.ask(name, log);
+            return true;
+        }
+        if known.later {
+            self.show(&mut known);
+        }
+        false
+    }
+
+    /// After an error with `used`, returns whether there is something else by now. The file can have
+    /// been replaced, by us or by another server, or was deleted.
+    pub fn renew(&self, used: &Library, id: &str, attempt: Option<&str>) -> bool {
+        let find = |library: &Library| library.find(id, attempt).cloned();
+        let Some(Attempt { app: Some(used), name, .. }) = find(used) else { return false };
+        let now = find(&self.library());
+        if !now.and_then(|now| now.app).is_some_and(|now| Arc::ptr_eq(&now, &used)) {
+            return true;
+        }
+        let Some(name) = name else { return false };
+        let opened = open_converted(&self.store.join(&name));
+        let mut known = self.known();
+        let Some(one) = known.logs.get_mut(&name) else { return true };
+        // A conversion can have ended meanwhile.
+        if !one.converted.as_ref().is_some_and(|now| Arc::ptr_eq(&now.app, &used)) {
+            self.show(&mut known);
+            return true;
+        }
+        match opened {
+            Ok(app) if app.info == used.info => return false,
+            Ok(app) => {
+                let of = one.log.clone().filter(|log| fits(&app.info, log));
+                one.converted = Some(Converted::new(app, of, &self.settings));
+            }
+            Err(error) if is_away(&error) => return false,
+            Err(_) => {
+                let start = one.converted.take().map(|converted| converted.info);
+                one.start = start;
+            }
+        }
+        self.queue.add(one.due(&name).into_iter().collect());
+        if one.log.is_none() && one.converted.is_none() {
+            known.logs.remove(&name);
+        }
+        self.show(&mut known);
+        true
+    }
+}
+
+/// Whether the same log can be converted later: when the storage is back, someone made room for the
+/// history files, or allowed us to read the log.
+fn can_pass(error: &Error) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
+    let passes = [PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull];
+    is_away(error) || is_not_found(error) || causes.any(|cause| passes.contains(&cause.kind()))
+}
+
+/// Whether the history file was made from this state of the log.
+fn fits(info: &App, log: &EventLog) -> bool {
+    (info.log_modified, info.log_completed) == (log.modified, log.completed)
+        // Older files don't have the size.
+        && [0, log.size as i64].contains(&info.log_size)
+}
+
+fn open_converted(dir: &Place) -> Result<OpenApp> {
+    let mut app = caught(|| OpenApp::open(dir))?;
+    app.reader.advice = ADVICE;
+    Ok(app)
+}
+
+/// Spark takes the end off a log's name when the application ends. Forgets the history file of the
+/// log with its old name when there is one for the new name, and returns both.
+fn take_old(known: &mut Known, name: &OsStr) -> Option<(OsString, Arc<OpenApp>)> {
+    let name = name.to_string_lossy();
+    let new = OsString::from(name.strip_suffix(IN_PROGRESS).unwrap_or(&name));
+    let mut old = new.clone();
+    old.push(IN_PROGRESS);
+    let new = known.logs.get(&new)?.converted.as_ref()?.app.clone();
+    let left = known.logs.get(&old)?;
+    // Spark can leave both, and then each has its history file.
+    if left.log.is_some() || !left.converted.as_ref().is_some_and(|left| same(&left.app, &new)) {
+        return None;
+    }
+    known.logs.remove(&old);
+    Some((old, new))
+}
+
+/// Removes the history file that was made before the application ended. A file that is not of the same
+/// application attempt is not ours, so it stays, and so does a folder with other files.
+fn remove_old(dir: &Place, app: &OpenApp) {
+    if let Ok(old) = OpenApp::open(dir)
+        && same(&old, app)
+        && dir.join(FILE_NAME).remove().is_ok()
+    {
+        let _ = dir.remove();
+    }
+}
+
+/// Whether both are of the same application attempt.
+fn same(one: &OpenApp, other: &OpenApp) -> bool {
+    (&one.info.id, one.attempt()) == (&other.info.id, other.attempt())
+}
