@@ -1191,6 +1191,23 @@ fn a_file_of_the_plugin_is_shown_until_the_log_is_converted() {
     assert!(!server.refresh_well().find("app", None).unwrap().stale);
 }
 
+#[test]
+fn a_name_that_is_no_text_is_renamed_too() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    let running = std::ffi::OsStr::from_bytes(b"app\xff.inprogress");
+    let done = std::ffi::OsStr::from_bytes(b"app\xff");
+    fs::write(logs.join(running), START).unwrap();
+    let server = Server::new(&logs, &store, None);
+    server.refresh_well();
+    assert!(store.join(running).exists());
+    fs::rename(logs.join(running), logs.join(done)).unwrap();
+    server.refresh_well();
+    assert!(store.join(done).exists() && !store.join(running).exists());
+}
+
 /// Two servers can have read a different part of a log that was growing.
 #[test]
 fn a_history_file_with_other_blocks_is_opened_again() {

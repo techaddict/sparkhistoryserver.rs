@@ -17,6 +17,7 @@ use shs_replay::log::{EventLog, IN_PROGRESS};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -919,8 +920,9 @@ fn open_converted(dir: &Place) -> Result<OpenApp> {
 /// Spark takes the end off a log's name when the application ends. Forgets the history file of the
 /// log with its old name when there is one for the new name, and returns both.
 fn take_old(known: &mut Known, name: &OsStr) -> Option<(OsString, Arc<OpenApp>)> {
-    let name = name.to_string_lossy();
-    let new = OsString::from(name.strip_suffix(IN_PROGRESS).unwrap_or(&name));
+    let name = name.as_bytes();
+    let new = name.strip_suffix(IN_PROGRESS.as_bytes()).unwrap_or(name);
+    let new = OsStr::from_bytes(new).to_owned();
     let mut old = new.clone();
     old.push(IN_PROGRESS);
     let new = known.logs.get(&new)?.converted.as_ref()?.app.clone();
