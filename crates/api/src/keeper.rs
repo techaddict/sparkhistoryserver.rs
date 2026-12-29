@@ -599,8 +599,19 @@ impl Keeper {
                 },
                 (None, None) => continue,
             };
-            let (name, log, stale) = (Some(name.clone()), one.log.clone(), one.stale());
-            library.add(Attempt { info, app, log, name, stale });
+            let name = Some(name.clone());
+            let file = name.clone().filter(|_| app.is_some());
+            let mut new =
+                Attempt { info, app, log: one.log.clone(), name, file, stale: one.stale() };
+            // Until this log is converted, there can be what was made from it when it had another
+            // name.
+            if new.app.is_none()
+                && let Some(old) = library.find(&new.info.id, new.info.attempt_id.as_deref())
+                && old.app.is_some()
+            {
+                (new.app, new.file, new.stale) = (old.app.clone(), old.file.clone(), true);
+            }
+            library.add(new);
         }
         for app in &known.written {
             let info = &app.info;
@@ -608,12 +619,16 @@ impl Keeper {
             if let Some(other) = library.find(&info.id, info.attempt_id.as_deref()) {
                 let lacks = !info.completed || info.dropped_events > 0 || !info.stopped.is_empty();
                 if other.info.completed && lacks {
+                    if other.app.is_none() {
+                        let app = Some(app.clone());
+                        library.add(Attempt { app, stale: true, ..other.clone() });
+                    }
                     continue;
                 }
                 log = other.log.clone();
             }
-            let info = Arc::new(info.clone());
-            library.add(Attempt { info, app: Some(app.clone()), log, name: None, stale: false });
+            let (info, app) = (Arc::new(info.clone()), Some(app.clone()));
+            library.add(Attempt { info, app, log, name: None, file: None, stale: false });
         }
         (known.shown, known.later) = (Some(Instant::now()), false);
         self.shown.send_replace(Arc::new(library));
@@ -833,12 +848,12 @@ impl Keeper {
     /// been replaced, by us or by another server, or was deleted.
     pub fn renew(&self, used: &Library, id: &str, attempt: Option<&str>) -> bool {
         let find = |library: &Library| library.find(id, attempt).cloned();
-        let Some(Attempt { app: Some(used), name, .. }) = find(used) else { return false };
+        let Some(Attempt { app: Some(used), file, .. }) = find(used) else { return false };
         let now = find(&self.library());
         if !now.and_then(|now| now.app).is_some_and(|now| Arc::ptr_eq(&now, &used)) {
             return true;
         }
-        let Some(name) = name else { return false };
+        let Some(name) = file else { return false };
         let opened = open_converted(&self.store.join(&name));
         let mut known = self.known();
         let Some(one) = known.logs.get_mut(&name) else { return true };

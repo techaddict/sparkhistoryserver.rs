@@ -38,6 +38,9 @@ pub struct Attempt {
     pub log: Option<Arc<EventLog>>,
     /// The name of the event log that the history file is made from. `None` for one of our plugin.
     pub name: Option<OsString>,
+    /// The folder of the history file. This is another one while the log was renamed and not converted
+    /// again since then.
+    pub file: Option<OsString>,
     /// Whether the log changed since then.
     pub stale: bool,
 }

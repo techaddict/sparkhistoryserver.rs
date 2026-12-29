@@ -1143,6 +1143,54 @@ fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
     assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
 }
 
+#[test]
+fn an_application_can_be_opened_after_its_log_was_renamed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app.inprogress"), [START, ENVIRONMENT].concat()).unwrap();
+    let server = Server::new(&logs, &store, None);
+    server.refresh_well();
+    fs::write(logs.join("app.inprogress"), [START, ENVIRONMENT, END].concat()).unwrap();
+    fs::rename(logs.join("app.inprogress"), logs.join("app")).unwrap();
+    // Also when the server starts just then.
+    let environment =
+        |library: &Library| get(library, "/api/v1/applications/app/environment", "").status;
+    for server in [&server, &Server::new(&logs, &store, None)] {
+        server.keeper.look().unwrap();
+        let library = server.keeper.library();
+        assert_eq!(environment(&library), 200);
+        let attempt = library.find("app", None).unwrap();
+        assert!(attempt.stale && attempt.info.completed);
+    }
+    // Someone deletes the old history file.
+    let used = server.keeper.library();
+    fs::remove_dir_all(store.join("app.inprogress")).unwrap();
+    assert!(server.keeper.renew(&used, "app", None));
+    let library = server.keeper.library();
+    assert!(library.find("app", None).unwrap().app.is_none());
+    let library = server.ready("app", None);
+    assert_eq!(environment(&library), 200);
+    let attempt = library.find("app", None).unwrap();
+    assert!(!attempt.stale && attempt.info.end_time == 9);
+}
+
+/// Our plugin's file is all there is then.
+#[test]
+fn a_file_of_the_plugin_is_shown_until_the_log_is_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, plugin) = (dir.path().join("logs"), dir.path().join("plugin"));
+    fs::create_dir_all(&logs).unwrap();
+    written(&plugin, "app", &[START.trim()], false);
+    fs::write(logs.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let server = Server::new(&logs, &dir.path().join("store"), Some((&plugin).into()));
+    server.keeper.look().unwrap();
+    let library = server.keeper.library();
+    let attempt = library.find("app", None).unwrap();
+    assert!(attempt.stale && attempt.app.is_some() && attempt.info.completed);
+    assert!(!server.refresh_well().find("app", None).unwrap().stale);
+}
+
 /// Two servers can have read a different part of a log that was growing.
 #[test]
 fn a_history_file_with_other_blocks_is_opened_again() {
