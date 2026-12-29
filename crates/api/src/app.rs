@@ -16,10 +16,12 @@ use shs_format::proto::{
 };
 use shs_format::tasks::TaskBlock;
 use std::collections::HashSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 const JOB_STATUSES: [&str; 4] = ["RUNNING", "SUCCEEDED", "FAILED", "UNKNOWN"];
 const DRIVER: &str = "driver";
+/// Until an application gets the settings of the server. One for all, as each takes some memory.
+static DEFAULT: LazyLock<Arc<Settings>> = LazyLock::new(Arc::default);
 
 /// An open history file.
 pub struct OpenApp {
@@ -56,7 +58,7 @@ impl OpenApp {
             dropped_tasks,
             dropped_graphs,
             sections: OnceLock::new(),
-            settings: Arc::default(),
+            settings: DEFAULT.clone(),
         })
     }
 

@@ -1261,6 +1261,43 @@ fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
     assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
 }
 
+/// Thousands of small logs would keep the server busy while a disk is full.
+#[test]
+fn logs_that_fail_again_and_again_rest() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), START).unwrap();
+    fake.fail(|asked| asked.starts_with("put ").then(|| ErrorKind::StorageFull.into()));
+    let server = Server::new(&logs, &store, None);
+    for _ in 0..10 {
+        server.refresh();
+    }
+    let puts =
+        || fake.asked.lock().unwrap().iter().filter(|asked| asked.starts_with("put ")).count();
+    assert_eq!(puts(), 4);
+    // When another log can be converted, there is room again.
+    fake.fail(|_| None);
+    assert!(server.refresh().attempt("app", None).is_none());
+    fs::write(fake.dir.path().join("logs/b"), START.replace("\"app\"", "\"b\"")).unwrap();
+    assert!(server.refresh().attempt("b", None).is_some());
+    assert!(server.refresh().attempt("app", None).is_some());
+}
+
+/// The answer for an application says why it isn't there yet.
+#[test]
+fn a_folder_that_may_not_be_listed_is_the_reason_at_the_start() {
+    let (fake, base) = Fake::new();
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fake.fail(|asked| asked.starts_with("list /logs").then(|| ErrorKind::PermissionDenied.into()));
+    let server = Server::new(base.join("logs"), base.join("store"), None);
+    let _ = server.keeper.look();
+    let away = server.keeper.library().away.clone().unwrap();
+    assert!(away.contains("logs"), "{away}");
+    fake.fail(|_| None);
+    assert_eq!(server.refresh().away, None);
+}
+
 /// A large log would keep a thread busy all the time.
 #[test]
 fn a_long_conversion_that_failed_is_not_repeated_at_once() {

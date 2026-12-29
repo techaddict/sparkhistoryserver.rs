@@ -48,6 +48,11 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// went by, and neither is one whose conversion failed after more than `LONG`.
 const REST: u32 = 5;
 const LONG: Duration = Duration::from_secs(1);
+/// So many failures in a row may each be tried again at the next look. After that the log rests, each
+/// time twice as long, as a full disk or a lack of rights can stay for days.
+const QUICK: u32 = 3;
+const FIRST_REST: Duration = Duration::from_secs(10);
+const LONGEST_REST: Duration = Duration::from_secs(600);
 /// After so many tries that could not open the history file of a log, the log is converted again, as
 /// HDFS can have lost the blocks of this file. That is done once, and not while many files have no
 /// answer.
@@ -108,6 +113,8 @@ struct Known {
     took: Duration,
     /// When to show what changed since then.
     show_at: Option<Instant>,
+    /// Whether some logs rest after `QUICK` failures.
+    resting: bool,
 }
 
 /// An event log, or the history file that is left of one.
@@ -136,6 +143,8 @@ struct Log {
     /// Set when it failed in a way that can pass. The first look after this time tries it again, and
     /// until then nobody else does, as many may wait for it.
     again: Option<Instant>,
+    /// How often that was because of a full disk or missing rights, in a row.
+    failures: u32,
     /// How often the storage gave no answer for it.
     missed: usize,
     /// How often its new history file could not be opened.
@@ -487,7 +496,9 @@ impl Keeper {
             self.queue.add(due);
             self.show_after(&mut known, PAUSE);
         };
-        take(changed);
+        if !changed.is_empty() {
+            take(changed);
+        }
         let gave_up = self.read(&files, starts, take);
 
         // Also when the server ended before it could remove them.
@@ -810,11 +821,14 @@ impl Keeper {
     /// Puts all together and shows it.
     fn show(&self, known: &mut Known) {
         let start = Instant::now();
+        // Before the first look is done, any problem holds up all applications.
+        let problem = known.problem.as_ref().filter(|_| known.scanned.is_none());
+        let away = known.away.as_ref().or(problem.map(|problem| &problem.text)).cloned();
         let mut library = Library {
             log_dir: self.log_dir.clone(),
             scanned: known.scanned,
             queue: self.queue.clone(),
-            away: known.away.clone(),
+            away,
             ..Library::default()
         };
         let mut logs: Vec<_> = known.logs.iter().collect();
@@ -991,6 +1005,13 @@ impl Keeper {
                     converted: Some(converted),
                     ..Log::default()
                 };
+                // Then there may be room for the others too.
+                if std::mem::take(&mut known.resting) {
+                    let rests = |log: &&mut Log| log.again.is_some() && log.failures > QUICK;
+                    for log in known.logs.values_mut().filter(rests) {
+                        log.again = Some(Instant::now());
+                    }
+                }
             }
             Err(error) => {
                 if let Some(entry) = known.logs.get_mut(name) {
@@ -1007,6 +1028,9 @@ impl Keeper {
                     }
                     // Also when it grew meanwhile, as that would fail again too.
                     if !is_made && (entry.again.is_some() || (is_long && can_pass(&error))) {
+                        entry.failures += u32::from(!is_for_now(&error) && !is_not_found(&error));
+                        known.resting |= entry.failures > QUICK;
+                        let rest = rest.max(rest_after(entry.failures));
                         entry.again = Some(Instant::now() + rest);
                     }
                 }
@@ -1221,6 +1245,11 @@ impl std::fmt::Display for Unopened {
 /// How many tries this error is of.
 fn tried(error: &Error) -> usize {
     usize::from(!error.is::<Untried>())
+}
+
+fn rest_after(failures: u32) -> Duration {
+    let Some(doubled) = failures.checked_sub(QUICK + 1) else { return Duration::ZERO };
+    (FIRST_REST * (1 << doubled.min(10))).min(LONGEST_REST)
 }
 
 /// Whether the storage didn't answer, or the server had no more open files or memory. The next look
