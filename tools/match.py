@@ -198,8 +198,8 @@ def listed(urls, servers, work):
         try:
             now = [applications(url) for url in urls]
             work_left = [url for url in urls if busy(url)]
-        except (urllib.error.URLError, ConnectionError):
-            now, work_left = None, urls  # not started yet
+        except (urllib.error.URLError, ConnectionError, json.JSONDecodeError):
+            now, work_left = None, urls  # not started yet: Spark's server first answers with another page
         state = now and [{name: len(app["attempts"]) for name, app in apps.items()} for apps in now], work_left
         if state != last:
             since, last = time.time(), state
