@@ -21,6 +21,7 @@ pub struct Settings {
     /// The path under which a proxy shows this server, whatever a request says.
     pub proxy_base: Option<String>,
     /// The folder with the server's own log, as Spark's scripts set it in `SPARK_LOG_DIR`.
+    /// Without one, the log page shows the server's last messages.
     pub log_dir: Option<String>,
 }
 

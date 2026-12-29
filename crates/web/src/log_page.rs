@@ -3,18 +3,21 @@ use crate::layout::{Needs, module, server_page};
 use crate::request::{Request, Result, number};
 use crate::text::{encode_url, text};
 use anyhow::{Context, anyhow};
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::GzDecoder;
 use maud::{Markup, PreEscaped, html};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// Where Spark looks when `SPARK_LOG_DIR` is not set.
-const DEFAULT_DIR: &str = "logs/";
 const DEFAULT_BYTES: i32 = 100 * 1024;
-/// The most that one answer has, as it is made in memory.
+/// The most that one page has, with buttons for the rest. It is made in memory, and takes several
+/// times the size of the text.
+const MOST_OF_PAGE: i32 = 1 << 20;
+/// The most that the page's script gets at once. "Load New" asks for everything new in one piece, so
+/// what is above this would be missing on the page.
 const MOST: i32 = 16 << 20;
 
 /// A part of the log.
@@ -28,7 +31,7 @@ struct Part {
 
 pub fn show(request: &Request) -> Result<Markup> {
     let (offset, length) = wanted(request)?;
-    let Part { text: log, start, end, all } = read(request, offset, length);
+    let Part { text: log, start, end, all } = read(request, offset, length.min(MOST_OF_PAGE));
     let size = end - start;
     let kind = request.param("logType").unwrap_or("null");
     let encoded = encode_url(kind);
@@ -59,16 +62,16 @@ pub fn show(request: &Request) -> Result<Markup> {
 
 /// The text that the page's script loads.
 pub fn plain(request: &Request) -> Result<String> {
-    let Part { text, start, end, all } = {
-        let (offset, length) = wanted(request)?;
-        read(request, offset, length)
-    };
-    let dir = request.site.settings.log_dir.as_deref().unwrap_or(DEFAULT_DIR);
+    let (offset, length) = wanted(request)?;
+    let Part { mut text, start, end, all } = read(request, offset, length);
+    let dir = request.site.settings.log_dir.as_deref().unwrap_or_default();
     let kind = request.param("logType").unwrap_or("null");
-    Ok(format!("==== Bytes {start}-{end} of {all} of {dir}{kind} ====\n{text}"))
+    // Not a second text, as it can be large.
+    text.insert_str(0, &format!("==== Bytes {start}-{end} of {all} of {dir}{kind} ====\n"));
+    Ok(text)
 }
 
-/// The offset and the length. The page's script gets the same length, as it would leave out text if
+/// The offset and the length. The page's script gets this length, as it would leave out text if
 /// it asked for more than it gets.
 fn wanted(request: &Request) -> Result<(Option<i64>, i32)> {
     let offset = request.param("offset").map(number).transpose()?;
@@ -84,13 +87,13 @@ fn read(request: &Request, offset: Option<i64>, length: i32) -> Part {
             return nothing(text.into());
         }
     };
-    let dir = &request.site.settings.log_dir;
-    let part = match dir.as_deref().unwrap_or(DEFAULT_DIR) {
-        // Not every server is started by a script that keeps its output.
-        dir if request.site.settings.log_dir.is_none() && !Path::new(dir).is_dir() => {
-            kept(offset, length)
+    let part = match &request.site.settings.log_dir {
+        Some(dir) => {
+            files(Path::new(dir), kind).and_then(|files| read_files(&files, offset, length))
         }
-        dir => files(Path::new(dir), kind).and_then(|files| read_files(&files, offset, length)),
+        // Not every server is started by a script that keeps its output. Spark looks in `logs` then,
+        // but nothing of ours writes there, and it can be the folder of event logs.
+        None => kept(offset, length),
     };
     part.unwrap_or_else(|error| nothing(format!("Error getting logs due to exception: {error:#}")))
 }
@@ -141,7 +144,8 @@ fn files(dir: &Path, kind: &str) -> anyhow::Result<Vec<PathBuf>> {
 fn read_files(files: &[PathBuf], offset: Option<i64>, length: i32) -> anyhow::Result<Part> {
     let sizes: Vec<u64> = files.iter().map(|file| size(file)).collect::<anyhow::Result<_>>()?;
     let (start, end) = range(sizes.iter().sum(), offset, length)?;
-    let (mut bytes, mut before) = (Vec::new(), 0);
+    // With room for the line that comes before the text.
+    let (mut bytes, mut before) = (Vec::with_capacity((end - start) as usize + 1024), 0);
     for (file, size) in files.iter().zip(&sizes) {
         let (from, to) =
             (start.max(before) - before, end.min(before + size).saturating_sub(before));
@@ -152,34 +156,77 @@ fn read_files(files: &[PathBuf], offset: Option<i64>, length: i32) -> anyhow::Re
         }
         before += size;
     }
-    Ok(Part { text: String::from_utf8_lossy(&bytes).into(), start, end, all: before })
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    Ok(Part { text, start, end, all: before })
 }
 
 fn is_packed(file: &Path) -> bool {
     file.extension().is_some_and(|end| end == "gz")
 }
 
+/// The text of a packed file. Like Java, this reads every part that `gzip` appended, and ignores what
+/// else follows, such as zeros.
+struct Unpacked(Option<GzDecoder<BufReader<File>>>);
+
+impl Unpacked {
+    fn new(file: File) -> Self {
+        Self(Some(GzDecoder::new(BufReader::new(file))))
+    }
+}
+
+impl Read for Unpacked {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        while !buffer.is_empty()
+            && let Some(part) = &mut self.0
+        {
+            let count = part.read(buffer)?;
+            if count > 0 {
+                return Ok(count);
+            }
+            let rest = self.0.take().map(GzDecoder::into_inner);
+            self.0 = rest.map(GzDecoder::new).filter(|part| part.header().is_some());
+        }
+        Ok(0)
+    }
+}
+
+/// The size of a packed file and when it changed, in seconds and nanoseconds. Another file with its
+/// name can have the same size.
+type State = (u64, i64, i64);
+/// The sizes of the texts of packed files. Empty while the file is read.
+type Known = BTreeMap<PathBuf, (State, Arc<Mutex<Option<u64>>>)>;
+
+/// Where the size of this file's text is or comes.
+fn known_size(known: &mut Known, file: &Path, state: State) -> Arc<Mutex<Option<u64>>> {
+    if let Some((of, size)) = known.get(file)
+        && *of == state
+    {
+        return size.clone();
+    }
+    // Names have the time, so there are always new ones.
+    known.retain(|file, _| file.exists());
+    let size = Arc::default();
+    known.insert(file.to_owned(), (state, Arc::clone(&size)));
+    size
+}
+
 /// The size of the text. For a packed file it is only known after reading it, which is done once, also
 /// when several ask at the same time.
 fn size(file: &Path) -> anyhow::Result<u64> {
-    type Known = BTreeMap<(PathBuf, u64), Arc<Mutex<Option<u64>>>>;
     static KNOWN: Mutex<Known> = Mutex::new(BTreeMap::new());
     let context = || format!("read {}", file.display());
-    let packed = std::fs::metadata(file).with_context(context)?.len();
+    let now = std::fs::metadata(file).with_context(context)?;
     if !is_packed(file) {
-        return Ok(packed);
+        return Ok(now.len());
     }
-    let known = KNOWN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry((file.to_owned(), packed))
-        .or_default()
-        .clone();
+    let state = (now.len(), now.ctime(), now.ctime_nsec());
+    let known = known_size(&mut KNOWN.lock().unwrap_or_else(PoisonError::into_inner), file, state);
     let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(size) = *known {
         return Ok(size);
     }
-    let mut input = MultiGzDecoder::new(File::open(file).with_context(context)?);
+    let mut input = Unpacked::new(File::open(file).with_context(context)?);
     let size = std::io::copy(&mut input, &mut std::io::sink()).with_context(context)?;
     *known = Some(size);
     Ok(size)
@@ -192,7 +239,29 @@ fn open_at(file: &Path, start: u64) -> std::io::Result<Box<dyn Read>> {
         input.seek(SeekFrom::Start(start))?;
         return Ok(Box::new(input));
     }
-    let mut input = MultiGzDecoder::new(input);
+    let mut input = Unpacked::new(input);
     std::io::copy(&mut (&mut input).take(start), &mut std::io::sink())?;
     Ok(Box::new(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_of_files_that_are_gone_are_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut known = Known::new();
+        let file = |number| dir.path().join(format!("stdout-{number}.gz"));
+        for number in 0..20 {
+            std::fs::write(file(number), "").unwrap();
+            let size = known_size(&mut known, &file(number), (1, 1, 1));
+            assert!(Arc::ptr_eq(&size, &known_size(&mut known, &file(number), (1, 1, 1))));
+            assert!(!Arc::ptr_eq(&size, &known_size(&mut known, &file(number), (1, 1, 2))));
+            if number > 1 {
+                std::fs::remove_file(file(number)).unwrap();
+            }
+        }
+        assert_eq!(known.len(), 3);
+    }
 }

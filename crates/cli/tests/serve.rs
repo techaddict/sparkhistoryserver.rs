@@ -1,5 +1,6 @@
 //! The program itself: how it starts and ends.
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 
 fn serve(logs: &str, store: &str) -> Child {
@@ -50,4 +51,27 @@ fn it_ends_without_a_folder_of_logs() {
     let mut text = String::new();
     server.stderr.take().unwrap().read_to_string(&mut text).unwrap();
     assert!(text.contains("No such file") && text.contains("logs"), "{text}");
+}
+
+/// `shs serve logs store` has event logs in the folder where Spark would look for the server's log.
+#[test]
+fn it_shows_its_messages_also_next_to_a_folder_with_that_name() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("logs")).unwrap();
+    std::fs::write(dir.path().join("logs/x.out"), "no log of ours").unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_shs"));
+    command.args(["serve", "logs", "store", "127.0.0.1:0"]).env_remove("SPARK_LOG_DIR");
+    let mut server = command.current_dir(&dir).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(server.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let address = line.trim().strip_prefix("listening on http://").unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    client
+        .write_all(b"GET /log/?self&logType=out HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    assert!(answer.contains(&format!("Z {line}")) && !answer.contains("no log"), "{answer}");
 }

@@ -19,12 +19,16 @@ fn server(dir: &Path) -> (Site, TempDir) {
     (site, store)
 }
 
+fn packed(text: &str) -> Vec<u8> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    packed.write_all(text.as_bytes()).unwrap();
+    packed.finish().unwrap()
+}
+
 #[test]
 fn a_part_of_the_log_can_span_files() {
     let dir = tempfile::tempdir().unwrap();
-    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
-    packed.write_all(b"0123").unwrap();
-    fs::write(dir.path().join("stdout--1.gz"), packed.finish().unwrap()).unwrap();
+    fs::write(dir.path().join("stdout--1.gz"), packed("0123")).unwrap();
     fs::write(dir.path().join("stdout--2"), "4567").unwrap();
     fs::write(dir.path().join("stdout"), "89<b>").unwrap();
     fs::write(dir.path().join("history.out"), "a\nb\n").unwrap();
@@ -87,13 +91,7 @@ fn only_files_of_the_folder_are_read() {
 #[test]
 fn a_packed_file_can_have_several_parts() {
     let dir = tempfile::tempdir().unwrap();
-    let mut packed = Vec::new();
-    for text in ["one ", "two"] {
-        let mut part = GzEncoder::new(packed, Compression::fast());
-        part.write_all(text.as_bytes()).unwrap();
-        packed = part.finish().unwrap();
-    }
-    fs::write(dir.path().join("stdout-1.gz"), &packed).unwrap();
+    fs::write(dir.path().join("stdout-1.gz"), [packed("one "), packed("two")].concat()).unwrap();
     // The one that is not packed comes first, whatever the order in the folder is.
     fs::write(dir.path().join("stdout-1"), "zero ").unwrap();
     let (site, _store) = server(dir.path());
@@ -104,6 +102,7 @@ fn a_packed_file_can_have_several_parts() {
 #[test]
 fn a_huge_length_gives_the_end_of_the_log() {
     const MOST: u64 = 16 << 20;
+    const MOST_OF_PAGE: u64 = 1 << 20;
     let dir = tempfile::tempdir().unwrap();
     let mut file = fs::File::create(dir.path().join("stdout")).unwrap();
     file.set_len(3 * MOST).unwrap();
@@ -115,9 +114,47 @@ fn a_huge_length_gives_the_end_of_the_log() {
     assert!(text.starts_with(&format!("==== Bytes {start}-{end} of {end} of")));
     assert!(text.ends_with("end"));
     let page = get(&site, "/logPage/?logType=stdout&byteLength=2147483647");
-    let script =
-        format!("initLogPage('?self&logType=stdout', {MOST}, {start}, {end}, {end}, {MOST});");
-    assert!(page.contains(&script));
+    let start = end - MOST_OF_PAGE;
+    let script = format!(
+        "initLogPage('?self&logType=stdout', {MOST_OF_PAGE}, {start}, {end}, {end}, {MOST});"
+    );
+    assert!(page.contains(&script) && page.contains("end</pre>"));
+    // What "Load More" asks for then ends where the page starts.
+    let offset = start - MOST;
+    let text = get(&site, &format!("/log/?logType=stdout&offset={offset}&byteLength={MOST}"));
+    assert!(text.starts_with(&format!("==== Bytes {offset}-{start} of {end} of")));
+}
+
+/// Java ignores what follows the packed text, such as zeros.
+#[test]
+fn a_packed_file_can_have_more_after_its_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("stdout-1.gz");
+    let (site, _store) = server(dir.path());
+    for more in [&[0][..], &[0; 100_000], b"text that is not packed", &[0x1f, 0x8b, 8]] {
+        fs::write(&file, [&packed("one "), &packed("two"), more].concat()).unwrap();
+        assert!(get(&site, "/log/?logType=stdout").ends_with("====\none two"));
+        assert!(get(&site, "/log/?logType=stdout&offset=5&byteLength=1").ends_with("====\nw"));
+    }
+    for broken in [b"zeros".to_vec(), Vec::new(), packed("one")[..15].to_vec()] {
+        fs::write(&file, broken).unwrap();
+        assert!(get(&site, "/log/?logType=stdout").contains("Error getting logs due to"));
+    }
+}
+
+#[test]
+fn a_packed_file_can_be_replaced_by_one_of_the_same_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("stdout-1.gz");
+    let (site, _store) = server(dir.path());
+    let (short, long) = (packed(&"a".repeat(1000)), packed(&"a".repeat(1010)));
+    assert_eq!(short.len(), long.len());
+    fs::write(&file, short).unwrap();
+    assert!(get(&site, "/log/?logType=stdout").contains(" 0-1000 of 1000 "));
+    // The clock of the file system has steps of some milliseconds.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(&file, long).unwrap();
+    assert!(get(&site, "/log/?logType=stdout").contains(" 0-1010 of 1010 "));
 }
 
 /// Nobody has to keep the output of the server in a file.
@@ -127,7 +164,7 @@ fn without_a_folder_the_last_messages_are_shown() {
     shs_api::report("a problem with <a log>");
     let text = get(&site, "/log/?self&logType=out");
     assert!(
-        text.contains(" of logs/out ====\n") && text.contains("Z a problem with <a log>\n"),
+        text.contains(" of out ====\n") && text.contains("Z a problem with <a log>\n"),
         "{text}"
     );
     assert!(get(&site, "/logPage/?self&logType=out").contains("a problem with &lt;a log&gt;"));
