@@ -71,6 +71,9 @@ fn failed(error: HdfsError) -> Error {
         {
             ErrorKind::TimedOut
         }
+        HdfsError::RPCError(class, _) if class.ends_with(".AccessControlException") => {
+            ErrorKind::PermissionDenied
+        }
         _ => ErrorKind::Other,
     };
     // Java's stack trace follows.
@@ -186,5 +189,17 @@ impl Remote for Hdfs {
     fn remove(&self, path: &str) -> Result<()> {
         wait(self.client.delete(path, false).map_err(failed))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_rights_are_no_other_error() {
+        let class = "org.apache.hadoop.security.AccessControlException";
+        let error = failed(HdfsError::RPCError(class.into(), "Permission denied\n\tat".into()));
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 }

@@ -24,7 +24,8 @@ pub type Listed = (Entry, Result<Option<Vec<Entry>>>);
 
 /// Storage that is not a disk. A path starts with a slash and has no other at its end. When a file
 /// that should be read is not there, the error is an `ErrorKind::NotFound`, as from a disk. When the
-/// storage doesn't answer, it is an `ErrorKind::TimedOut`, and the same may go well later.
+/// storage doesn't answer, it is an `ErrorKind::TimedOut`, and the same may go well later. When we lack
+/// the rights, it is an `ErrorKind::PermissionDenied`.
 pub trait Remote: Send + Sync {
     /// What all paths follow, such as `s3a://bucket`.
     fn url(&self) -> &str;
@@ -52,6 +53,11 @@ pub fn is_away(error: &anyhow::Error) -> bool {
 
 pub fn is_not_found(error: &anyhow::Error) -> bool {
     kind(error) == Some(ErrorKind::NotFound)
+}
+
+/// Whether we lack the rights. Someone can give them to us later.
+pub fn is_denied(error: &anyhow::Error) -> bool {
+    kind(error) == Some(ErrorKind::PermissionDenied)
 }
 
 /// Whether the system had no more open files or memory for us. The same may go well later.

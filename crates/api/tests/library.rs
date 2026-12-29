@@ -1262,6 +1262,37 @@ fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
     assert!(library.attempt("app", None).is_some() && library.problems.is_empty());
 }
 
+/// Another conversion would not help, and once we have the rights the file is there.
+#[test]
+fn a_history_file_that_we_may_not_read_is_only_opened_again() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let converted = || {
+        let mut asked = fake.asked.lock().unwrap();
+        asked.drain(..).filter(|asked| asked == "open /logs/app").count()
+    };
+    let made = fake.dir.path().join("store/app/app.shs");
+    // It is new the first time, and there when the server starts the second time.
+    for conversions in [1, 0] {
+        let made = made.clone();
+        fake.fail(move |asked| {
+            (asked == "list /store/app" && made.exists())
+                .then(|| ErrorKind::PermissionDenied.into())
+        });
+        let server = Server::new(&logs, &store, None);
+        for _ in 0..6 {
+            let library = server.refresh();
+            assert!(library.find("app", None).is_some_and(|app| app.app.is_none()));
+        }
+        assert_eq!((converted(), server.problems().len()), (conversions, 1));
+        fake.fail(|_| None);
+        assert!(server.refresh_well().attempt("app", None).is_some());
+        assert_eq!(converted(), 0);
+    }
+}
+
 #[test]
 fn an_application_can_be_opened_after_its_log_was_renamed() {
     let dir = tempfile::tempdir().unwrap();

@@ -167,6 +167,9 @@ fn failed(error: Error) -> std::io::Error {
     };
     let kind = match error {
         Error::NotFound { .. } | Error::Precondition { .. } => ErrorKind::NotFound,
+        Error::PermissionDenied { .. } | Error::Unauthenticated { .. } => {
+            ErrorKind::PermissionDenied
+        }
         _ if is_away => ErrorKind::TimedOut,
         _ => ErrorKind::Other,
     };
@@ -356,6 +359,7 @@ impl Remote for S3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shs_format::place::is_denied;
 
     #[test]
     fn an_error_has_nothing_of_the_request() {
@@ -368,6 +372,52 @@ mod tests {
         assert_eq!(reason(&answer("1")), " (ExpiredToken: The token has expired.)");
         assert_eq!(reason(&answer("1")), reason(&answer("2")));
         assert_eq!(reason("<html>secret</html>"), "");
+    }
+
+    /// Such an error is tried again later, as someone can give us the rights.
+    #[test]
+    fn missing_rights_are_no_other_error() {
+        use std::io::Write;
+        for status in ["403 Forbidden", "401 Unauthorized"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    // The whole request, as the client may not be done with it otherwise.
+                    let mut request = Vec::<u8>::new();
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        let mut part = [0; 1024];
+                        match stream.read(&mut part).unwrap() {
+                            0 => break,
+                            read => request.extend(&part[..read]),
+                        }
+                    }
+                    let head = "Content-Length: 0\r\nConnection: close";
+                    write!(stream, "HTTP/1.1 {status}\r\n{head}\r\n\r\n").unwrap();
+                }
+            });
+            let settings = [
+                ("fs.s3a.endpoint", format!("http://{address}")),
+                ("fs.s3a.access.key", "key".into()),
+                ("fs.s3a.secret.key", "secret".into()),
+            ];
+            let settings = settings.map(|(name, value)| (name.to_owned(), value)).into();
+            let settings = Settings::read(&settings).unwrap();
+            let s3 = S3::new("s3a://bucket", "bucket", &settings).unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            for result in [
+                s3.entry("/a").map(drop),
+                s3.list("/a").map(drop),
+                s3.folders("/a", &|_| false).map(drop),
+                s3.start("/a", 9).map(drop),
+                s3.open("/a").map(drop),
+                s3.put("/a", file.path()),
+            ] {
+                let error = result.unwrap_err();
+                assert!(is_denied(&error), "{status}: {error:?}");
+            }
+        }
     }
 
     #[test]

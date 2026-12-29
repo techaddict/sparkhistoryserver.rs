@@ -9,7 +9,7 @@ use crate::settings::Settings;
 use crate::written::Written;
 use anyhow::{Context, Error, Result};
 use shs_format::container::{FILE_NAME, LEFT_OVER, remove_left_overs};
-use shs_format::place::{Entry, Place, is_away, is_lost, is_not_found, is_short};
+use shs_format::place::{Entry, Place, is_away, is_denied, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
 use shs_replay::convert::{convert_counted, read_start};
 use shs_replay::limits::Limits;
@@ -485,7 +485,7 @@ impl Keeper {
                     self.known().logs.insert(name.clone(), log);
                     left.push(name);
                 }
-                Err(error) if is_for_now(&error) => {
+                Err(error) if self.can_be_fine(&error) => {
                     looks.unopened.insert(name);
                     away.get_or_insert(error);
                 }
@@ -574,7 +574,7 @@ impl Keeper {
         let unopened = match opened {
             Some(Ok(app)) => return Before::Stored(Box::new(app)),
             // Else it is not there, or has to be made again.
-            Some(Err(error)) => Some(error).filter(is_for_now),
+            Some(Err(error)) => Some(error).filter(|error| self.can_be_fine(error)),
             None => None,
         };
         let start = starts.map(|starts| starts.count(|| caught(|| read_start(&found.log))));
@@ -583,6 +583,12 @@ impl Keeper {
             start => Ok(start.and_then(|start| start.unwrap_or_default()).map(Box::new)),
         };
         Before::Start { unopened, start }
+    }
+
+    /// Whether a history file can be fine that could not be opened. On a disk, a new one may help when
+    /// we are not allowed to read it.
+    fn can_be_fine(&self, error: &Error) -> bool {
+        is_for_now(error) || (is_denied(error) && self.store.local().is_none())
     }
 
     fn apply(
@@ -918,7 +924,7 @@ impl Keeper {
             }
         };
         match open_converted(&dir) {
-            Err(error) if is_for_now(&error) => Err(error.context(Unopened)),
+            Err(error) if self.can_be_fine(&error) => Err(error.context(Unopened)),
             Err(error) => Err(error.context(Unusable)),
             Ok(app) => Ok((app, stats.stopped)),
         }
@@ -1069,10 +1075,11 @@ fn is_for_now(error: &Error) -> bool {
 /// Whether the same log can be converted later: when the storage is back, someone made room for the
 /// history files, or allowed us to read the log.
 fn can_pass(error: &Error) -> bool {
-    use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
+    use std::io::ErrorKind::{QuotaExceeded, ReadOnlyFilesystem, StorageFull};
     let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
-    let passes = [PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull];
-    is_for_now(error) || is_not_found(error) || causes.any(|cause| passes.contains(&cause.kind()))
+    let passes = [QuotaExceeded, ReadOnlyFilesystem, StorageFull];
+    let can_change = is_for_now(error) || is_not_found(error) || is_denied(error);
+    can_change || causes.any(|cause| passes.contains(&cause.kind()))
 }
 
 /// Whether the history file was made from this state of the log.
