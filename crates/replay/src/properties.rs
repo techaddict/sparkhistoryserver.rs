@@ -1,6 +1,7 @@
 //! The settings in a properties file, such as `spark-defaults.conf`, as Spark reads them.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 pub struct Properties(BTreeMap<String, String>);
 
@@ -30,6 +31,24 @@ impl Properties {
         let Some(value) = self.text(name) else { return Ok(default) };
         let lower = value.trim().to_ascii_lowercase();
         lower.parse().with_context(|| format!("{name} is {value:?}"))
+    }
+
+    /// A time such as `10s`, or in seconds when it has no unit.
+    pub fn time(&self, name: &str, default: Duration) -> Result<Duration> {
+        let Some(value) = self.text(name) else { return Ok(default) };
+        let lower = value.trim().to_ascii_lowercase();
+        let (number, unit) = lower.split_at(lower.trim_end_matches(char::is_alphabetic).len());
+        let micros = match unit {
+            "us" => 1,
+            "ms" => 1000,
+            "" | "s" => 1_000_000,
+            "m" | "min" => 60_000_000,
+            "h" => 3_600_000_000,
+            "d" => 86_400_000_000,
+            _ => bail!("{name} is {value:?}"),
+        };
+        let number: u64 = number.parse().with_context(|| format!("{name} is {value:?}"))?;
+        Ok(Duration::from_micros(number.saturating_mul(micros)))
     }
 }
 

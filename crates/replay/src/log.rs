@@ -2,7 +2,9 @@
 use crate::codecs::Blocks;
 use anyhow::{Context, Result, bail, ensure};
 use shs_format::place::{Entry, Place};
-use std::io::{BufReader, ErrorKind, Read};
+use std::io::{BufReader, Cursor, ErrorKind, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const COMPACTED: &str = ".compact";
 /// The end of the name of a log that the application still writes.
@@ -30,12 +32,22 @@ impl EventLog {
     pub fn find(path: impl Into<Place>) -> Result<Self> {
         let path = path.into();
         let entry = path.entry()?.with_context(|| format!("{path} is not there"))?;
-        if !entry.folder {
-            let completed = !path.name().trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
-            let (files, modified, size) = (vec![path.clone()], entry.modified, entry.size);
-            return Ok(Self { path, folder: None, files, completed, modified, size });
+        match entry.folder {
+            true => Self::folder(path.clone(), path.list()?),
+            false => Ok(Self::file(path, &entry)),
         }
-        let all_files = list(&path)?;
+    }
+
+    /// A log in a single file.
+    pub fn file(path: Place, entry: &Entry) -> Self {
+        let completed = !path.name().trim_end_matches(COMPACTED).ends_with(IN_PROGRESS);
+        let (files, modified, size) = (vec![path.clone()], entry.modified, entry.size);
+        Self { path, folder: None, files, completed, modified, size }
+    }
+
+    /// A log in a folder with these files.
+    pub fn folder(path: Place, files: Vec<Entry>) -> Result<Self> {
+        let all_files = visible(files);
         let status = all_files.iter().map(name).find(|name| name.starts_with("appstatus_"));
         let status = status.with_context(|| format!("{path} has no appstatus file"))?;
         let completed = !status.ends_with(IN_PROGRESS);
@@ -74,7 +86,7 @@ impl EventLog {
             let entry = self.path.entry()?.with_context(|| format!("{} is gone", self.path))?;
             return Ok(vec![(self.path.clone(), entry.size)]);
         }
-        let files = list(&self.path)?;
+        let files = visible(self.path.list()?);
         for start in ["appstatus_", "events_"] {
             let found = files.iter().any(|entry| name(entry).starts_with(start));
             ensure!(found, "{} has no {start} file", self.path);
@@ -83,12 +95,11 @@ impl EventLog {
     }
 }
 
-fn list(folder: &Place) -> Result<Vec<Entry>> {
-    let mut files = folder.list()?;
+fn visible(mut files: Vec<Entry>) -> Vec<Entry> {
     // Hadoop's checksums of local files, which Spark doesn't see.
     files.retain(|entry| !(name(entry).starts_with('.') && name(entry).ends_with(".crc")));
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(files)
+    files
 }
 
 fn name(entry: &Entry) -> std::borrow::Cow<'_, str> {
@@ -97,7 +108,28 @@ fn name(entry: &Entry) -> std::borrow::Cow<'_, str> {
 
 /// With `cut_off_is_end`, a compressed file without its end is read as far as it goes.
 pub fn open(path: &Place, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> {
-    let file = path.open()?;
+    unpack(path, path.open()?, cut_off_is_end)
+}
+
+/// Opens no more than the first `most` bytes of the file.
+pub fn open_start(path: &Place, most: u64) -> Result<Box<dyn Read + Send>> {
+    unpack(path, Box::new(Cursor::new(path.start(most)?)), true)
+}
+
+/// Also counts how many bytes of the file were read.
+pub fn open_counted(
+    path: &Place,
+    cut_off_is_end: bool,
+    count: &Arc<AtomicU64>,
+) -> Result<Box<dyn Read + Send>> {
+    unpack(path, Box::new(Counted(path.open()?, count.clone())), cut_off_is_end)
+}
+
+fn unpack(
+    path: &Place,
+    file: Box<dyn Read + Send>,
+    cut_off_is_end: bool,
+) -> Result<Box<dyn Read + Send>> {
     let name = path.name();
     let name = name.trim_end_matches(COMPACTED).trim_end_matches(IN_PROGRESS);
     let input: Box<dyn Read + Send> = match name.rsplit_once('.') {
@@ -109,6 +141,16 @@ pub fn open(path: &Place, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> 
         },
     };
     Ok(if cut_off_is_end { Box::new(UntilCut(input)) } else { input })
+}
+
+struct Counted(Box<dyn Read + Send>, Arc<AtomicU64>);
+
+impl Read for Counted {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(buffer)?;
+        self.1.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
 }
 
 struct UntilCut(Box<dyn Read + Send>);

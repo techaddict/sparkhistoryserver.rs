@@ -157,6 +157,23 @@ impl Place {
         opened.with_context(|| format!("open {self}"))
     }
 
+    /// Reads no more than the first `most` bytes of a file.
+    pub fn start(&self, most: u64) -> Result<Vec<u8>> {
+        if let Some(remote) = &self.remote {
+            let entry = self.entry()?.with_context(|| format!("{self} is gone"))?;
+            let len = entry.size.min(most) as usize;
+            return match len {
+                0 => Ok(Vec::new()),
+                len => remote.read(&self.text(), &entry, 0, len),
+            }
+            .with_context(|| format!("read {self}"));
+        }
+        let mut bytes = Vec::new();
+        let read = self.open()?.take(most).read_to_end(&mut bytes);
+        read.with_context(|| format!("read {self}"))?;
+        Ok(bytes)
+    }
+
     /// Copies a file from the disk to other storage. Others see it when it is complete, or not at
     /// all.
     pub fn put(&self, from: &Path) -> Result<()> {

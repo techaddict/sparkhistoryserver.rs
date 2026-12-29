@@ -8,9 +8,11 @@ use rayon::prelude::*;
 use serde_json::error::Category;
 use shs_format::container::Writer;
 use shs_format::place::Place;
+use shs_format::proto::App;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 const CHUNK_BYTES: usize = 4 << 20;
@@ -19,6 +21,10 @@ const MAX_LINE_BYTES: usize = 256 << 20;
 /// `spark.history.fs.endEventReparseChunkSize`. Spark takes it off the size of the file on disk,
 /// also when that is compressed.
 const LIST_TAIL_BYTES: u64 = 1 << 20;
+/// How much of a log is read to find the start of its application, and how much text that may give.
+/// Only the environment comes before it.
+const START_BYTES: u64 = 1 << 18;
+const START_TEXT: u64 = 1 << 23;
 /// The events that Spark reads for its list of applications.
 const LISTED: [&[u8]; 4] =
     [b"ApplicationStart\"", b"ApplicationEnd\"", b"LogStart\"", b"EnvironmentUpdate\","];
@@ -38,8 +44,18 @@ pub(crate) struct Chunk {
     pub text: Vec<u8>,
 }
 
-/// A reader, the parsers and this thread each work ahead of the next, a few chunks at most.
 pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats> {
+    convert_counted(log, out_dir, limits, &Arc::default())
+}
+
+/// Also counts how many bytes of the log's files were read. A reader, the parsers and this thread
+/// each work ahead of the next, a few chunks at most.
+pub fn convert_counted(
+    log: &EventLog,
+    out_dir: &Path,
+    limits: &Limits,
+    read: &Arc<AtomicU64>,
+) -> Result<Stats> {
     let mut writer = Writer::create(out_dir)?;
     let mut state = State::new(log, limits.clone());
     let mut stats = Stats::default();
@@ -50,7 +66,7 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             for file in &log.files {
-                if let Err(error) = read_file(file, !log.completed, &send_chunk) {
+                if let Err(error) = read_file(file, !log.completed, read, &send_chunk) {
                     // The receiver only goes away after its own error, which is reported instead.
                     let _ = send_chunk.send(Err(error));
                     return;
@@ -128,6 +144,38 @@ pub fn convert(log: &EventLog, out_dir: &Path, limits: &Limits) -> Result<Stats>
     Ok(stats)
 }
 
+/// What the start of a log says about its application. `None` when that is not there.
+pub fn read_start(log: &EventLog) -> Result<Option<App>> {
+    let Some(first) = log.files.first() else { return Ok(None) };
+    let input = log::open_start(first, START_BYTES)?;
+    let mut text = Vec::new();
+    // The last line can be cut off.
+    input.take(START_TEXT).read_to_end(&mut text)?;
+    let whole = text.iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+    text.truncate(whole);
+    let mut version = String::new();
+    for line in String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()) {
+        match parse(line) {
+            Ok(Some(Event::LogStart(start))) => version = start.version,
+            Ok(Some(Event::AppStart(start))) => {
+                let Some(id) = start.id.filter(|id| !id.is_empty()) else { break };
+                return Ok(Some(App {
+                    id,
+                    name: start.name,
+                    attempt_id: start.attempt,
+                    start_time: start.time,
+                    spark_user: start.user,
+                    app_spark_version: version,
+                    ..Default::default()
+                }));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(None)
+}
+
 /// Finds the application's end as Spark does for its list of applications: near the end of the last
 /// file, or else by reading the whole log.
 fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
@@ -171,9 +219,14 @@ fn last_end(path: &Place, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
     Ok(true)
 }
 
-fn read_file(path: &Place, cut_off_is_end: bool, send: &SyncSender<Result<Chunk>>) -> Result<()> {
+fn read_file(
+    path: &Place,
+    cut_off_is_end: bool,
+    read: &Arc<AtomicU64>,
+    send: &SyncSender<Result<Chunk>>,
+) -> Result<()> {
     let path = Arc::new(path.clone());
-    let mut input = log::open(&path, cut_off_is_end)?;
+    let mut input = log::open_counted(&path, cut_off_is_end, read)?;
     let mut carry = Vec::new();
     loop {
         let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
