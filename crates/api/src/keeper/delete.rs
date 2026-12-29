@@ -160,7 +160,7 @@ impl Keeper {
         let app: App = file.message(BlockKind::App, 0, 0)?.context("no application block")?;
         ensure!(fits(&app, log), "its history file is of another state of it");
         ensure!(app.completed && !app.end_not_replayed, "the end of the application is not known");
-        let (ours, all) = (count::in_file(&file)?, count::in_log(log)?);
+        let (ours, all) = (count::in_file(&file)?, count::in_log(log, &app)?);
         ensure!(ours == all, "it has {all}, and its history file has {ours}");
 
         // That can have taken minutes.

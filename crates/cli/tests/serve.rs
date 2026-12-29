@@ -168,8 +168,8 @@ fn it_deletes_logs_only_when_told_and_never_for_files_in_memory() {
         command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     };
     // A wrong value doesn't mean anything else.
-    for (store, after, reason) in [(path("store"), "7x", "7x"), (path("store"), "-1s", "-1s")] {
-        let output = start(&store, after).wait_with_output().unwrap();
+    for (after, reason) in [("7x", "7x"), ("-1s", "-1s"), ("7", "7d or 7s")] {
+        let output = start(&path("store"), after).wait_with_output().unwrap();
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(!output.status.success() && text.contains(reason), "{text}");
     }

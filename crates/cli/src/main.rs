@@ -164,6 +164,13 @@ fn serve_settings(given: &[&str], all: &Properties, storage: &Storage) -> Result
     };
     let after = "spark.fasthistory.deleteEventLogsAfter";
     let deletes = folder(after).is_some_and(|after| after != "never");
+    if let Some(time) = folder(after).filter(|time| deletes && *time != "0") {
+        // Spark takes a time without a unit in seconds. Someone who writes 7 can mean days.
+        ensure!(
+            !time.ends_with(|c: char| c.is_ascii_digit()),
+            "{after} is {time}. Add a unit: {time}d or {time}s"
+        );
+    }
     if all.flag("spark.history.fs.cleaner.enabled", false)? {
         report("spark.history.fs.cleaner.enabled has no effect here: old jobs are kept");
     }

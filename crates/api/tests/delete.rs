@@ -5,7 +5,7 @@ mod common;
 use common::Fake;
 use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
-use shs_format::container::Reader;
+use shs_format::container::{BlockKind, Reader};
 use shs_format::place::Place;
 use shs_replay::count;
 use shs_replay::limits::Limits;
@@ -205,7 +205,8 @@ fn the_counts_fit_for_all_samples() {
             let name = entry.unwrap().file_name();
             let log = EventLog::find(&logs.join(&name)).unwrap();
             let file = Reader::open(&store.path().join(&name)).unwrap();
-            let (ours, all) = (count::in_file(&file).unwrap(), count::in_log(&log).unwrap());
+            let app = file.message(BlockKind::App, 0, 0).unwrap().unwrap();
+            let (ours, all) = (count::in_file(&file).unwrap(), count::in_log(&log, &app).unwrap());
             assert_eq!(ours, all, "{name:?}");
             checked += 1;
         }
