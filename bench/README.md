@@ -44,6 +44,16 @@ curl -s $api/stages
 curl -s -o /dev/null -w '%{time_total}\n' "$api/stages/<id>/0/taskList?sortBy=-runtime&length=20"
 ```
 
+## With your own logs
+
+```bash
+python3 bench/targets.py --shs target/release/shs [--spark <folder of Spark>] <event log>...
+```
+
+It never changes or deletes a log. It converts each log, opens it with a new server for each try, sorts its largest table, and says which targets are met. With `--spark` it also times Spark's history server, which can take 20 minutes for a log of 34 GB. With `--store s3a://<bucket>/<folder> --properties-file <file>` it opens the job from there. Nothing else should run on the machine meanwhile.
+
+The history file of a small log can be larger than the log: up to 2.5 times for logs of a few KB, and about the same from 150 KB. So the size is a target only for logs above 1 MB.
+
 ## Results
 
 Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 16 GB of memory and nothing else running. Every target was met.
