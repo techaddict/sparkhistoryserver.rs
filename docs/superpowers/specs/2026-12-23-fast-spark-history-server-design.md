@@ -199,6 +199,7 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 | Unreadable log | The server’s log says why it is left out, and other jobs carry on. |
 | Server stops during a conversion | The conversion restarts. The temporary file is removed when it is 10 minutes old, as another server with the same folder may still write it. After `kill -9` with history files on S3 or HDFS, temporary files stay there and in the folder `shs-*` of the system’s temporary folder. |
 | Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. Conversions wait until the storage answers. When only some history files give no answer, those jobs are still listed. |
+| A conversion fails, but may work later | It is tried again when the server looks for new logs, as after an upload that failed, on a full disk, or without the rights. If it took over a second, it first rests for five times as long. |
 | Many requests wait for conversions | At most 1,000 REST requests wait, or a quarter of the files that the server may have open. Others get an error 503. |
 | Odd file in the plugin’s folder | It is named and left out. Only regular files are opened, as everyone who runs jobs can write there. |
 

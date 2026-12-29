@@ -50,8 +50,8 @@ pub fn show(request: &Request, attempt: &Attempt) -> Markup {
                 }
                 None if attempt.later == Some(Later::Log) => {
                     p {
-                        "The event log can't be read now. The server tries it again when it looks for \
-                         new logs the next time."
+                        "The event log can't be converted now. The server tries it again when it looks \
+                         for new logs, but after a long try only some time later."
                     }
                 }
                 // It is done, and shown soon.

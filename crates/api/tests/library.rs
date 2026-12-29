@@ -1293,6 +1293,78 @@ fn a_history_file_that_we_may_not_read_is_only_opened_again() {
     }
 }
 
+/// A large log would keep a thread busy all the time.
+#[test]
+fn a_long_conversion_that_failed_is_not_repeated_at_once() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    let log = fake.dir.path().join("logs/app.inprogress");
+    let mut text = [START, ENVIRONMENT].concat();
+    fs::write(&log, &text).unwrap();
+    fake.delay(|asked| {
+        if asked.starts_with("open /logs/") {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
+    });
+    fake.fail(|asked| asked.starts_with("put ").then(|| no_answer(asked)));
+    let server = Server::new(&logs, base.join("store"), None);
+    let converted = || {
+        let asked = fake.asked.lock().unwrap();
+        asked.iter().filter(|asked| asked.starts_with("open /logs/")).count()
+    };
+    for look in 0..10 {
+        let library = server.refresh();
+        let app = library.find("app", None).unwrap();
+        assert!(app.app.is_none() && app.later == Some(Later::Log), "look {look}");
+        // Also when it grows.
+        text += ENVIRONMENT;
+        fs::write(&log, &text).unwrap();
+    }
+    assert_eq!(converted(), 1);
+    fake.fail(|_| None);
+    let start = Instant::now();
+    while server.refresh().attempt("app", None).is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(converted(), 2);
+}
+
+/// Only a new file that gives no answer either shows that another one would not help.
+#[test]
+fn a_lost_history_file_is_made_again_after_a_failed_conversion() {
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    Server::new(&logs, &store, None).refresh_well();
+    let lost = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_lost = lost.clone();
+    let fail = move |puts: bool| {
+        let lost = is_lost.clone();
+        move |asked: &str| {
+            use std::sync::atomic::Ordering::Relaxed;
+            if asked == "put /store/app/app.shs" && !puts {
+                lost.store(false, Relaxed);
+            }
+            let fails = match puts {
+                true => asked.starts_with("put ") || asked == "list /store/app",
+                false => asked == "list /store/app" && lost.load(Relaxed),
+            };
+            fails.then(|| no_answer(asked))
+        }
+    };
+    fake.fail(fail(true));
+    let server = Server::new(&logs, &store, None);
+    fake.asked.lock().unwrap().clear();
+    (0..5).for_each(|_| drop(server.refresh()));
+    assert!(fake.asked.lock().unwrap().iter().any(|asked| asked.starts_with("put ")));
+    fake.fail(fail(false));
+    (0..5).for_each(|_| drop(server.refresh()));
+    assert!(server.keeper.library().attempt("app", None).is_some());
+}
+
 #[test]
 fn an_application_can_be_opened_after_its_log_was_renamed() {
     let dir = tempfile::tempdir().unwrap();

@@ -47,7 +47,7 @@ The server uses Hadoop's settings, from `core-site.xml` and `hdfs-site.xml` in `
 - S3: `fs.s3a.endpoint`, `fs.s3a.endpoint.region`, `fs.s3a.path.style.access`, `fs.s3a.connection.ssl.enabled`, `fs.s3a.access.key`, `fs.s3a.secret.key` and `fs.s3a.session.token`, also for a single bucket (`fs.s3a.bucket.<name>.`). Without a key it uses the one in the environment, or the role of the machine or pod. It doesn't read `~/.aws`. Of the classes in `fs.s3a.aws.credentials.provider` it knows only the one for access without a key.
 - HDFS: the address of the name node, or the name of a high-availability service. `HADOOP_USER_NAME` sets the user. Kerberos is not supported.
 
-The server keeps up to 256 MB of what it has read from there in memory. When the storage doesn't answer, a page fails after about 30 s, and the server tries again to read what it missed. An event log on HDFS that is still written can only be read up to its last full block, and a small one is left out.
+The server keeps up to 256 MB of what it has read from there in memory. When the storage doesn't answer, a page fails after about 30 s, and the server tries again to read what it missed. When it lacks the rights to read or write something, it tries that again too. A log whose conversion failed after more than a second rests for five times as long first. An event log on HDFS that is still written can only be read up to its last full block, and a small one is left out.
 
 History files can be read by their owner and group only (mode 0660), as Spark's own event logs. This is for files on a disk and on HDFS. On S3 the bucket decides.
 

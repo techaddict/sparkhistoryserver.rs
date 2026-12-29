@@ -41,8 +41,9 @@ const SMALL: u64 = 32 << 20;
 /// Who waits for a log that grew gets what there was before after this time.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// A log that keeps growing is not converted again before this many times the last conversion's time
-/// went by.
+/// went by, and neither is one whose conversion failed after more than `LONG`.
 const REST: u32 = 5;
+const LONG: Duration = Duration::from_secs(1);
 /// After so many tries that could not open the history file of a log, the log is converted again, as
 /// HDFS can have lost the blocks of this file. That is done once, and not while many files have no
 /// answer.
@@ -128,9 +129,9 @@ struct Log {
     /// Whether it is tried again although there was a problem. That stays until the outcome is known,
     /// so that the application doesn't come and go in the list.
     retry: bool,
-    /// Whether it failed in a way that can pass. The next look tries it again, and until then nobody
-    /// else does, as many may wait for it.
-    again: bool,
+    /// Set when it failed in a way that can pass. The first look after this time tries it again, and
+    /// until then nobody else does, as many may wait for it.
+    again: Option<Instant>,
     /// How often the storage gave no answer for it.
     missed: usize,
     /// How often its new history file could not be opened.
@@ -173,7 +174,7 @@ impl Log {
     /// can be work for nothing.
     fn is_free(&self) -> bool {
         (self.problem.is_none() || self.retry)
-            && !self.again
+            && self.again.is_none()
             && (self.unopened.is_none() || self.lost)
     }
 
@@ -364,8 +365,11 @@ impl Keeper {
         let hidden = |name: &OsStr| name.to_string_lossy().starts_with(['.', '_']);
         let rolling = |name: &OsStr| name.to_string_lossy().starts_with("eventlog_v2_");
         // What fails from here on can be because this look doesn't know yet that the log is gone.
-        for log in self.known().logs.values_mut().filter(|log| log.again) {
-            (log.again, log.retry) = (false, true);
+        let now = Instant::now();
+        for log in self.known().logs.values_mut() {
+            if log.again.is_some_and(|again| again <= now) {
+                (log.again, log.retry) = (None, true);
+            }
         }
         let entries: Vec<Entry> = self.logs.list()?;
         let first = self.known().scanned.is_none();
@@ -605,7 +609,7 @@ impl Keeper {
         entry.folder = folder;
         if entry.log.as_ref() != Some(&log) {
             entry.log = Some(log.clone());
-            (entry.again, entry.missed, entry.unusable) = (false, 0, 0);
+            (entry.missed, entry.unusable) = (0, 0);
             entry.retry = true;
             // Then the application may only have started to write it.
             if entry.start.is_none() {
@@ -821,6 +825,9 @@ impl Keeper {
             Err(error) if is_away(error) => self.check().err(),
             _ => None,
         };
+        // That says nothing about this log.
+        let is_long = took > LONG && away.is_none();
+        let rest = if is_long { took * REST } else { Duration::ZERO };
         let mut guard = self.known();
         let known = &mut *guard;
         match done {
@@ -847,10 +854,14 @@ impl Keeper {
                         (entry.unopened, entry.problem) = (Some(1), None);
                     }
                     if entry.unopened.is_some() {
-                        (entry.lost, entry.remade) = (false, true);
+                        (entry.lost, entry.remade) = (false, entry.remade || is_made);
                     }
                     if !is_made && entry.log.as_ref() == Some(log) {
                         self.failed(entry, name, log, &error, away.is_some());
+                    }
+                    // Also when it grew meanwhile, as that would fail again too.
+                    if !is_made && (entry.again.is_some() || (is_long && can_pass(&error))) {
+                        entry.again = Some(Instant::now() + rest);
                     }
                 }
             }
@@ -876,10 +887,10 @@ impl Keeper {
         let shown = name.to_string_lossy();
         if error.is::<Unusable>() && entry.unusable + 1 < TRIES {
             entry.unusable += 1;
-            entry.again = true;
+            entry.again = Some(Instant::now());
             return;
         }
-        entry.again = can_pass(error);
+        entry.again = can_pass(error).then(Instant::now);
         // Once can be because the storage was away for a moment, or because Spark renamed the log. Then
         // the next look finds out.
         if is_for_now(error) || is_not_found(error) {
