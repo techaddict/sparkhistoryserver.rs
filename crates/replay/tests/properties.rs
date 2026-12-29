@@ -33,10 +33,10 @@ fn reads_values_like_spark() {
 
 #[test]
 fn a_time_can_have_a_unit() {
-    let settings = "a 10s\nb 3\nc 250MS\nd 2min\ne 1h\nf 5 s\ng -1\nh 1w\ni 1d\nj 9000us\n";
+    let settings = "a 10s\nb 3\nc 250MS\nd 2min\ne 1h\nf 5 s\ng -1\nh 1w\ni 1d\nk +5s\nj 9000us\n";
     let settings = Properties::parse(settings).unwrap();
     let time = |name| settings.time(name, Duration::from_secs(7)).ok().map(|time| time.as_millis());
     let times = ["a", "b", "c", "d", "e", "i", "j", "none"].map(time);
     assert_eq!(times, [10_000, 3000, 250, 120_000, 3_600_000, 86_400_000, 9, 7000].map(Some));
-    assert_eq!(["f", "g", "h"].map(time), [None; 3]);
+    assert_eq!(["f", "g", "h", "k"].map(time), [None; 4]);
 }

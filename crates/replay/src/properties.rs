@@ -47,7 +47,10 @@ impl Properties {
             "d" => 86_400_000_000,
             _ => bail!("{name} is {value:?}"),
         };
-        let number: u64 = number.parse().with_context(|| format!("{name} is {value:?}"))?;
+        // Rust would take a plus sign.
+        let number = Some(number).filter(|number| !number.starts_with('+'));
+        let number = number.and_then(|number| number.parse::<u64>().ok());
+        let number = number.with_context(|| format!("{name} is {value:?}"))?;
         Ok(Duration::from_micros(number.saturating_mul(micros)))
     }
 }
