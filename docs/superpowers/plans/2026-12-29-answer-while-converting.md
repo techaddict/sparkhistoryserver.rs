@@ -5376,6 +5376,7 @@ Shortly before the last fixes, which don't touch the pages of applications or ho
 
 What still differs or is missing, beyond the list before the tasks:
 
+- That list has one mistake: a letter that is cut in two at the start or end of a part of the server log looks the same in Spark. Its last two points have changed too, as the next section says.
 - After `kill -9`, the temporary file of a conversion stays for 10 minutes, as another server could be writing it. With history files on S3 or HDFS, temporary files stay there and in the system's temporary folder until someone deletes them.
 - While the first look at a slow storage runs, jobs of the Spark plugin appear only at its end. Until then requests for them get an error 503.
 - A log with two starts of an application is listed under the first ID until it is converted, and then under the second.
