@@ -12,6 +12,14 @@ const LOG: &str = r#"{"Event":"SparkListenerApplicationStart","App Name":"a <b>"
 {"Event":"SparkListenerApplicationEnd","Timestamp":9}
 "#;
 
+/// Of an application that never ends.
+const START: &str = r#"{"Event":"SparkListenerApplicationStart","App Name":"a","App ID":"app","Timestamp":1,"User":"u"}
+"#;
+
+fn start_of(id: &str, attempt: &str) -> String {
+    START.replace("\"app\"", &format!("\"{id}\",\"App Attempt ID\":\"{attempt}\""))
+}
+
 fn get(address: SocketAddr, path: &str) -> String {
     String::from_utf8(send(address, "GET", path, "")).unwrap()
 }
@@ -57,6 +65,9 @@ fn a_log_that_can_not_be_converted_says_why() {
     assert!(page.contains("404 Not Found") && page.contains("Application app not found."));
     assert!(page.contains("can't be converted: ") && page.contains("line 2: EOF"), "{page}");
     assert!(get(address, "/api/v1/applications?minDate=1960-01-01").ends_with("\r\n\r\n[]"));
+    let answer = get(address, "/api/v1/applications/app/jobs");
+    let reason = "no such app: app. Its event log can't be converted: ";
+    assert!(answer.contains("404 Not Found") && answer.contains(reason), "{answer}");
     // An application that nobody has heard of has no reason.
     assert!(!get(address, "/history/other/jobs/").contains("can't be converted"));
 }
@@ -109,4 +120,38 @@ fn only_some_programs_can_wait_at_once() {
     }
     // Nobody waits any more, and what is ready needs no wait.
     assert!(get(address, environment).contains("200 OK"));
+}
+
+#[test]
+fn each_attempt_that_can_not_be_converted_has_its_own_reason() {
+    let logs = tempfile::tempdir().unwrap();
+    for attempt in ["1", "2"] {
+        let start = start_of("m", attempt);
+        fs::write(logs.path().join(format!("m_{attempt}")), start + "{\n").unwrap();
+    }
+    let (address, keeper, _store) = serve(logs.path().to_str().unwrap(), "");
+    keeper.convert_all();
+    let page = |path: &str| {
+        let page = get(address, path);
+        assert!(page.contains("404 Not Found"), "{page}");
+        page
+    };
+    let reasons = |page: String| {
+        ["1", "2", "3"].map(|attempt| {
+            page.contains(&format!("The event log of attempt {attempt} can't be converted: "))
+        })
+    };
+    assert_eq!(reasons(page("/history/m/")), [true, true, false]);
+    assert_eq!(reasons(page("/history/m/1/jobs/")), [true, false, false]);
+    assert_eq!(reasons(page("/history/m/2/jobs/")), [false, true, false]);
+    assert_eq!(reasons(page("/history/m/3/jobs/")), [false; 3]);
+    let answers = ["1", "2", "3"].map(|n| page(&format!("/api/v1/applications/m/{n}/jobs")));
+    let reasons = answers.map(|answer| {
+        answer.split_once("Its event log can't be converted: ").map(|x| x.1.to_owned())
+    });
+    assert!(
+        reasons[0].is_some() && reasons[1].is_some() && reasons[0] != reasons[1],
+        "{reasons:?}"
+    );
+    assert!(reasons[2].is_none());
 }

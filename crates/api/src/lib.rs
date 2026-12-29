@@ -66,7 +66,7 @@ fn route(library: &Library, path: &str, query: &Query) -> Reply {
             if page == ["logs"] {
                 return library.logs(id, attempt);
             }
-            let found = library.find(id, attempt).ok_or_else(|| app::no_such_app(id, attempt))?;
+            let found = library.find(id, attempt).ok_or_else(|| library.missing(id, attempt))?;
             let app = found.app.as_ref().ok_or_else(|| {
                 let reason = library.away.as_deref();
                 unavailable(

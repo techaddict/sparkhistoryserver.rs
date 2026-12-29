@@ -49,8 +49,8 @@ pub struct Attempt {
 pub struct Library {
     /// By application ID.
     pub(crate) apps: BTreeMap<String, Application>,
-    /// Why event logs can't be converted, by the ID of their application.
-    pub problems: BTreeMap<String, String>,
+    /// Why event logs can't be converted, by the IDs of their application and attempt.
+    pub problems: BTreeMap<(String, Option<String>), String>,
     /// Why the storage doesn't answer, while it is away.
     pub away: Option<String>,
     /// The folder of the event logs.
@@ -112,6 +112,17 @@ impl Library {
     pub fn find(&self, id: &str, attempt: Option<&str>) -> Option<&Attempt> {
         let mut attempts = self.apps.get(id)?.attempts.iter();
         attempts.find(|one| one.info.attempt_id.as_deref() == attempt)
+    }
+
+    /// The error for an attempt that `find` doesn't know. The message is Spark's, and when its log
+    /// can't be converted, also says why.
+    pub(crate) fn missing(&self, id: &str, attempt: Option<&str>) -> Failure {
+        let Failure(status, mut message) = no_such_app(id, attempt);
+        let key = (id.to_owned(), attempt.map(str::to_owned));
+        if let Some(problem) = self.problems.get(&key) {
+            message += &format!(". Its event log can't be converted: {problem}");
+        }
+        Failure(status, message)
     }
 
     /// The ID of the newest attempt, and the name of the application.

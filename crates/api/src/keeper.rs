@@ -605,7 +605,8 @@ impl Keeper {
                 (Some(converted), _) => (converted.info.clone(), Some(converted.app.clone())),
                 (None, Some(start)) => match &one.problem {
                     Some(problem) => {
-                        library.problems.insert(start.id.clone(), problem.clone());
+                        let key = (start.id.clone(), start.attempt_id.clone());
+                        library.problems.insert(key, problem.clone());
                         continue;
                     }
                     None => (start.clone(), None),

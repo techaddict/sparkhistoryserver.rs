@@ -542,6 +542,11 @@ fn a_log_that_grew_is_converted_again_when_someone_asks() {
     assert!(!library.find("app", None).unwrap().stale);
 }
 
+/// Whether the application isn't there because its log can't be converted.
+fn has_problem(library: &Library) -> bool {
+    library.problems.contains_key(&("app".into(), None))
+}
+
 fn no_answer(what: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, format!("no answer to {what}"))
 }
@@ -965,7 +970,7 @@ fn a_log_that_may_be_read_later_is_tried_again() {
     for _ in 0..3 {
         let library = server.refresh();
         // Whoever asks is told why.
-        assert!(library.find("app", None).is_none() && library.problems.contains_key("app"));
+        assert!(library.find("app", None).is_none() && has_problem(&library));
     }
     let problems = server.problems();
     assert!(problems.len() == 1 && problems[0].starts_with("skipped app: "), "{problems:?}");
@@ -1129,8 +1134,7 @@ fn a_job_whose_history_file_has_no_room_does_not_come_and_go() {
         server.keeper.look().unwrap();
         server.keeper.library()
     };
-    let is_told =
-        |library: Arc<Library>| library.is_empty() && library.problems.contains_key("app");
+    let is_told = |library: Arc<Library>| library.is_empty() && has_problem(&library);
     for _ in 0..2 {
         assert!(is_told(look()));
         assert!(is_told(server.refresh()));

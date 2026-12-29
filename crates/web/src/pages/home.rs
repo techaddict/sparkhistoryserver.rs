@@ -63,13 +63,23 @@ pub fn show(request: &Request) -> Result<Markup> {
     Ok(server_page(request, title, Needs { tables: true, ..Needs::default() }, content))
 }
 
-/// For an application that isn't there.
-pub fn not_found(request: &Request, id: &str) -> Markup {
-    let problem = request.site.library.problems.get(id);
+/// For an application or attempt that isn't there. `next` is what comes after the application in the
+/// address, which can be an attempt.
+pub fn not_found(request: &Request, id: &str, next: Option<&str>) -> Markup {
+    let next = next.filter(|next| !next.is_empty());
+    let problems = request.site.library.problems.iter().filter(|((known, attempt), _)| {
+        known == id && (attempt.is_none() || next.is_none() || attempt.as_deref() == next)
+    });
     let content = html! {
         .row { "Application " (text(id)) " not found." }
-        @if let Some(problem) = problem {
-            .row { "Its event log can't be converted: " (text(problem)) }
+        @for ((_, attempt), problem) in problems {
+            .row {
+                @match attempt {
+                    Some(attempt) => { "The event log of attempt " (text(attempt)) }
+                    None => { "Its event log" }
+                }
+                " can't be converted: " (text(problem))
+            }
         }
     };
     server_page(request, "Not Found", Needs::default(), content)
