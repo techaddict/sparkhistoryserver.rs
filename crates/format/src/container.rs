@@ -3,7 +3,7 @@
 //! `Upload.scala` of the plugin makes an `index.shs` from the first `HEADER_LEN` bytes of an `app.shs`
 //! and everything from its index on, and reads the length of the index for that. A change here must
 //! be made there too.
-use crate::place::{Entry, Place, is_away, is_not_found, open_file};
+use crate::place::{Entry, Place, is_away, is_not_found, open_file, open_file_with};
 use crate::proto::{BlockRef, Index, SharedBlock};
 use crate::sizes::{Known, decode};
 use anyhow::{Context, Result, bail, ensure};
@@ -44,9 +44,9 @@ pub const INDEX_TEMP_NAME: &str = "index.shs.tmp";
 /// can do that in the same folder at the same time.
 const OWN_START: &str = "app.shs.";
 const OWN_END: &str = ".tmp";
-/// A temporary file that did not change for so long is left from a writer that was killed. This is
-/// for where that can't be found out with a lock.
-const LEFT_OVER: Duration = Duration::from_hours(24);
+/// A temporary file that did not change for so long, and that nobody has locked, is left from a writer
+/// that was killed. The lock alone doesn't tell, as on some network disks another host doesn't see it.
+pub const LEFT_OVER: Duration = Duration::from_mins(10);
 const ZSTD_LEVEL: i32 = 3;
 /// The most that a message may take unpacked: this much, or so many times its packed size. The
 /// jobs and stages of an application with the same long description pack very well.
@@ -383,21 +383,20 @@ pub fn remove_left_overs(dir: &Path) {
         if !is_own && !is_part {
             continue;
         }
-        let Ok(file) = open_file(&path) else { continue };
-        let is_old = || {
-            let modified = file.metadata().and_then(|meta| meta.modified());
-            modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LEFT_OVER))
-        };
-        let is_left = match file.try_lock() {
-            Ok(()) => is_own || is_old(),
-            Err(TryLockError::WouldBlock) => false,
-            Err(TryLockError::Error(_)) => is_old(),
-        };
+        let Ok(file) = open_to_lock(&path) else { continue };
+        let modified = file.metadata().and_then(|meta| meta.modified());
+        let is_old = modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LEFT_OVER));
+        let is_left = is_old && !matches!(file.try_lock(), Err(TryLockError::WouldBlock));
         removed |= is_left && std::fs::remove_file(&path).is_ok();
     }
     if removed {
         let _ = std::fs::remove_dir(dir);
     }
+}
+
+/// NFS only locks a file that is open for writing.
+fn open_to_lock(path: &Path) -> std::io::Result<File> {
+    open_file_with(File::options().read(true).write(true), path)
 }
 
 /// Reads single blocks by key. Opening reads only the index.
@@ -848,4 +847,19 @@ fn copy_number(input: &mut dyn BufRead, to: &mut Vec<u8>) -> Result<u64> {
 
 pub fn unpack<M: Message + Default>(bytes: &[u8]) -> Result<M> {
     Ok(M::decode(&zstd::decode_all(bytes)?[..])?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NFS refuses the lock otherwise, which no disk here does.
+    #[test]
+    fn a_left_over_is_open_for_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.shs.tmp");
+        std::fs::write(&path, "half").unwrap();
+        let file = open_to_lock(&path).unwrap();
+        assert!(file.write_all_at(b"h", 0).is_ok());
+    }
 }

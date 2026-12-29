@@ -8,7 +8,7 @@ use shs_api::get;
 use shs_api::keeper::Keeper;
 use shs_api::library::{Library, keep_apart};
 use shs_api::settings::Settings;
-use shs_format::container::{BlockKind, PART_NAME, Writer};
+use shs_format::container::{BlockKind, LEFT_OVER, PART_NAME, Writer};
 use shs_format::place::Place;
 use shs_replay::events::parse;
 use shs_replay::limits::Limits;
@@ -1034,7 +1034,10 @@ fn what_a_killed_server_left_goes_at_the_start() {
     let left = "app.shs.0123456789abcdef.tmp";
     fs::create_dir(store.join("gone")).unwrap();
     for name in ["app", "gone"] {
-        fs::write(store.join(name).join(left), "half").unwrap();
+        let left = store.join(name).join(left);
+        fs::write(&left, "half").unwrap();
+        let file = fs::OpenOptions::new().append(true).open(left).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * LEFT_OVER).unwrap();
     }
     Server::new(&logs, &store, None).refresh_well();
     assert!(store.join("app/app.shs").exists() && !store.join("app").join(left).exists());

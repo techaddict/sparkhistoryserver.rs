@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{File, Metadata};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -216,7 +216,11 @@ impl Place {
 /// Opens nothing but a file, because others can write to the folder. A pipe would keep us waiting,
 /// and a device can have no end.
 pub(crate) fn open_file(path: &Path) -> std::io::Result<File> {
-    let file = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    open_file_with(File::options().read(true), path)
+}
+
+pub(crate) fn open_file_with(options: &mut OpenOptions, path: &Path) -> std::io::Result<File> {
+    let file = options.custom_flags(libc::O_NONBLOCK).open(path)?;
     match file.metadata()?.is_file() {
         true => Ok(file),
         false => Err(std::io::Error::other("not a file")),

@@ -1,7 +1,7 @@
 mod common;
 
 use common::Fake;
-use shs_format::container::{BlockKind, Reader, Writer, pack, remove_left_overs};
+use shs_format::container::{BlockKind, LEFT_OVER, Reader, Writer, pack, remove_left_overs};
 use shs_format::place::Place;
 use shs_format::proto::{App, JobData, Jobs, RddGraph, SharedBlock, SqlDetail, StageId, Stages};
 use std::fs;
@@ -622,20 +622,29 @@ fn what_is_left_of_a_killed_writer_goes() {
         names.sort();
         names
     };
+    let make_old = |name: &str| {
+        let file = fs::OpenOptions::new().append(true).open(dir.join(name)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * LEFT_OVER).unwrap();
+    };
     let living = Writer::create_own(&dir).unwrap();
     let mut expected = names();
+    make_old(&expected[0]);
     let killed = "app.shs.0123456789abcdef.tmp";
     fs::write(dir.join(killed), "half").unwrap();
     fs::write(dir.join("app.shs.my.tmp"), "not ours").unwrap();
     // An older server can still write this one.
     fs::write(dir.join("app.shs.tmp"), "half").unwrap();
-    expected.extend(["app.shs.my.tmp", "app.shs.tmp"].map(String::from));
+    make_old("app.shs.my.tmp");
+    // A writer on another host can have it, and its lock may not be seen here.
+    expected.extend([killed, "app.shs.my.tmp", "app.shs.tmp"].map(String::from));
     expected.sort();
     remove_left_overs(&dir);
     assert_eq!(names(), expected);
-    let part = fs::OpenOptions::new().append(true).open(dir.join("app.shs.tmp")).unwrap();
-    let day = std::time::Duration::from_hours(25);
-    part.set_modified(std::time::SystemTime::now() - day).unwrap();
+    make_old(killed);
+    expected.retain(|name| name != killed);
+    remove_left_overs(&dir);
+    assert_eq!(names(), expected);
+    make_old("app.shs.tmp");
     // What our plugin saved is all there is of a killed application.
     fs::write(dir.join("index.shs"), "").unwrap();
     remove_left_overs(&dir);
@@ -647,6 +656,7 @@ fn what_is_left_of_a_killed_writer_goes() {
     drop(living);
     fs::remove_file(dir.join("app.shs.my.tmp")).unwrap();
     fs::write(dir.join(killed), "half").unwrap();
+    make_old(killed);
     remove_left_overs(&dir);
     assert!(!dir.exists());
 }

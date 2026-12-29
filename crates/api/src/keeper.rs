@@ -8,7 +8,7 @@ use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
 use anyhow::{Context, Error, Result};
-use shs_format::container::{FILE_NAME, remove_left_overs};
+use shs_format::container::{FILE_NAME, LEFT_OVER, remove_left_overs};
 use shs_format::place::{Entry, Place, is_away, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
 use shs_replay::convert::{convert_counted, read_start};
@@ -77,6 +77,9 @@ struct Looks {
     odd: Odd,
     /// History files without a log that could not be opened because the storage gave no answer.
     unopened: HashSet<OsString>,
+    /// When to look again for what killed servers left. A new file can't be told from one that is
+    /// written, and servers on other hosts can be killed too.
+    clean_at: Instant,
 }
 
 type Odd = HashMap<OsString, (String, bool)>;
@@ -243,6 +246,7 @@ impl Keeper {
             written: written.map(Written::new),
             odd: HashMap::new(),
             unopened: HashSet::new(),
+            clean_at: Instant::now(),
         };
         let library =
             Library { log_dir: log_dir.clone(), queue: queue.clone(), ..Library::default() };
@@ -490,8 +494,9 @@ impl Keeper {
             }
         }
         // Of servers that were killed.
-        if self.store.local().is_some() {
-            at_once(stored.into_iter().collect(), |name| {
+        if self.store.local().is_some() && looks.clean_at <= Instant::now() {
+            looks.clean_at = Instant::now() + LEFT_OVER;
+            at_once(self.stored().unwrap_or_default().into_iter().collect(), |name| {
                 if let Some(dir) = self.store.join(name).local() {
                     remove_left_overs(dir);
                 }
@@ -1028,4 +1033,35 @@ fn remove_old(dir: &Place, app: &OpenApp) {
 /// Whether both are of the same application attempt.
 fn same(one: &OpenApp, other: &OpenApp) -> bool {
     (&one.info.id, one.attempt()) == (&other.info.id, other.attempt())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that is killed again and again must not fill the disk of the others.
+    #[test]
+    fn what_was_left_a_moment_ago_goes_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir_all(store.join("app")).unwrap();
+        let left = store.join("app/app.shs.0123456789abcdef.tmp");
+        std::fs::write(&left, "half").unwrap();
+        let (limits, settings) = (Limits::default(), Settings::default());
+        let keeper = Keeper::new((&logs).into(), (&store).into(), None, &limits, settings, |_| {});
+        let keeper = keeper.unwrap();
+        keeper.look().unwrap();
+        let file = std::fs::File::options().append(true).open(&left).unwrap();
+        file.set_modified(std::time::SystemTime::now() - 2 * LEFT_OVER).unwrap();
+        // Not each look goes through all folders.
+        keeper.look().unwrap();
+        assert!(left.exists());
+        let mut looks = keeper.looks.lock().unwrap();
+        assert!(looks.clean_at <= Instant::now() + LEFT_OVER);
+        looks.clean_at = Instant::now();
+        drop(looks);
+        keeper.look().unwrap();
+        assert!(!store.join("app").exists());
+    }
 }
