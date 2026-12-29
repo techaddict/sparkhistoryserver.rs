@@ -89,7 +89,7 @@ Limits that we accept:
 
 - After its log is deleted, a job can't be converted again. So new limits such as `spark.ui.retainedJobs` don't count for it, Spark's server can't show it, and there is no log to download.
 - When the counts are the same but something else is missing from the file, the check doesn't notice. That is why the match test comes first.
-- A log that the server didn't convert, because the plugin's file is shown for that job, is not deleted.
+- A log that the server didn't convert, because the plugin's file is shown for that job, is not deleted. (Wrong, see "Results".)
 - The history file of a small log can be larger than the log: 2.5 times for logs of 4 KB, and about the same from 150 KB. The target for the size is met for the logs that matter. The two tools say so.
 - The match test takes from half a minute to several minutes for each job, because Spark's server has to build thousands of pages. It has options to take only the newest jobs, or fewer pages.
 
@@ -3190,3 +3190,78 @@ Write what was measured into a section "Results" at the end of this plan, and up
 ```bash
 git add -A && git commit -m "docs: describe the match test, the targets and deleting event logs"
 ```
+
+## Results
+
+Measured at the end of this plan, on one machine with 4 cores. S3 was MinIO, and HDFS had one name node and one data node. Where the code blocks above and the code in the repository differ, the repository counts. The section after this one says why it changed.
+
+With the final program:
+
+| Test | Result |
+| --- | --- |
+| All tests | 412 pass. One more needs S3 or HDFS, and is not part of the usual run. |
+| Match test with 10 sample jobs, with `--most 2 --views 1` | 70,654 REST requests, 17,998 pages and 103 pages used in a browser. No difference that is not on a reviewed list. |
+| 1,500 copied logs, two servers that delete at once with one folder for history files, 12 times `kill -9` | all 1,500 jobs answer the same as before. Two logs waited for left-over temporary files, and went once those were old enough. |
+| Convert the log of 34 GB (5,408,640 tasks) | 42.8 s with 106 MB of memory, target 423 s, a third of Spark's 1,270 s |
+| Open its converted job with a new server | 15 ms from the disk, target 500 ms |
+| Size of its history file | 123 MB, target 775 MB, the zstd log |
+| Sort and page a table of 100,000 tasks | 48 ms, target 200 ms |
+| 5,000 logs, first start | all ready after 5.5 s, 75 MB of memory |
+
+Shortly before the last fixes, which are about deleting logs and about the tools:
+
+| Test | Result |
+| --- | --- |
+| Match test with all 51 sample logs of Spark 1.x to 4.4 | 184,782 REST requests, 97,517 pages and 505 pages used in a browser. No difference that is not on a reviewed list. |
+| Changes to the logs with both servers running | the same as Spark 4.4, apart from the deleted log, which Spark forgets and we keep |
+| The plugin on Spark 4.0.5 and 4.4 | 2,746 requests and 4,792 pages each, only the known differences |
+| REST answers and pages of the version before this plan | the same for 520 addresses of finished jobs. 7 of 766 others differ, all of one job that never ended. We take these for running times, but did not check that. |
+| Killed, or an error of the disk, at each step of deleting a log | every job was still there |
+| A write to S3 that arrives after the log was deleted | the newer state is still shown |
+
+What still differs or is missing, beyond the lists before the tasks:
+
+- One point of that list is wrong: when the plugin's file is shown for a job, its event log is converted too, and deleted like any other.
+- Two servers that delete at the same time leave two kept files for some jobs, 227 of 1,500 in our run. The server never removes these. The README says how to get the room back.
+- If a log changes right after the copy is made, or the server is killed just then, its job stays as it is, and a message names the file to move away.
+- The history folder must be there before the server starts. If it is a mount that is missing, the server converts into the empty folder below it, and then deletes the logs. The files are hidden once the mount is back. The README warns about it, and the code can't tell.
+- With deletion on, a `spark.app.id` that is used again shows only the first job. The later log stays, and the server says so.
+- When a server is killed, its temporary files can hold back a log for 10 minutes on a disk, and for a day on S3 and HDFS.
+- The history file of a log can have damage in a part that nobody opens. It is noticed when a page needs that part, or before a log is deleted.
+- In the match test, the time line of the tasks of a running job can be a few pixels off, because the two servers looked at the log at different times.
+- Not tried: your own logs, a power loss, Amazon's S3, a high-availability HDFS and NFS.
+
+## What the reviews changed
+
+Each task had a reviewer, the deletion had two more rounds, and one reviewer read the whole. These are the changes against the code blocks above.
+
+Several folders:
+
+- An older copy of a log in another folder can't replace a newer history file, also not after a restart or while a folder is away.
+- All folders are listed at the same time, and there is one message when a folder is away, not one for each log.
+
+Settings:
+
+- A path without a scheme is on the storage in `fs.defaultFS`, as in Spark. `${spark.x}` and `${env:X}` are filled in.
+- The time after which logs go needs a unit. In Spark a number alone would be seconds, and `7` is easily meant as days.
+
+Checking a history file against its log:
+
+- Damaged blocks of lz4 and lines that were left out because they are too long make the check fail. So do new files in the log's folder.
+- Stages count by ID and attempt, and a running task is found by its ID alone, as in Spark.
+- A history file is never replaced by one that lacks jobs, stages or tasks of the same run. That happens when Spark compacts a rolling log.
+
+Deleting logs, where the plan's code could lose jobs in rare cases:
+
+- Before a log goes, the checked history file is copied to `kept-<time>-<size>-<random>.shs`, and this file counts from then on. No server ever replaces one. So a slow or paused server, or another cluster with a job of the same name, can't overwrite the only record. This needs no locks, and nothing special of the storage.
+- The server takes its copy back when it may not delete the log.
+- A log stays, and the server says why, in more cases: a folder of logs is missing, the same log is there as `.inprogress` too, another server writes the file, or nobody knows when the log changed.
+- All is written through to the disk before a log goes, and on HDFS it waits a minute. The history folder can't be in memory only, or be a folder of logs.
+- An error while listing a job's folder is reported. Before, the job was gone for minutes. A damaged file no longer hides a whole one.
+- The rest of a rolling log that was deleted only in part is removed later.
+
+The match test and the targets:
+
+- They pass all settings that could make Spark's server delete or compact logs as options that win over the properties file and `spark-env.sh`.
+- The match test fails when a tool compared nothing, and for logs that neither server lists.
+- Each reviewed difference is narrow and has its true reason. Times of running jobs have bounds, and are in the report.

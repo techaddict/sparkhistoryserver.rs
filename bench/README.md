@@ -56,7 +56,16 @@ The history file of a small log can be larger than the log: up to 2.5 times for 
 
 ## Results
 
-Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 16 GB of memory and nothing else running. Every target was met.
+The finished program, on 2026-12-29 with `bench/targets.py`:
+
+| Measure | Target | Result |
+| --- | --- | --- |
+| Convert 33.91 GB of JSON, 5,408,640 tasks | under 423 s | 42.8 s, 106 MB of memory |
+| Start a server and open that job from the disk | under 500 ms | 15 ms |
+| Sort and page a table of 100,000 tasks over HTTP | under 200 ms | 48 ms |
+| Stored size | no larger than the zstd log, 775 MB | 123 MB |
+
+The numbers below are from earlier, before the plugin, S3 and HDFS were there. Measured on a 4-core virtual machine (Intel Xeon, 2.30 GHz) with 16 GB of memory and nothing else running. Every target was met.
 
 | Measure | Target | Result |
 | --- | --- | --- |
