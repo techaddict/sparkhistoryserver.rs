@@ -654,7 +654,25 @@ impl Keeper {
                 scope.spawn(|| self.show_forever());
             }
             loop {
-                self.convert(&self.queue.next(asked));
+                let task = self.queue.next(asked);
+                if !asked {
+                    self.convert(&task);
+                    continue;
+                }
+                // Each has a thread of its own, so that nobody waits for a log that someone else
+                // asked for.
+                let work = {
+                    let task = task.clone();
+                    move || {
+                        self.convert(&task);
+                        while let Some(task) = self.queue.try_next(true) {
+                            self.convert(&task);
+                        }
+                    }
+                };
+                if std::thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    self.convert(&task);
+                }
             }
         })
     }

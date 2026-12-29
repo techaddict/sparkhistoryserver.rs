@@ -6,6 +6,10 @@ use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+/// How many logs are converted at once at most. A large one takes about 130 MB of memory, and can use
+/// several cores.
+const MOST: usize = 8;
+
 /// A log to convert.
 #[derive(Clone)]
 pub struct Task {
@@ -62,7 +66,7 @@ impl Task {
 
 impl Tasks {
     fn next(&mut self, asked: bool) -> Option<Task> {
-        if self.paused {
+        if self.paused || self.running.len() >= MOST {
             return None;
         }
         // One that changed while it is converted waits until that is done.

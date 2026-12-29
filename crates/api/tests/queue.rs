@@ -102,3 +102,15 @@ fn many_logs_are_added_again_fast() {
     }
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
 }
+
+/// Each large one takes memory and several cores.
+#[test]
+fn only_some_logs_are_converted_at_once() {
+    let queue = Queue::default();
+    (0..9).for_each(|number| add(&queue, &number.to_string(), number, false));
+    queue.ask("0".as_ref(), &log("0", 0));
+    let taken: Vec<_> = (0..8).map(|_| queue.try_next(false).unwrap().name).collect();
+    assert!(taken[0] == "0" && queue.try_next(false).is_none());
+    queue.finish(&taken[3]);
+    assert!(queue.try_next(false).is_some());
+}

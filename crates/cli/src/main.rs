@@ -135,7 +135,8 @@ fn run_serve(
         let listener = tokio::net::TcpListener::bind(address).await?;
         say(&format!("listening on http://{}", listener.local_addr()?));
         let (failed, failure) = tokio::sync::oneshot::channel();
-        // One is only for logs that someone waits for. On S3 and HDFS the others mostly wait.
+        // One is only for logs that someone waits for, and starts more threads for them. On S3 and
+        // HDFS the others mostly wait.
         let remote = logs.local().is_none() || store.local().is_none();
         for asked in [true].into_iter().chain(vec![false; if remote { 4 } else { 2 }]) {
             let keeper = keeper.clone();

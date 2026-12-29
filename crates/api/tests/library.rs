@@ -1208,6 +1208,44 @@ fn a_name_that_is_no_text_is_renamed_too() {
     assert!(store.join(done).exists() && !store.join(running).exists());
 }
 
+/// Each log is the only one that its client asked for.
+#[test]
+fn long_conversions_do_not_hold_up_others_that_someone_waits_for() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    for id in ["long1", "long2", "long3", "long4", "app"] {
+        let start = START.replace("\"app\"", &format!("\"{id}\""));
+        let path = fake.dir.path().join("logs").join(id);
+        fs::write(&path, start + END).unwrap();
+        // The short one is the oldest, so it only comes first when someone asks.
+        let file = fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(if id == "app" { 1 } else { 9 }))
+            .unwrap();
+    }
+    let Server { keeper, .. } = Server::new(&logs, base.join("store"), None);
+    let keeper = Arc::new(keeper);
+    keeper.look().unwrap();
+    let (end, ends) = std::sync::mpsc::channel::<()>();
+    let ends = Mutex::new(ends);
+    fake.delay(move |asked| {
+        if asked.starts_with("open /logs/long") {
+            let _ = ends.lock().unwrap().recv();
+        }
+    });
+    for asked in [true, false, false] {
+        let keeper = keeper.clone();
+        std::thread::spawn(move || keeper.convert_forever(asked));
+    }
+    for id in ["long1", "long2", "long3", "long4"] {
+        wait_for(&keeper, id, Duration::from_millis(10));
+    }
+    let (library, _) = wait_for(&keeper, "app", Duration::from_secs(10));
+    assert!(library.attempt("app", None).is_some());
+    assert!(library.attempt("long4", None).is_none());
+    drop(end);
+}
+
 /// While many logs are converted, not each is shown at once, but the old file goes.
 #[test]
 fn a_renamed_log_can_be_opened_before_it_is_shown() {
