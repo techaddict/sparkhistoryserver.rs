@@ -39,6 +39,11 @@ fn the_start_of_a_log_names_its_application() {
     let long = [&*text, &environment(300_000)].concat();
     let packed = zstd::encode_all(long.as_bytes(), 1).unwrap();
     assert_eq!(start("packed.zstd", &packed), app);
+    // What follows the start is not unpacked, so it doesn't matter that it is damaged.
+    let damaged =
+        |text: &str| [&zstd::encode_all(text.as_bytes(), 1).unwrap(), &b"junk"[..]].concat();
+    assert_eq!(start("damaged later.zstd", &damaged(&long)), app);
+    assert_eq!(start("damaged.zstd", &damaged(VERSION)), None);
     let half = VERSION.len() + 100_000 + 150;
     for text in ["", "{", VERSION, &text[..half], "not a log\n"] {
         assert_eq!(start("none", text.as_bytes()), None);
@@ -55,7 +60,7 @@ fn the_start_is_one_small_read_on_other_storage() {
     let log = EventLog::find(base.join("app")).unwrap();
     fake.asked.lock().unwrap().clear();
     assert_eq!(read_start(&log).unwrap().unwrap().id, "app");
-    assert_eq!(*fake.asked.lock().unwrap(), ["entry /app", "read /app"]);
+    assert_eq!(*fake.asked.lock().unwrap(), ["read /app"]);
     fs::write(fake.dir.path().join("empty"), "").unwrap();
     assert!(read_start(&EventLog::find(base.join("empty")).unwrap()).unwrap().is_none());
 }

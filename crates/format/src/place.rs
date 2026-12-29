@@ -34,6 +34,9 @@ pub trait Remote: Send + Sync {
     fn folders(&self, path: &str, known: &dyn Fn(&Entry) -> bool) -> Result<Vec<Listed>>;
     /// Reads a part of the file that `entry` is of. It may keep it for the next time.
     fn read(&self, path: &str, entry: &Entry, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Reads the first `most` bytes of a file, or all if it has fewer. It keeps nothing, because
+    /// this is for many files that are each read once.
+    fn start(&self, path: &str, most: usize) -> Result<Vec<u8>>;
     /// Reads the file from its start.
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>>;
     /// Copies a file from the disk. Others see it when it is complete, or not at all.
@@ -158,18 +161,12 @@ impl Place {
     }
 
     /// Reads no more than the first `most` bytes of a file.
-    pub fn start(&self, most: u64) -> Result<Vec<u8>> {
+    pub fn start(&self, most: usize) -> Result<Vec<u8>> {
         if let Some(remote) = &self.remote {
-            let entry = self.entry()?.with_context(|| format!("{self} is gone"))?;
-            let len = entry.size.min(most) as usize;
-            return match len {
-                0 => Ok(Vec::new()),
-                len => remote.read(&self.text(), &entry, 0, len),
-            }
-            .with_context(|| format!("read {self}"));
+            return remote.start(&self.text(), most).with_context(|| format!("read {self}"));
         }
         let mut bytes = Vec::new();
-        let read = self.open()?.take(most).read_to_end(&mut bytes);
+        let read = self.open()?.take(most as u64).read_to_end(&mut bytes);
         read.with_context(|| format!("read {self}"))?;
         Ok(bytes)
     }

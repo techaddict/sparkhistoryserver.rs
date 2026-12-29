@@ -117,6 +117,17 @@ impl S3 {
         let options = GetOptions::new().with_range(Some(range)).with_if_match(tag);
         self.store.get_opts(key, options).await
     }
+
+    /// Up to `most` bytes from the start. `None` for an empty file, which has no first piece.
+    async fn first(&self, key: &Key, most: u64) -> object_store::Result<Option<GetResult>> {
+        match self.piece(key, 0..most, None).await {
+            Ok(first) => Ok(Some(first)),
+            Err(error) => match self.store.head(key).await {
+                Ok(meta) if meta.size == 0 => Ok(None),
+                _ => Err(error),
+            },
+        }
+    }
 }
 
 fn without_port(host: &str) -> &str {
@@ -268,16 +279,22 @@ impl Remote for S3 {
         Ok(wait(bytes.map_err(failed))?.into())
     }
 
+    fn start(&self, path: &str, most: usize) -> Result<Vec<u8>> {
+        let key = key(path)?;
+        let start = async {
+            match self.first(&key, most as u64).await? {
+                Some(first) => first.bytes().await,
+                None => Ok(Bytes::new()),
+            }
+        };
+        Ok(wait(start.map_err(failed))?.into())
+    }
+
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         let (key, this) = (key(path)?, self.clone());
         let first = async {
-            let first = match self.piece(&key, 0..PIECE, None).await {
-                Ok(first) => first,
-                // An empty file has no first piece.
-                Err(error) => match self.store.head(&key).await {
-                    Ok(meta) if meta.size == 0 => return Ok((Bytes::new(), 0, None)),
-                    _ => return Err(error),
-                },
+            let Some(first) = self.first(&key, PIECE).await? else {
+                return Ok((Bytes::new(), 0, None));
             };
             let (size, tag) = (first.meta.size, first.meta.e_tag.clone());
             Ok((first.bytes().await?, size, tag))

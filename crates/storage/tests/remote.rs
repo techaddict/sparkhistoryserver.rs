@@ -41,6 +41,7 @@ fn files_come_back_as_they_were() {
         let mut read = Vec::new();
         place.open().unwrap().read_to_end(&mut read).unwrap();
         assert!(read == bytes, "{name}");
+        assert!(place.start(1000).unwrap() == bytes[..size.min(1000)], "{name}");
     }
     let one = base.join("one").list().unwrap();
     assert_eq!(names(&one), ["a b=c%20é+", "empty", "large"]);

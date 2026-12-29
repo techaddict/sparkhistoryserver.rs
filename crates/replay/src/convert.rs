@@ -9,7 +9,7 @@ use serde_json::error::Category;
 use shs_format::container::Writer;
 use shs_format::place::Place;
 use shs_format::proto::App;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -23,7 +23,7 @@ const MAX_LINE_BYTES: usize = 256 << 20;
 const LIST_TAIL_BYTES: u64 = 1 << 20;
 /// How much of a log is read to find the start of its application, and how much text that may give.
 /// Only the environment comes before it.
-const START_BYTES: u64 = 1 << 18;
+const START_BYTES: usize = 1 << 18;
 const START_TEXT: u64 = 1 << 23;
 /// The events that Spark reads for its list of applications.
 const LISTED: [&[u8]; 4] =
@@ -147,15 +147,16 @@ pub fn convert_counted(
 /// What the start of a log says about its application. `None` when that is not there.
 pub fn read_start(log: &EventLog) -> Result<Option<App>> {
     let Some(first) = log.files.first() else { return Ok(None) };
-    let input = log::open_start(first, START_BYTES)?;
-    let mut text = Vec::new();
-    // The last line can be cut off.
-    input.take(START_TEXT).read_to_end(&mut text)?;
-    let whole = text.iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
-    text.truncate(whole);
-    let mut version = String::new();
-    for line in String::from_utf8_lossy(&text).lines().filter(|line| !line.is_empty()) {
-        match parse(line) {
+    let mut input = BufReader::new(log::open_start(first, START_BYTES)?.take(START_TEXT));
+    let (mut version, mut line) = (String::new(), Vec::new());
+    // The last line can be cut off. The bytes are already here, so an error means that they are
+    // damaged.
+    while input.read_until(b'\n', &mut line).is_ok() && line.ends_with(b"\n") {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end_matches(['\r', '\n']);
+        let event = if text.is_empty() { Ok(None) } else { parse(text) };
+        line.clear();
+        match event {
             Ok(Some(Event::LogStart(start))) => version = start.version,
             Ok(Some(Event::AppStart(start))) => {
                 let Some(id) = start.id.filter(|id| !id.is_empty()) else { break };

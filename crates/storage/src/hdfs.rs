@@ -141,6 +141,14 @@ impl Remote for Hdfs {
         })?)
     }
 
+    fn start(&self, path: &str, most: usize) -> Result<Vec<u8>> {
+        Ok(wait(async {
+            let file = self.client.read(path).await.map_err(failed)?;
+            let len = most.min(file.file_length());
+            Ok(file.read_range(0, len).await.map_err(failed)?.into())
+        })?)
+    }
+
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         let file = wait(self.client.read(path).map_err(failed))?;
         let pieces = file.read_range_stream(0, file.file_length()).map_err(failed);

@@ -127,6 +127,10 @@ impl<R: Remote> Remote for Cached<R> {
         Ok(found)
     }
 
+    fn start(&self, path: &str, most: usize) -> Result<Vec<u8>> {
+        self.remote.start(path, most)
+    }
+
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         self.remote.open(path)
     }
@@ -143,6 +147,7 @@ impl<R: Remote> Remote for Cached<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shs_format::place::Place;
 
     /// A file of 5 MiB and a bit, which counts the requests.
     struct Numbers(Mutex<Vec<(u64, usize)>>);
@@ -169,6 +174,10 @@ mod tests {
         fn read(&self, _: &str, _: &Entry, offset: u64, len: usize) -> Result<Vec<u8>> {
             self.0.lock().unwrap().push((offset, len));
             Ok((offset as usize..offset as usize + len).map(byte).collect())
+        }
+        fn start(&self, _: &str, most: usize) -> Result<Vec<u8>> {
+            self.0.lock().unwrap().push((0, most));
+            Ok((0..most.min(SIZE)).map(byte).collect())
         }
         fn open(&self, _: &str) -> Result<Box<dyn Read + Send>> {
             unreachable!()
@@ -207,5 +216,22 @@ mod tests {
         let newer = Entry { modified: 2, ..entry.clone() };
         file.read("/a", &newer, 0, 1).unwrap();
         assert_eq!(file.remote.0.lock().unwrap().len(), 1);
+    }
+
+    /// Else the starts of many logs would push out the history files.
+    #[test]
+    fn the_start_of_a_file_is_not_kept() {
+        let cache = Arc::new(Cache::new(PIECE as usize));
+        let remote = Arc::new(Cached::new(Numbers(Mutex::default()), cache.clone()));
+        let entry = Entry { name: "a".into(), folder: false, size: SIZE as u64, modified: 1 };
+        remote.read("/a", &entry, 0, 9).unwrap();
+        let asked = || std::mem::take(&mut *remote.remote.0.lock().unwrap());
+        asked();
+        let start = Place::remote(remote.clone(), "b").start(1000).unwrap();
+        assert!(start.into_iter().eq((0..1000).map(byte)));
+        assert_eq!(asked(), [(0, 1000)]);
+        assert_eq!(cache.kept.lock().unwrap().size, PIECE as usize);
+        remote.read("/a", &entry, 0, 9).unwrap();
+        assert_eq!(asked(), []);
     }
 }

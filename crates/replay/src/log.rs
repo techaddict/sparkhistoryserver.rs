@@ -112,7 +112,7 @@ pub fn open(path: &Place, cut_off_is_end: bool) -> Result<Box<dyn Read + Send>> 
 }
 
 /// Opens no more than the first `most` bytes of the file.
-pub fn open_start(path: &Place, most: u64) -> Result<Box<dyn Read + Send>> {
+pub fn open_start(path: &Place, most: usize) -> Result<Box<dyn Read + Send>> {
     unpack(path, Box::new(Cursor::new(path.start(most)?)), true)
 }
 

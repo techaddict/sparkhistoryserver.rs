@@ -87,6 +87,10 @@ impl Remote for Fake {
         Ok(part.context("this is past the end of the file")?.to_vec())
     }
 
+    fn start(&self, path: &str, most: usize) -> Result<Vec<u8>> {
+        self.at("read", path)?.start(most)
+    }
+
     fn open(&self, path: &str) -> Result<Box<dyn Read + Send>> {
         self.at("open", path)?.open()
     }
