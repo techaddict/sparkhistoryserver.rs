@@ -42,27 +42,26 @@ impl Written {
     /// but not again when the next try fails in the same way.
     /// The error is why some files or all could not be read, and what could be is there.
     pub fn look(&mut self, settings: &Arc<Settings>, report: &dyn Fn(&str)) -> Result<()> {
-        let written = self;
-        let folders = written.dir.folders(&|folder| {
-            let old = written.found.get(&folder.name);
+        let folders = self.dir.folders(&|folder| {
+            let old = self.found.get(&folder.name);
             old.is_some_and(|old| old.file.is_some() && old.modified == folder.modified)
         });
         // S3 has no folders, so there it looks like an empty one.
         let not_there = match &folders {
-            Ok(folders) if folders.is_empty() && written.found.is_empty() => {
-                written.dir.entry()?.is_none()
+            Ok(folders) if folders.is_empty() && self.found.is_empty() => {
+                self.dir.entry()?.is_none()
             }
             Ok(_) => false,
             Err(error) => is_not_found(error),
         };
         if not_there {
-            let dir = &written.dir;
+            let dir = &self.dir;
             // The plugin doesn't make the folder where it could be on the wrong disk.
             ensure!(dir.to_string().starts_with("s3a://"), "{dir} is not there. Create it");
             bail!("{dir} is not there yet. The first job with the plugin makes it");
         }
         let folders = folders?;
-        let mut left = std::mem::take(&mut written.found);
+        let mut left = std::mem::take(&mut self.found);
         let mut looks = Vec::new();
         for (folder, files) in folders {
             let old = left.remove(&folder.name).unwrap_or_default();
@@ -90,7 +89,7 @@ impl Written {
         let (mut away, misses) = (None, Misses::default());
         let opened = at_once(changed, |(name, _, file, _)| {
             let open = || {
-                let dir = written.dir.join(name);
+                let dir = self.dir.join(name);
                 let file = match file {
                     Ok(Some(file)) => Some(file.clone()),
                     Ok(None) => look_again(&dir)?,
@@ -132,7 +131,7 @@ impl Written {
             };
             found.insert(name, new);
         }
-        written.found = found;
+        self.found = found;
         away.map_or(Ok(()), Err)
     }
 }

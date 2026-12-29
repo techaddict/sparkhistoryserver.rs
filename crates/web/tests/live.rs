@@ -187,7 +187,6 @@ fn a_page_says_when_a_log_can_not_be_read_for_now() {
     assert!(get(address, "/history/app/jobs/").contains("404 Not Found"));
 }
 
-/// Like Spark, which knows then that there may be some.
 /// The log is converted already, so nobody waits for that.
 #[test]
 fn a_page_says_when_a_history_file_can_not_be_opened_for_now() {
@@ -212,6 +211,7 @@ fn a_page_says_when_a_history_file_can_not_be_opened_for_now() {
     assert!(get(address, environment).contains("200 OK"));
 }
 
+/// Like Spark, which knows then that there may be some.
 #[test]
 fn nobody_is_told_to_look_for_mistakes_while_logs_are_in_work() {
     let logs = tempfile::tempdir().unwrap();

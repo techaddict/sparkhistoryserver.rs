@@ -468,7 +468,6 @@ impl Keeper {
                 if log.log.take().is_some() {
                     left.push(name.clone());
                 }
-                odd.remove(name);
                 if log.unopened.take().is_some() {
                     looks.unopened.insert(name.clone());
                 }
