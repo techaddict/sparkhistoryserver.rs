@@ -66,10 +66,20 @@ impl Storage {
             Some(rest) => rest.split_once('/').unwrap_or((rest, "")),
             // Hadoop takes this too.
             None if scheme == "hdfs" => ("", rest),
-            None => bail!("{address} is not an address"),
+            // The messages about addresses don't repeat them, as there can be a key in them.
+            None => bail!("the address needs two slashes: {scheme}://"),
         };
         // The same place always gets the same address.
         let scheme = if ["s3", "s3n"].contains(&scheme) { "s3a" } else { scheme };
+        // Old versions of Hadoop took a key there. Everyone who sees the pages would see it too. A key
+        // can have a slash, so the `@` can be in what looks like the path.
+        ensure!(
+            scheme != "s3a" || !host.contains(['@', ':', '%']),
+            "the address of a bucket can't have a key in it. Set spark.hadoop.fs.s3a.access.key and \
+             spark.hadoop.fs.s3a.secret.key instead"
+        );
+        // Hadoop allows a user there and doesn't use it. It could come with a password.
+        let host = if scheme == "hdfs" { without_user(host) } else { host };
         let mut url = format!("{scheme}://{host}");
         let settings =
             || Settings::read(&self.settings).context("read the files of HADOOP_CONF_DIR");
@@ -78,7 +88,7 @@ impl Storage {
             let default = settings.get("fs.defaultFS")?.and_then(|url| url.strip_prefix("hdfs://"));
             let host = default.and_then(|rest| rest.split('/').next()).unwrap_or_default();
             ensure!(!host.is_empty(), "{address} has no server, and neither has fs.defaultFS");
-            url.push_str(host);
+            url.push_str(without_user(host));
         }
         let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(remote) = opened.get(&url) {
@@ -95,11 +105,15 @@ impl Storage {
                 let hdfs = hdfs::Hdfs::new(&url, &settings).with_context(context)?;
                 Arc::new(Cached::new(hdfs, self.cache.clone()))
             }
-            _ => bail!("{address} is on storage that is not supported. Use s3a, hdfs, or a disk."),
+            _ => bail!("storage with {scheme}:// is not supported. Use s3a, hdfs, or a disk."),
         };
         opened.insert(url, remote.clone());
         Ok(Place::remote(remote, path))
     }
+}
+
+fn without_user(host: &str) -> &str {
+    host.rsplit_once('@').map_or(host, |(_, host)| host)
 }
 
 /// The clients are asynchronous, and the rest of the server's work is not. This must not be called
@@ -145,5 +159,33 @@ mod tests {
         assert_eq!(place("/a:/b"), Place::from("/a:/b"));
         assert!(storage.place("ftp://host/a").is_err() && storage.place("s3a:///a").is_err());
         assert!(storage.place("s3a:/a").is_err());
+    }
+
+    #[test]
+    fn nobody_sees_a_key_in_an_address() {
+        let settings = [
+            ("fs.s3a.endpoint", "http://127.0.0.1:1"),
+            ("fs.s3a.path.style.access", "true"),
+            ("fs.defaultFS", "hdfs://me:SECRET@127.0.0.1:1"),
+        ];
+        let settings = settings.map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let storage = Storage::new(settings.into());
+        for address in [
+            "s3a://KEY:SECRET@bucket/x",
+            "s3://KEY:SECRET@bucket/x",
+            "s3n://KEY:SEC/RET@bucket/x",
+            "s3a://KEY@bucket",
+            "s3a://KEY%3ASECRET@bucket/x",
+            "s3a:/KEY:SECRET@bucket/x",
+            "S3A://KEY:SECRET@bucket/x",
+        ] {
+            let error = format!("{:#}", storage.place(address).unwrap_err());
+            assert!(!["KEY", "SEC", "RET"].iter().any(|part| error.contains(part)), "{error}");
+        }
+        // Only a bucket can't have it.
+        assert!(storage.place("s3a://bucket/a@b:c%").is_ok());
+        for address in ["hdfs://me:SECRET@127.0.0.1:1/a", "hdfs://me@127.0.0.1:1/a", "hdfs:///a"] {
+            assert_eq!(storage.place(address).unwrap().to_string(), "hdfs://127.0.0.1:1/a");
+        }
     }
 }
