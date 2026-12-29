@@ -2,7 +2,8 @@
 # Runs a job with our plugin and with Spark's event log, on each Spark given. Then compares the
 # history file from the plugin with the one that is converted from the event log.
 # Usage: tools/compare_plugin.sh JAR SPARK_HOME...
-# Needs `cargo build --release`, and Python with selectolax.
+# Needs `cargo build --release`, and Python with selectolax. A Spark from PyPI also needs PYTHONPATH
+# with its own `pyspark` and `py4j`.
 # To write on S3 or HDFS, set WRITTEN to an empty folder there, and HADOOP_CONF_DIR for how to reach it.
 # For S3, JAR can be a list with commas that also has hadoop-aws and the AWS bundle for that Spark.
 set -euo pipefail
@@ -14,7 +15,7 @@ python=${PYTHON:-python3}
 work=$(mktemp -d)
 mkdir "$work"/{logs,written,none}
 written=${WRITTEN:-$work/written}
-trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+trap 'kill $(jobs -p) 2>/dev/null || true; wait; rm -rf "$work"' EXIT
 
 for home in "$@"; do
   SPARK_LOCAL_IP=127.0.0.1 PYSPARK_PYTHON=python3 SPARK_HOME=$home "$home/bin/spark-submit" \

@@ -47,7 +47,7 @@ History files can be read by their owner and group only (mode 0660), as Spark's 
 
 ## Spark plugin
 
-The plugin works with Spark 4.0 to 4.4, on Linux on Intel and ARM. `plugin/build.sh` makes one jar for all of them. Give it to the driver and the executors with `--jars` or `spark.jars`, and set:
+The plugin works with Spark 4.0 to 4.4, on Linux on Intel and ARM. `plugin/build.sh` makes one jar for all of them, `plugin/target/spark-fast-history-0.1.0.jar`. The script needs `rustup`, Maven, Java 17, and `pip install cargo-zigbuild ziglang`. Give the jar to the driver and the executors with `--jars` or `spark.jars`, and set:
 
 ```
 spark.plugins             org.apache.spark.fasthistory.FastHistoryPlugin
@@ -55,15 +55,21 @@ spark.fasthistory.dir     /shared/spark-history
 spark.eventLog.enabled    false
 ```
 
-The plugin does nothing in the executors, but Spark loads its class there too. With the jar in the driver only, no executor starts. In our test, `--jars` with this jar and those for S3 made a job of very short tasks about 3% slower. If you build your own image, put the jar in Spark's folder `jars` instead.
+The plugin does nothing in the executors, but Spark loads its class there too. With the jar in the driver only, no executor starts. In our test, just adding the jars for S3 with `--jars` made a job of very short tasks about 3% slower. If you build your own image, put the jar in Spark's folder `jars` instead.
 
 The folder can be on S3 (`s3a://bucket/folder`), on HDFS (`hdfs://...`), or on a disk that the driver and the server share. On a disk and on HDFS you have to create it, and every user who runs jobs must be able to write in it. On S3 there is nothing to create but the bucket. When the folder is missing, the job runs without a history file and the driver's log says so. On S3 and HDFS the driver uploads the file with the access that the job has, so for S3 the job needs `hadoop-aws`, as for any other file there.
 
-Put the same `spark.fasthistory.dir` in the properties file of the server. It can't be the folder for the history files that the server makes from event logs. The server starts also when the folder isn't there yet, and says so. It looks for changes every 10 seconds, so it also shows jobs that still run. It must run as a user who can read the files, for example one in the group that owns them. When a job also has an event log, the server shows the plugin's file, unless that lacks something and the log is complete. New event logs are only found when the server starts.
+Put the same `spark.fasthistory.dir` in the properties file of the server, and start it:
+
+```bash
+./target/release/shs --properties-file shs.conf serve <folder of event logs> <folder for history files>
+```
+
+If you have no event logs, give it an empty folder. `spark.fasthistory.dir` can't be the folder for the history files that the server makes from event logs. The server starts also when the folder isn't there yet, and says so. It looks for changes every 10 seconds, so it also shows jobs that still run. It must run as a user who can read the files, for example one in the group that owns them. When a job also has an event log, the server shows the plugin's file, unless that lacks something and the log is complete. New event logs are only found when the server starts.
 
 The plugin starts a small program next to the driver and passes it the events that Spark would write to an event log, with the same secrets hidden. The program applies the same rules as the converter. If it fails, the driver's log says why, and the job goes on. More settings:
 
-- `spark.fasthistory.saveSeconds` (default 5): how often a running job is saved, in seconds. About this much is lost when the driver and the program are killed together. Large jobs, and those with slow storage, are saved less often, so that saving takes about a twentieth of the time.
+- `spark.fasthistory.saveSeconds` (default 5): how often a running job is saved, in seconds, such as `5` or `5s`. About this much is lost when the driver and the program are killed together. Large jobs, and those with slow storage, are saved less often, so that saving takes about a twentieth of the time.
 - `spark.fasthistory.stopTimeout` (default 15s): the longest that the driver waits at its end for the rest to be written and uploaded. When the driver ends without `spark.stop()`, it also waits no longer than half of Hadoop's `hadoop.service.shutdown.timeout`, which is 15 s too by default. When this is too short, the driver's log says whether something is missing.
 - `spark.fasthistory.memory` (default 128m, at least 32m): how much memory the program may take. When a job needs more, the program first leaves out the oldest of what Spark's own UI drops, such as jobs above `spark.ui.retainedJobs`. No page shows those. If that isn't enough, the file ends early, and the driver's and the server's log say so. The memory is outside of the driver's heap, so in a container it is part of `spark.driver.memoryOverhead`.
 - `spark.fasthistory.writer`: the path of the program, for other systems. `cargo build --release -p shs-writer` makes it. It also helps when the driver can't run programs from its temporary folder.

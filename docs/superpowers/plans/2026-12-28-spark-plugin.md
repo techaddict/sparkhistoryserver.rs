@@ -6042,7 +6042,7 @@ The plugin:
 - Its connection to storage is its own. `FileSystem.closeAll()` in a job used to close it.
 - Uploads wait on the disk and not in the driver's heap, whatever the job has set for S3.
 - At the end, the plugin first uploads what the parts lack, and then the whole file. So a short time is enough for a complete history.
-- The program deletes the temporary folder when the driver is killed, also when that happens during the last upload.
+- The program deletes the temporary folder when the driver is killed, also when that happens during the last upload, or when a script started the program.
 - Giving up an upload to HDFS leaves no `.tmp` file there.
 - `plugin/test.sh` is new. It runs up to 19 cases with real Spark, each with a time limit, and reads merged parts with the server.
 

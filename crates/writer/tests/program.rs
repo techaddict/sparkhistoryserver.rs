@@ -124,41 +124,44 @@ fn ends_the_file_also_when_its_messages_go_nowhere() {
 }
 
 /// Then nobody else would delete them. They stay as long as the driver can copy them, also when it is
-/// killed only then.
+/// killed only then. `spark.fasthistory.writer` can be a script that starts the program.
 #[test]
 fn deletes_its_files_in_a_temporary_folder_when_the_driver_was_killed() {
-    for killed in [false, true] {
+    for (killed, script) in [(false, false), (true, false), (false, true), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
-        let mut driver = Command::new("sh");
-        driver.args(["-c", r#"exec 3<&0; "$0" "$1" --temporary <&3 & wait"#]);
-        driver.arg(env!("CARGO_BIN_EXE_shs-writer")).arg(&app);
-        driver.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut driver = driver.spawn().unwrap();
-        let mut input = driver.stdin.take().unwrap(); // else `wait` closes it
-        let wait_for = |what: &dyn Fn() -> bool| {
+        let program = env!("CARGO_BIN_EXE_shs-writer");
+        let mut command = Command::new(if script { "sh" } else { program });
+        if script {
+            command.args(["-c", r#""$0" "$@"; true"#, program]);
+        }
+        command.arg(&app).arg("--temporary").stdin(Stdio::piped()).stdout(Stdio::piped());
+        let mut writer = command.spawn().unwrap();
+        // The driver has the other ends of both, so they are closed when it is killed.
+        let (mut input, mut output) = (writer.stdin.take().unwrap(), writer.stdout.take());
+        let wait_for = |what: &mut dyn FnMut() -> bool| {
             let start = Instant::now();
             while !what() {
                 assert!(start.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        wait_for(&|| app.join("app.shs.tmp").exists());
+        wait_for(&mut || app.join("app.shs.tmp").exists());
         if killed {
-            driver.kill().unwrap();
+            output = None;
         }
         writeln!(input, "{START}\n{END}").unwrap();
         drop(input);
-        if !killed {
+        if let Some(output) = &mut output {
             let mut complete = [0];
-            driver.stdout.as_mut().unwrap().read_exact(&mut complete).unwrap();
+            output.read_exact(&mut complete).unwrap();
             assert_eq!(complete, *b"1");
             std::thread::sleep(Duration::from_secs(1));
             assert!(app.join("app.shs").exists());
-            driver.kill().unwrap();
         }
-        driver.wait().unwrap();
-        wait_for(&|| !app.exists());
+        drop(output);
+        wait_for(&mut || !app.exists());
+        wait_for(&mut || writer.try_wait().unwrap().is_some());
     }
 }
 

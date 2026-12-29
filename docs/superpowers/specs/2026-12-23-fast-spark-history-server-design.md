@@ -191,7 +191,7 @@ Those files cover the REST API only. Spark saves no expected HTML, so for pages 
 | Driver crashes | The program completes the file on a disk. On S3 and HDFS, or when the program is killed too, the server reads the last save, and the last few seconds may be missing. The job is listed as incomplete. |
 | Damaged history file | The checksum fails. The server names the file, and for one made from an event log it says how to convert that again. |
 | Cut-off last line in a log | It is skipped, as Spark does for unfinished logs. |
-| Unreadable log | That job shows the error, and other jobs carry on. |
+| Unreadable log | The server’s log says why it is left out, and other jobs carry on. |
 | Server stops during a conversion | The temporary file is ignored and the conversion restarts. |
 | Storage is unavailable | A page that needs it fails after about 30 seconds. What is in memory is still shown, and scanning retries. |
 | Odd file in the plugin’s folder | It is named and left out. Only regular files are opened, as everyone who runs jobs can write there. |

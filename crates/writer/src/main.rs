@@ -9,11 +9,9 @@ use shs_replay::memory::Counted;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::ffi::OsString;
 use std::io::{Write, stderr, stdin, stdout};
-use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::thread::sleep;
 use std::time::Duration;
 
 /// That of musl, with which we link, keeps up to 20 times what is in use.
@@ -43,7 +41,6 @@ fn main() -> Result<()> {
         [first, rest @ ..] if first == TEMPORARY => (true, rest),
         _ => (false, settings),
     };
-    let driver = parent_id();
     // YARN and a terminal send these to the driver and to us. Spark then still has events to write,
     // so only the end of the input counts.
     for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
@@ -77,22 +74,23 @@ fn main() -> Result<()> {
             // The driver reads our messages until their end.
             // SAFETY: nothing is written there any more, and no file is opened that could take its place.
             unsafe { libc::close(libc::STDERR_FILENO) };
-            while !is_gone(driver) && dir.exists() {
-                sleep(Duration::from_millis(500));
-            }
+            while !is_gone(Duration::from_millis(500)) && dir.exists() {}
         }
-        if is_gone(driver) {
+        if is_gone(Duration::from_millis(500)) {
             delete(&dir);
         }
     }
     result
 }
 
-/// Whether our parent was killed. Linux gives us another one only some time after it has closed our
-/// input. Before that, it takes the memory of a process, and with it the text of its command line.
-fn is_gone(parent: u32) -> bool {
-    let command = std::fs::read(format!("/proc/{parent}/cmdline"));
-    parent_id() != parent || command.is_ok_and(|command| command.is_empty())
+/// Whether the driver is gone, after waiting for that a moment. Only it has the other end of our
+/// standard output, so this is right also when a script started us, or when the driver was killed
+/// before we had asked for our parent.
+fn is_gone(wait: Duration) -> bool {
+    let mut output = libc::pollfd { fd: libc::STDOUT_FILENO, events: 0, revents: 0 };
+    // SAFETY: `output` is one valid entry, and lives until the call returns.
+    unsafe { libc::poll(&mut output, 1, wait.as_millis() as libc::c_int) };
+    output.revents != 0
 }
 
 /// Deletes what we wrote, and the folder if nothing else is in it.
