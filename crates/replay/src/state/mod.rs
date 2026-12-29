@@ -703,7 +703,8 @@ impl State {
         let key = (e.stage, e.attempt);
         let counts = e.reason.counts();
         let killed_as = e.reason.killed_as();
-        let had_start = self.tasks.is_running(key, e.info.id);
+        let started_in = self.tasks.stage_of(e.info.id, key);
+        let had_start = started_in.is_some();
         let mut over = false;
         let mut saved_jobs = Vec::new();
         if let Some(stage) = self.stages.get_mut(&key) {
@@ -725,8 +726,8 @@ impl State {
             idle = (executor.info.active_tasks == 0).then(|| e.info.executor.clone());
         }
         let last_executor = over.then(|| e.info.executor.clone());
-        if had_start {
-            self.tasks.end(e, writer)?;
+        if let Some(stage) = started_in {
+            self.tasks.end(stage, e, writer)?;
         }
         if let Some(id) = last_executor {
             self.stage_saved(key, true);

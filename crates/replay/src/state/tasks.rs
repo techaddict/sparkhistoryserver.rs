@@ -59,12 +59,18 @@ impl Tasks {
         stage.running.insert(event.info.id, event.info);
     }
 
-    pub fn is_running(&self, stage: StageKey, task: i64) -> bool {
-        self.stages.get(&stage).is_some_and(|stage| stage.running.contains_key(&task))
+    /// The stage in which a task that is running started. That is `likely` the one of its end, but
+    /// Spark goes by the ID of the task alone.
+    pub fn stage_of(&self, task: i64, likely: StageKey) -> Option<StageKey> {
+        let is_in = |stage: &Lazy<StageTasks>| stage.running.contains_key(&task);
+        if self.stages.get(&likely).is_some_and(is_in) {
+            return Some(likely);
+        }
+        self.stages.iter().find(|(_, stage)| is_in(stage)).map(|(key, _)| *key)
     }
 
-    pub fn end(&mut self, mut event: TaskEnd, writer: &mut Writer) -> Result<()> {
-        let key = (event.stage, event.attempt);
+    /// `key` is from `stage_of`.
+    pub fn end(&mut self, key: StageKey, mut event: TaskEnd, writer: &mut Writer) -> Result<()> {
         let stage = self.stages.entry(key).or_default();
         stage.running.remove(&event.info.id);
         let error = event.reason.error();

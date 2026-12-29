@@ -481,3 +481,23 @@ fn reads_many_attributes_quickly() {
     assert_eq!(attributes.len(), 200_000);
     assert_eq!(attributes.iter().find(|entry| entry.key == "7").unwrap().value, "b");
 }
+
+/// Spark finds a running task by its ID alone.
+#[test]
+fn a_task_can_end_in_another_stage_than_it_started_in() {
+    let mut lines =
+        vec![app_start(), job_start(0, &[0, 1]), stage_start(0, ""), stage_start(1, "")];
+    lines.extend([task_start(0, 0), task_start(1, 1), task_end(1, 0), task_end(1, 1)]);
+    lines.extend([stage_end(0), stage_end(1), job_end(0), app_end()]);
+    let history = history(&lines);
+    for (stage, task) in [(0, 0), (1, 1)] {
+        let block = history.tasks(stage, 0);
+        assert_eq!(block.ints(TASK_ID).unwrap(), [task]);
+        assert_eq!(text(&block, STATUS), ["SUCCESS"]);
+        assert_eq!(block.ints(GC_TIME).unwrap(), [task + 7]);
+    }
+    // The stage counts by the event.
+    let stages: Stages = history.message(BlockKind::Stages);
+    let counts = stages.stages.iter().map(|one| (one.num_active_tasks, one.num_complete_tasks));
+    assert_eq!(counts.collect::<Vec<_>>(), [(1, 0), (-1, 2)]);
+}
