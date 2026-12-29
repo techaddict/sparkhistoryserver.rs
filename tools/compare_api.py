@@ -52,6 +52,10 @@ def differences(at, a, b):
                 continue
             if a.get("id") == "driver" and key == "totalDuration" and abs(a[key] - b[key]) < 1000:
                 continue  # the same for the driver of a running application
+            # Spark's server saves how many operations a session of Spark Connect has only every 100 ms by its own
+            # clock, and when it ends. So for one that never ended, the number depends on how fast it reads the log.
+            if key == "totalExecution" and a.get("finishTimestamp") == b.get("finishTimestamp") == 0 and a[key] <= b[key]:
+                continue
             if key not in b:
                 yield f"{at}.{key}", a[key], "(missing)"
             elif key not in a:

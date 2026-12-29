@@ -2,6 +2,7 @@
 Usage: compare_pages.py SPARK_URL OUR_URL [most pages of one kind, 400] [only this application, or - for what belongs to none] [only pages with this pattern] [--json FILE]
 With --json it also writes all differences into the file, for `match.py`.
 Needs: pip install selectolax"""
+import base64
 import collections
 import difflib
 import http.client
@@ -45,39 +46,115 @@ def get(server, path):
     return response.status, target, {name.lower(): value for name, value in response.headers.items()}, body
 
 
-def moments(text):
+DATE = re.compile(r"\b\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\b")
+MILLIS = re.compile(r"\b\d{13}\b")
+
+
+def moment(date, shift):
+    return time.mktime(time.strptime(date, "%Y/%m/%d %H:%M:%S")) - shift
+
+
+def shift_of(page):
+    """How many seconds the clock on this page is ahead of ours, as the server can be in another time zone. The end of a
+    page of an application has its start twice, also as a number."""
+    for at, token in enumerate(page):
+        if found := re.search(r'data-start-time="(\d+)"', token):
+            dates = DATE.findall("".join(page[max(at - 4, 0):at]))
+            return moment(dates[-1], 0) - int(found[1]) // 1000 if dates else 0
+    return 0
+
+
+def moments(text, shift):
     """Hides times that are now, because the two servers answer one after the other."""
     def number(match):
         return "NOW" if abs(int(match[0]) / 1000 - time.time()) < 3600 else match[0]
 
     def date(match):
-        moment = time.mktime(time.strptime(match[0], "%Y/%m/%d %H:%M:%S"))
-        return "NOW" if abs(moment - time.time()) < 3600 else match[0]
+        return "NOW" if abs(moment(match[0], shift) - time.time()) < 3600 else match[0]
 
-    text = re.sub(r"\b\d{13}\b", number, text)
-    return re.sub(r"\b\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\b", date, text)
+    return DATE.sub(date, MILLIS.sub(number, text))
 
 
 AGE = re.compile(r'(?<=sorttable_customkey=")\d+(?=")')
+SHORT = re.compile(r"(\d+(?:\.\d)?) (s|min|h)")
 
 
-def hide_ages(pages):
-    """Hides how long ago something was, which can change between the two answers."""
-    def seconds(text):
-        match = DURATION.fullmatch(text)
-        return match and sum(int(count or 0) * unit for count, unit in zip(match.groups(), SECONDS))
+def lasted(text):
+    """How many seconds a text says that something lasted, and how many that can be wrong by."""
+    if match := AGE.search(text):
+        return int(match[0]) / 1000, 0
+    if match := SHORT.fullmatch(text):
+        unit = {"s": 1, "min": 60, "h": 3600}[match[2]]
+        return float(match[1]) * unit, unit / 10 if "." in match[1] else unit
+    if match := DURATION.fullmatch(text):
+        length = sum(int(count or 0) * unit for count, unit in zip(match.groups(), SECONDS))
+        # Only the three largest units are there.
+        return length, 1 if length < 86400 else 60 if length < 7 * 86400 else 3600 if length < 365 * 86400 else 86400
+    return None
 
+
+def around(page, at):
+    """The row of a table that a token is in, or else what is near it."""
+    for start in range(at, max(at - 400, 0), -1):
+        if page[start].startswith(("</tr", "</table", "<table")):
+            break
+        if page[start].startswith("<tr"):
+            end = next((end for end in range(at, len(page)) if page[end] == "</tr>"), len(page))
+            return page[start:end]
+    return page[max(at - 12, 0):at + 12]
+
+
+def is_age(page, at, begin, shift):
+    """Whether this is how long something has lasted until now: it began then, says a time next to it. How long something
+    took that has ended does not reach until now."""
+    if not (found := lasted(page[at])):
+        return False
+    length, wrong = found
+    near = around(page, at)
+    starts = [moment(date, shift) for text in near for date in DATE.findall(text)] + [int(number) / 1000 for text in near for number in MILLIS.findall(text)]
+    # The times have no parts of a second.
+    return any(begin - start - wrong - 2 <= length <= time.time() - start + wrong + 2 for start in starts)
+
+
+def hide_ages(pages, begin, shifts):
+    """Hides how long something has lasted that still runs, which can change between the two answers."""
     if len(pages[0]) != len(pages[1]):
         return
     for at, texts in enumerate(zip(*pages)):
-        ages = [seconds(text) for text in texts] if texts[0] != texts[1] else [None]
-        # Only the three largest units are there, so a long one can differ by its last unit.
-        if None not in ages and abs(ages[0] - ages[1]) <= (60 if min(ages) < 7 * 86400 else 3600 if min(ages) < 365 * 86400 else 86400):
+        # The number that a table is sorted by is in a tag. The rest of that must be the same.
+        rest = [AGE.sub("", text) if text.startswith("<") else "" for text in texts]
+        if texts[0] != texts[1] and rest[0] == rest[1] and all(is_age(page, at, begin, shift) for page, shift in zip(pages, shifts)):
             pages[1][at] = texts[0]
-        # What still runs also has its age in milliseconds, to sort by.
-        keys = [AGE.search(text) for text in texts] if texts[0] != texts[1] else [None]
-        if None not in keys and min(int(key[0]) for key in keys) > 10**10 and abs(int(keys[0][0]) - int(keys[1][0])) < 60000:
-            pages[1][at] = AGE.sub(keys[0][0], texts[1])
+
+
+def never_ended(pages, at, our_at, path):
+    """Whether this is only the number of operations of a Spark Connect session that never ended, and Spark's is not
+    larger. The list of sessions has a cell for the end. The page of one doesn't tell, so this asks the REST API."""
+    numbers = [re.fullmatch(r"(.*Total run (?=\d+ Request)|)(\d+)( Request\(s\)|)", page[one]) for page, one in zip(pages, (at, our_at))]
+    if "/connect/" not in path or None in numbers or int(numbers[0][2]) > int(numbers[1][2]):
+        return False
+    if page_of := re.match(r"/history/([^?]+)/connect/session/\?", path):
+        query = urllib.parse.parse_qs(path.partition("?")[2])
+        status, _, _, body = get(spark, f"/api/v1/applications/{page_of[1]}/connect/sessions")
+        ends = [one["finishTimestamp"] for one in json.loads(body) if [one["sessionId"]] == query.get("id") and user(one) == query.get("userId", [""])[0].rstrip("=")] if status == 200 else []
+        return bool(numbers[0][1]) and bool(ends) and not any(ends)
+    return all(is_open_session(page, one) for page, one in zip(pages, (at, our_at)))
+
+
+def user(session):
+    return base64.urlsafe_b64encode(session["userId"].encode()).decode().rstrip("=")
+
+
+def is_open_session(page, at):
+    """Whether this is in the column "Total Execute", in a row without a "Finish Time"."""
+    row = next((start for start in range(at, 0, -1) if page[start].startswith("<tr")), 0)
+    table = next((start for start in range(row, 0, -1) if page[start].startswith("<table")), 0)
+    heads = [start for start in range(table, row) if page[start].startswith("<th ") or page[start] == "<th>"]
+    names = [" ".join(text for text in page[start:end] if not text.startswith("<")).strip(" ▾▴") for start, end in zip(heads, [*heads[1:], row])]
+    cells = [start for start in range(row, next((end for end in range(at, len(page)) if page[end] == "</tr>"), len(page))) if re.match("<td[ >]", page[start])]
+    if len(cells) != len(names) or not {"Finish Time", "Total Execute"} <= set(names):
+        return False
+    return cells[names.index("Total Execute")] == at - 1 and page[cells[names.index("Finish Time")] + 1] == "</td>"
 
 
 def script(text):
@@ -103,14 +180,14 @@ def tokens(body, nonce):
     def walk(node):
         while node:
             if node.tag == "-text":
-                text(moments(node.text_content or ""))
+                text(node.text_content or "")
             elif not node.tag.startswith("-") and node.tag != "_comment":
                 if "class" in node.attributes:
                     node.attrs["class"] = " ".join(sorted((node.attributes["class"] or "").split()))
                 values = {name: (value or "").replace(nonce, "NONCE") for name, value in node.attributes.items()}
-                out.append(f"<{node.tag}" + "".join(f' {k}="{moments(v)}"' for k, v in sorted(values.items())) + ">")
+                out.append(f"<{node.tag}" + "".join(f' {k}="{v}"' for k, v in sorted(values.items())) + ">")
                 if node.tag == "script":
-                    out.extend(script(moments(node.text() or "")).split("\n"))
+                    out.extend(script(node.text() or "").split("\n"))
                 elif node.attributes.get("id") == "spark-config-defaults":
                     out.extend(sorted(defaults(node.text()).split("\n")))
                 elif node.child:
@@ -160,6 +237,7 @@ def short(a, b):
 
 def compare(path):
     """The differences of one page, each with what differs and both values, and the links on it."""
+    begin = time.time()
     (code, target, headers, body), (our_code, our_target, our_headers, our_body) = (get(server, path) for server in (spark, ours))
     found = []
     if (code, target) != (our_code, our_target):
@@ -182,8 +260,10 @@ def compare(path):
         return found + ([] if body == our_body else [("text", body[part], our_body[part])]), set()
     pages = [tokens(*page) for page in ((body, nonces[0]), (our_body, nonces[1]))]
     pages = [without_trace(page) for page in pages]
-    hide_ages(pages)
-    found += parts(*pages)
+    if pages[0] != pages[1]:
+        shifts = [shift_of(page) for page in pages]
+        hide_ages(pages, begin, shifts)
+        found += parts(*([moments(text, shift) for text in page] for page, shift in zip(pages, shifts)), path)
     links = set()
     for node in LexborHTMLParser(body).css("a[href], form[action]"):
         link = urllib.parse.urljoin(path, node.attributes.get("href") or node.attributes.get("action") or "")
@@ -193,7 +273,7 @@ def compare(path):
     return found, links
 
 
-def parts(a, b):
+def parts(a, b, path):
     """The places where two pages differ, each with two lines before and after it."""
     at, our_at = 0, 0
     for _ in range(MOST_PARTS):
@@ -206,7 +286,9 @@ def parts(a, b):
         # A few tags are the same anywhere.
         after = next((block for block in blocks if block.size >= 6), None)
         end, our_end = (at + after.a, our_at + after.b) if after else (len(a), len(b))
-        yield "content", *("\n".join(page[max(start - 2, 0):stop + 2]) for page, start, stop in ((a, at, end), (b, our_at, our_end)))
+        one = end - at == our_end - our_at == 1
+        what = "content of a session that never ended" if one and never_ended((a, b), at, our_at, path) else "content"
+        yield what, *("\n".join(page[max(start - 2, 0):stop + 2]) for page, start, stop in ((a, at, end), (b, our_at, our_end)))
         at, our_at = end, our_end
     if a[at:] != b[our_at:]:
         yield "content after too many differences", *("\n".join(page[start:]) for page, start in ((a, at), (b, our_at)))

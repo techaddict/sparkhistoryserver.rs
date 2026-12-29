@@ -3,7 +3,11 @@ It only reads the logs. It exits with 1 when something differs that isn't on the
 
 Usage:
   match.py --spark SPARK_HOME --shs target/release/shs [options] FOLDER_OF_LOGS   starts both servers
-  match.py --urls SPARK_URL OUR_URL [options]                                     uses running ones
+  match.py --urls SPARK_URL OUR_URL [options] [FOLDER_OF_LOGS]                     uses running ones
+
+A log that neither server lists also counts as a difference, unless --only is given. When one is fine, such as an empty
+file, say so in a list of your own for --reviewed:
+  [{"parts": ["logs"], "path": "/name-of-the-log$", "spark": "", "ours": "", "reason": "This job was stopped at once."}]
 
 Needs Python with selectolax, and Node with Playwright and Chromium for the part "browser"."""
 import argparse
@@ -18,7 +22,6 @@ import pathlib
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -29,8 +32,16 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+# With -I, Python doesn't look in this folder itself.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import servers as history
+
 TOOLS = pathlib.Path(__file__).resolve().parent
 PARTS = {"api": "requests", "pages": "pages", "browser": "pages in a browser"}
+# The report also has the event logs that nothing was compared for.
+PLACES_OF = PARTS | {"logs": "the folder of event logs"}
+NOT_LISTED = "Neither server lists it, so nothing was compared"
+NOTHING_SAID = "(It says nothing about this log. Another one can have the same application and attempt.)"
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # How many addresses the report lists for one kind of difference, and how much of a picture it takes in.
 PLACES, PICTURE = 200, 3_000_000
@@ -64,12 +75,6 @@ def options():
     return given
 
 
-def free_port():
-    with socket.socket() as one:
-        one.bind(("127.0.0.1", 0))
-        return one.getsockname()[1]
-
-
 def launch(command, **more):
     """Starts a program in a session of its own, so that all its processes can be stopped at once.
     Not for the main thread: a signal could come between the start and `running`."""
@@ -82,49 +87,105 @@ def launch(command, **more):
 
 def start(given, work):
     """Starts both servers with the same settings. Neither may delete or change anything of the user."""
-    ports = [free_port(), free_port()]
-    own = pathlib.Path(given.properties_file).read_text() if given.properties_file else ""
+    ports = [history.free_port(), history.free_port()]
     (work / "slog").mkdir()
-    servers = []
+    started = []
     for name, port in zip(("spark", "ours"), ports):
         settings = {
             "spark.history.fs.logDirectory": given.logs,
             "spark.history.ui.port": port,
-            "spark.history.fs.cleaner.enabled": "false",
-            "spark.history.fs.driverlog.cleaner.enabled": "false",
-            # With fewer, Spark's server replaces the oldest files of a rolling log by a shorter one.
-            "spark.history.fs.eventLog.rolling.maxFilesToRetain": 2**31 - 1,
-            "spark.fasthistory.deleteEventLogsAfter": "never",
             "spark.fasthistory.store": work / "store",
-            # Spark's server doesn't know these jobs.
-            "spark.fasthistory.dir": "",
         }
-        if "spark.history.store.path" in own:
+        if history.mentions("spark.history.store.path", given.properties_file, given.spark):
             settings["spark.history.store.path"] = work / "spark-store"
             (work / "spark-store").mkdir(exist_ok=True)
-        conf = work / f"{name}.conf"
-        # The last one of a name counts. The empty line ends a value that goes on in the next line.
-        conf.write_text(own + "\n\n" + "".join(f"{key}={value}\n" for key, value in settings.items()))
-        # For Spark a system property counts more than the file, and `conf/java-opts` can have some.
-        properties = [f"-D{key}={value}" for key, value in settings.items()]
-        run = [f"{given.spark}/bin/spark-class", f"-Xmx{given.memory}", *properties, "org.apache.spark.deploy.history.HistoryServer", "--properties-file", conf]
-        run = run if name == "spark" else [given.shs, "--properties-file", conf, "serve"]
+        program = {"spark": given.spark, "memory": given.memory} if name == "spark" else {"shs": given.shs}
+        run = history.command(work / f"{name}.conf", given.properties_file, settings, **program)
         env = os.environ | {"SPARK_LOG_DIR": str(work / "slog"), "SPARK_LOCAL_IP": "127.0.0.1", "SPARK_HOME": given.spark}
         with open(work / f"{name}.log", "w") as log:
-            servers.append(launch(run, stdout=log, stderr=log, env=env))
-    return servers, [f"http://127.0.0.1:{port}" for port in ports]
+            started.append(launch(run, stdout=log, stderr=log, env=env))
+    return started, [f"http://127.0.0.1:{port}" for port in ports]
+
+
+def folders(given):
+    """The folders of logs, each with its path on this machine if it is there."""
+    # Hadoop can be told that a path without a scheme is somewhere else.
+    elsewhere = os.environ.get("HADOOP_CONF_DIR") or given.spark and history.mentions("fs.defaultFS", given.properties_file, given.spark)
+    for name in filter(None, map(str.strip, (given.logs or "").split(","))):
+        remote = not name.startswith("file:") and (elsewhere or re.match(r"[\w+.-]+:", name))
+        yield name, None if remote else on_disk(name)
+
+
+def on_disk(path):
+    return pathlib.Path(re.sub("^file:(//(?=/))?", "", path)).resolve()
+
+
+def logs_in(folder):
+    """The names of what a server takes for an event log."""
+    try:
+        with os.scandir(folder) as every:
+            return {one.name for one in every if not one.name.startswith(".") and (not one.is_dir() or one.name.startswith("eventlog_v2_"))}
+    except OSError as error:
+        sys.exit(f"The folder of logs can't be listed: {error}")
+
+
+def warnings(work):
+    """What each server has said about logs and folders, one text for each problem."""
+    said = [[], []]
+    # A second line of Spark's has the reason. The lines after it are where that happened.
+    lines = [line for line in (work / "spark.log").read_text(errors="replace").split("\n") if not line.startswith(("\t", "Caused by"))]
+    for line, more in zip(lines, [*lines[1:], ""]):
+        if found := re.match(r"\S+ \S+ (?:WARN|ERROR) (?:FsHistoryProvider|ReplayListenerBus|EventLog\w*|RollingEventLog\w*): (.*)", line):
+            said[0].append(found[1] if re.match(r"\S+ \S+ [A-Z]+ ", more) else f"{found[1]}\n{more}".strip())
+    for line in (work / "ours.log").read_text(errors="replace").splitlines():
+        # What lacks events is still compared.
+        if not re.search("^listening on | applications ready in | lacks ", line):
+            said[1].append(line)
+    return [list(dict.fromkeys(one)) for one in said]
+
+
+def not_compared(local, remote, known, work):
+    """The event logs that belong to no application, and what the servers say about them. `local` has the logs of each
+    folder on this machine when this began, and `known` the logs of all applications."""
+    said = warnings(work) if (work / "ours.log").exists() else [[], []]
+    # A log can be a link, whose target has another name.
+    listed = {on_disk(folder) / name for folder, _, name in (path.rpartition("/") for path in known) if not re.match(r"(?!file:)[\w+.-]+:", folder)}
+    # One that is gone now had another name before the application ended.
+    logs = [str(folder / name) for folder, names in local.items() for name in names & logs_in(folder) if folder / name not in listed]
+    if remote:
+        for folder in remote:
+            if found := [text for texts in said for text in texts if re.search(rf"^skipped {re.escape(folder)}/?: |^Log\w* directory specified .*: {re.escape(folder)}/?(, skipping.)?$", text)]:
+                sys.exit("A folder of logs can't be listed:\n" + "\n".join(found))
+        # Both servers write down which logs they look at, but ours only the names.
+        names = {path.split("/")[-1] for path in [*known, *logs]}
+        looked = re.findall(r"FsHistoryProvider: Parsing (.*) for listing data\.\.\.", (work / "spark.log").read_text(errors="replace"))
+        looked += [found[1] for text in said[1] if (found := re.match("skipped (.+?): ", text))]
+        for path in looked:
+            if (name := path.split("/")[-1]) not in names:
+                names.add(name)
+                logs.append(path)
+    used = set()
+    for path in sorted(logs):
+        about = [[text for text in texts if re.search(rf"(^|[\s/]){re.escape(path.split('/')[-1])}($|[\s:,/])", text)] for texts in said]
+        used.update(*about)
+        yield {"path": path, "what": NOT_LISTED, "spark": "\n".join(about[0]) or NOTHING_SAID, "ours": "\n".join(about[1]) or NOTHING_SAID, "logs": [path]}
+    # Spark often doesn't say which log it means. Those of a folder on this machine are all found without that.
+    for side, texts in enumerate(said if remote else []):
+        for text in texts:
+            if text not in used and not any(path.split("/")[-1] in text for path in known):
+                values = [text, "(It doesn't say this.)"]
+                yield {"path": ", ".join(remote), "what": "A server has a problem with the event logs", "spark": values[side], "ours": values[1 - side], "logs": ["unknown"]}
 
 
 def applications(url):
-    with urllib.request.urlopen(f"{url}/api/v1/applications?minDate=1960-01-01&minEndDate=1960-01-01", timeout=600) as answer:
+    with urllib.request.urlopen(url + history.ALL, timeout=600) as answer:
         return {app["id"]: app for app in json.load(answer)}
 
 
 def busy(url):
     """Whether the server has not looked at all logs yet."""
     with urllib.request.urlopen(url, timeout=600) as answer:
-        page = answer.read().decode(errors="replace")
-    return "currently being processed" in page or 'id="last-updated"' not in page
+        return history.busy(answer.read().decode(errors="replace"))
 
 
 def listed(urls, servers, work):
@@ -229,9 +290,11 @@ def reviewed_list(files):
 
 
 def reason(entries, part, one):
-    """Why a difference is fine, or nothing. Without what the pattern "differs" finds, both values must be the same."""
+    """Why a difference is fine, or nothing. Entries are for logs only if they say so. Without what the pattern "differs" finds, both values must be the same."""
     if one.get("failed") or one.get("cut"):
         return None
+    if one.get("fine"):
+        return one["fine"]
     for entry in entries:
         if "differs" in entry:
             rest = [re.sub(entry["differs"], "\0", one[name]) for name in ("spark", "ours")]
@@ -261,7 +324,23 @@ td.n,th.n{text-align:right;white-space:nowrap}.pair{display:grid;grid-template-c
 mark{background:#ffd54a}section{border-top:2px solid #ddd;margin-top:1.5rem}img{max-width:100%;border:1px solid #ddd}.pair>div{min-width:0}.table{overflow-x:auto}"""
 
 
-def report(given, urls, jobs, groups, entries, listed, seconds):
+def left_out(given, old, checked_logs):
+    """What was not compared because of the options. `old` is how many applications --newest has left out."""
+    if parts := [PARTS[part] for part in PARTS if part not in given.parts]:
+        yield "all " + " and ".join(parts)
+    if given.only:
+        yield f"all applications but {', '.join(given.only)}"
+    if old:
+        yield f"{old:,} applications that ended before the newest {given.newest:,}"
+    if "pages" in given.parts:
+        yield f"pages after the first {given.most} of one kind for each application"
+    if "browser" in given.parts:
+        yield f"jobs, stages and queries after the first {given.views} of each application in the browser"
+    if not checked_logs:
+        yield "whether each event log belongs to an application, as no folder was given"
+
+
+def report(given, urls, jobs, groups, entries, listed, missing, seconds):
     new = [group for group in groups.values() if not group["reason"]]
     old = [group for group in groups.values() if group["reason"]]
     text = html.escape
@@ -272,16 +351,18 @@ def report(given, urls, jobs, groups, entries, listed, seconds):
     def section(group):
         one, places = group["places"][0], group["places"]
         a, b = marked(one["spark"], one["ours"])
+        links = group["part"] != "logs"
         pictures = [pathlib.Path(name).read_bytes() for name in one.get("pictures", [])]
         if pictures and max(map(len, pictures)) < PICTURE:
             a, b = (f'<img alt="" src="data:image/png;base64,{base64.b64encode(data).decode()}">' for data in pictures)
         else:
             a, b = f"<pre>{a}</pre>", f"<pre>{b}</pre>"
-        rows = "".join(f"<tr><td>{text(place['path'])}<td>{link(0, place['path'])} {link(1, place['path'])}<td>{text(', '.join(place['logs']))}" for place in places[:PLACES])
+        rows = "".join(f"<tr><td>{text(place['path'])}<td>{link(0, place['path']) + ' ' + link(1, place['path']) if links else ''}<td>{text(', '.join(place['logs']))}" for place in places[:PLACES])
         more = f"<p>and {len(places) - PLACES} more" if len(places) > PLACES else ""
         why = f"<p>Reviewed: {text(group['reason'])}" if group["reason"] else ""
-        return f"""<section><h3>{text(one['what'])}, in {text(PARTS[group['part']])}: {len(places)} times</h3>{why}
-<p>First at {text(one['path'])} ({link(0, one['path'])}, {link(1, one['path'])}). Event log: {text(', '.join(one['logs']))}
+        where = f" ({link(0, one['path'])}, {link(1, one['path'])})" if links else ""
+        return f"""<section><h3>{text(one['what'])}, in {text(PLACES_OF[group['part']])}: {len(places)} times</h3>{why}
+<p>First at {text(one['path'])}{where}. Event log: {text(', '.join(one['logs']))}
 <div class="pair"><div><b>Spark</b>{a}</div><div><b>Ours</b>{b}</div></div>
 <details><summary>All places</summary><div class="table"><table>{rows}</table></div>{more}</details></section>"""
 
@@ -291,7 +372,8 @@ def report(given, urls, jobs, groups, entries, listed, seconds):
         counts = "".join(f'<td class="n">{job["checked"].get(part, 0):,}' for part in given.parts)
         rows += f'<tr><td>{text(job["name"])}<td>{text(", ".join(job["logs"]))}{counts}<td class="n {"bad" if job["new"] else "good"}">{job["new"]:,}<td class="n">{job["old"]:,}'
     many = sum(len(group["places"]) for group in new)
-    verdict = f'<p class="bad"><b>{many:,} differences of {len(new)} kinds are not on the reviewed list.</b>' if new else '<p class="good"><b>Everything matches, except for what is on the reviewed list.</b>'
+    verdict = f'<p class="bad"><b>{many:,} differences of {len(new)} kinds are not on the reviewed list.</b>' if new else '<p class="good"><b>Everything that was compared matches, except for what is on the reviewed list.</b>'
+    verdict += f"<p>Not compared: {text('; '.join(missing))}." if missing else ""
     unused = [entry["reason"] for entry in entries if not entry["found"]]
     checked = ", ".join(f"{sum(job['checked'].get(part, 0) for job in jobs):,} {PARTS[part]}" for part in given.parts)
     page = f"""<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Match with Spark's history server</title><style>{STYLE}</style>
@@ -307,6 +389,9 @@ def report(given, urls, jobs, groups, entries, listed, seconds):
 
 def main(given, work):
     begin, servers = time.time(), []
+    places = dict(folders(given))
+    remote = [name for name, path in places.items() if not path]
+    local = {path: logs_in(path) for path in places.values() if path}
     entries = reviewed_list([TOOLS / "reviewed.json", *given.reviewed])
     if given.urls:
         urls = [url.rstrip("/") for url in given.urls]
@@ -318,7 +403,7 @@ def main(given, work):
 
     def add(job, part, found):
         for one in found:
-            one["logs"] = job["logs"]
+            one.setdefault("logs", job["logs"])
             why = reason(entries, part, one)
             job["old" if why else "new"] += 1
             # A reviewed kind is one, whatever the values are. Short numbers can be a status.
@@ -326,25 +411,36 @@ def main(given, work):
             groups.setdefault(key, {"part": part, "reason": why, "places": []})["places"].append(one)
 
     names = [name for name in theirs if name in our]
+    # What only Spark's server lists has no log on ours.
+    every = theirs | our
+    with ThreadPoolExecutor(8) as pool:
+        logs = dict(zip(every, pool.map(lambda name: log_of(urls[name not in theirs or name in our], every[name]), every)))
     ended = {name: max(attempt["endTimeEpoch"] for attempt in theirs[name]["attempts"]) for name in names}
     names = sorted(names, key=lambda name: -ended[name])
     if given.only:
         if missing := set(given.only) - theirs.keys():
             sys.exit(f"Spark's server doesn't list {missing}")
         names = [name for name in names if name in given.only]
+    old = len(names) - len(names[:given.newest])
     names = names[:given.newest]
     server = {"name": "(the pages of the server)", "logs": ["none"], "checked": {}, "new": 0, "old": 0}
     for name in theirs.keys() ^ our.keys():
         side, app = (0, theirs[name]) if name in theirs else (1, our[name])
         values = [json.dumps(app), "not listed"]
         found = {"path": "/", "what": f"{name} is only listed by one server", "spark": values[side], "ours": values[1 - side]}
-        add(job := server | {"logs": log_of(urls[side], app)}, "api", [found])
+        add(job := server | {"logs": logs[name]}, "api", [found])
         server |= {"new": job["new"], "old": job["old"]}
+    # Without our own servers, only a folder on this machine tells which logs there are.
+    checked_logs = bool(places) and (bool(servers) or not remote)
+    unlisted = list(not_compared(local, remote if servers else [], [log for some in logs.values() for log in some], work))
+    if given.only:
+        unlisted = [one | {"fine": "Only the applications of --only were asked for."} for one in unlisted]
+    add(server, "logs", unlisted)
     if not names:
         add(server, "api", [failure("/", "There is no application to compare.")])
 
     def compare(name):
-        job = {"name": name, "logs": log_of(urls[1], our[name]), "checked": {}, "new": 0, "old": 0} if name else server
+        job = {"name": name, "logs": logs[name], "checked": {}, "new": 0, "old": 0} if name else server
         for part in given.parts:
             result = run(given, urls, part, name, work)
             with lock:
@@ -356,8 +452,12 @@ def main(given, work):
 
     with ThreadPoolExecutor(given.at_once) as pool:
         list(pool.map(compare, [None, *names]))
-    kinds = report(given, urls, jobs, groups, entries, len(theirs), time.time() - begin)
+    missing = list(left_out(given, old, checked_logs))
+    kinds = report(given, urls, jobs, groups, entries, len(theirs), missing, time.time() - begin)
+    if unlisted:
+        print(f"{len(unlisted)} event logs or problems with them were not compared:", *(one["path"] for one in unlisted[:20]), sep="\n  ")
     print(f"{len(names)} applications, {kinds} kinds of differences that are not on the reviewed list. See {given.report}")
+    print(f"Not compared: {'; '.join(missing)}")
     if given.keep and servers:
         for one in SIGNALS:
             signal.signal(one, lambda *_: None)

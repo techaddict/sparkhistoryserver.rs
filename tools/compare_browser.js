@@ -17,6 +17,9 @@ const APP_PAGES = ["jobs/", "stages/", "storage/", "environment/", "executors/",
 /** The tabs that only some applications have, with what the links to their other pages start with. */
 const TABS = { "StreamingQuery/": "StreamingQuery/statistics/?id=", "connect/": "connect/session/?", "sqlserver/": "sqlserver/session/?" };
 
+/** The IDs of the Spark Connect sessions that never ended. */
+const openSessions = new Set();
+
 async function json(path) {
   const response = await fetch(spark + "/api/v1" + path);
   if (response.status === 404) return []; // as for a job without this kind
@@ -49,6 +52,7 @@ async function pages() {
       for (const [tab, details] of Object.entries(TABS)) {
         const inTab = await links(`/history/${id}/${tab}`);
         if (!inTab) continue;
+        if (tab === "connect/") for (const one of await json(`/applications/${id}/connect/sessions`)) if (!one.finishTimestamp) openSessions.add(one.sessionId);
         paths.push(`/history/${id}/${tab}`, ...newest([...inTab].filter((link) => link.startsWith(`/history/${id}/${details}`))));
       }
     }
@@ -66,15 +70,23 @@ function repeatable() {
   Math.random = () => (last = (last * 48271) % 2147483647) / 2147483647;
 }
 
-/** The elements and texts of the page. Runs in the browser. */
+/** The elements and texts of the page, and for each text in a table what is around it. Runs in the browser. */
 function shown() {
   // Spark lists its default settings in any order. `compare_pages.py` compares them.
   const LEFT_OUT = "script, link, meta, #spark-config-defaults";
   const lines = [];
+  const places = [];
+  /** The heading of the column, and whether it's the row of a Spark Connect session that never ended, which has a cell for its end. */
+  const place = (cell) => {
+    const heads = [...(cell?.closest("table").tHead?.rows[0]?.cells ?? [])].map((head) => head.textContent.replace(/[▾▴]/g, "").trim());
+    if (!cell || heads.length !== cell.parentNode.cells.length) return;
+    const end = heads.indexOf("Finish Time");
+    return { column: heads[cell.cellIndex], open: end >= 0 && !cell.parentNode.cells[end].textContent.trim() };
+  };
   (function add(node, depth) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.data.replace(/\s+/g, " ").trim();
-      if (text) lines.push(" ".repeat(depth) + text);
+      if (text) places[lines.push(" ".repeat(depth) + text) - 1] = place(node.parentNode.closest("td"));
     } else if (node.nodeType === Node.ELEMENT_NODE && !node.matches(LEFT_OUT) && (node.offsetParent || !node.matches(".vis-timeline"))) {
       const names = [...node.attributes].map((one) => {
         const value = one.name === "class" ? [...node.classList].sort().join(" ") : one.value;
@@ -84,7 +96,17 @@ function shown() {
       node.childNodes.forEach((child) => add(child, depth + 1));
     }
   })(document.documentElement, 0);
-  return lines.join("\n");
+  return { text: lines.join("\n"), places };
+}
+
+/** Works out the widths of columns again. Those from while the page loads depend on what was there first. Not for tables
+ *  that say their widths, as each time would add elements. Runs in the browser. */
+function settle() {
+  const tables = window.jQuery?.fn.dataTable?.tables({ visible: true }) ?? [];
+  for (const table of tables) {
+    const one = window.jQuery(table).DataTable();
+    if (!one.settings()[0].aoColumns.some((column) => column.sWidthOrig)) one.columns.adjust();
+  }
 }
 
 /** What a page shows at first and after each step. */
@@ -104,13 +126,15 @@ async function visit(browser, origin, path) {
       await page.waitForTimeout(60);
       await page.waitForLoadState("networkidle");
       await page.waitForFunction(() => ![...document.querySelectorAll(".vis-timeline")].some((one) => one.offsetParent && one.style.visibility === "hidden"));
-      [before, now] = [now, await page.evaluate(shown)];
+      await page.evaluate(settle);
+      [before, now] = [now, (await page.evaluate(shown)).text];
     }
     // The server's clock is on the list of applications.
     await page.evaluate(() => document.getElementById("last-updated")?.replaceChildren("NOW"));
-    const lines = clean(await page.evaluate(shown), origin).split("\n");
+    const { text, places } = await page.evaluate(shown);
+    const lines = clean(text, origin).split("\n");
     const picture = withPicture ? await page.screenshot({ fullPage: true, animations: "disabled" }) : Buffer.alloc(0);
-    steps.push({ name, lines, picture });
+    steps.push({ name, lines, places, picture });
   };
   try {
     status = (await page.goto(origin + path)).status();
@@ -206,6 +230,14 @@ function short(a, b) {
   return { spark: a.slice(begin, begin + LONGEST), ours: b.slice(begin, begin + LONGEST), cut: true };
 }
 
+/** What a line of a page is, for the list of reviewed differences. The page of a session doesn't tell whether it ended. */
+function what(name, path, line, place) {
+  const session = path.includes("/connect/session/?") && new URLSearchParams(path.split("?")[1]).get("id");
+  const open = place ? place.open && place.column === "Total Execute" : openSessions.has(session) && /Total run \d+ Request/.test(line);
+  const column = place?.column ? `${name}, in the column "${place.column}"` : name;
+  return open && path.includes("/connect/") ? `${column}, of a session that never ended` : column;
+}
+
 /** What differs, each with both values. A difference that stays on the page in later steps is there once. */
 async function differences(canvas, path, theirs, our) {
   if (theirs.failed || our.failed) return [{ what: "could not be used", spark: String(theirs.failed), ours: String(our.failed) }];
@@ -219,7 +251,7 @@ async function differences(canvas, path, theirs, our) {
     const key = JSON.stringify([spark, ours, more]);
     if (!found.has(key)) found.set(key, { what, ...short(spark, ours), ...more });
   };
-  for (const [at, { name, lines, picture }] of theirs.steps.entries()) {
+  for (const [at, { name, lines, places, picture }] of theirs.steps.entries()) {
     const mine = our.steps[at];
     const other = lines.flatMap((line, at) => (line === mine.lines[at] ? [] : [at]));
     if (lines.length !== mine.lines.length) {
@@ -227,7 +259,7 @@ async function differences(canvas, path, theirs, our) {
       const part = (all) => all.slice(from).join("\n");
       add(name, part(lines), part(mine.lines));
     } else if (other.length) {
-      for (const at of other) add(name, lines[at], mine.lines[at]);
+      for (const at of other) add(what(name, path, lines[at], places[at]), lines[at], mine.lines[at]);
     } else if (!(await alike(canvas, [picture, mine.picture]))) {
       const file = `${folder}/${path.replace(/\W+/g, "_")}`;
       fs.writeFileSync(`${file}.spark.png`, picture);
