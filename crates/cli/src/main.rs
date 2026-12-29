@@ -174,6 +174,9 @@ fn serve_settings(given: &[&str], all: &Properties, storage: &Storage) -> Result
     if all.flag("spark.history.fs.cleaner.enabled", false)? {
         report("spark.history.fs.cleaner.enabled has no effect here: old jobs are kept");
     }
+    if all.flag("spark.history.ui.acls.enable", false)? {
+        report("spark.history.ui.acls.enable has no effect here: everyone can see all jobs");
+    }
     Ok(Serve {
         logs,
         store: storage.place(store)?,

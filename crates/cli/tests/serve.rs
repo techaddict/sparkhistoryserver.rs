@@ -87,6 +87,7 @@ fn the_settings_say_where_the_logs_are() {
         "spark.history.fs.logDirectory file:{tests}/rules/logs, {tests}/spark/logs\n\
          spark.history.fs.logDirectory.names Rules,Samples\n\
          spark.history.fs.cleaner.enabled true\n\
+         spark.history.ui.acls.enable true\n\
          spark.history.ui.port {port}\n"
     );
     std::fs::write(path("conf"), &settings).unwrap();
@@ -109,6 +110,7 @@ fn the_settings_say_where_the_logs_are() {
     assert_eq!(told[0], format!("listening on http://127.0.0.1:{port}"));
     assert!(told[1].starts_with("20 applications ready"), "{told:?}");
     assert!(errors.contains("cleaner.enabled has no effect"), "{errors}");
+    assert!(errors.contains("acls.enable has no effect"), "{errors}");
 }
 
 #[test]
