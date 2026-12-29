@@ -10,7 +10,6 @@ import os
 import pathlib
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# Python doesn't look in this folder itself.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
+import servers
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("logs", nargs="+", type=pathlib.Path)
@@ -31,15 +34,8 @@ given = parser.parse_args()
 missed = 0
 # A history file can take more than the log below this size, but never much.
 SMALL = 1_000_000
-# Whatever the properties file says, neither server may delete or change a log. With maxFilesToRetain, Spark's server
-# replaces the files of a rolling log by a smaller one.
-SAFE = {
-    "spark.history.fs.cleaner.enabled": "false",
-    "spark.history.fs.driverlog.cleaner.enabled": "false",
-    "spark.history.fs.eventLog.rolling.maxFilesToRetain": 2**31 - 1,
-    "spark.fasthistory.deleteEventLogsAfter": "never",
-    "spark.fasthistory.dir": "",
-}
+# How long a server may take to look at the log, and after that until it lists its application.
+LONGEST, AFTER = 3600, 30
 # The servers are on this machine, so no proxy.
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -66,12 +62,6 @@ def tell(what, value, target, met):
     print(f"  {what:<50}{value:>14}   {target:<34}{ {True: 'met', False: 'NOT MET', None: ''}[met]}", flush=True)
 
 
-def free_port():
-    with socket.socket() as one:
-        one.bind(("127.0.0.1", 0))
-        return one.getsockname()[1]
-
-
 def get(url):
     start = time.time()
     with opener.open(url, timeout=7200) as answer:
@@ -82,33 +72,51 @@ def get(url):
 class Server:
     """One of the two servers, from when it has the application in its list."""
 
-    def __init__(self, command, settings, work):
-        port = free_port()
-        own = pathlib.Path(given.properties_file).read_text() if given.properties_file else ""
-        settings = SAFE | {"spark.history.ui.port": port} | settings
-        conf = work / f"{port}.conf"
-        conf.write_text(own + "\n" + "".join(f"{name}={value}\n" for name, value in settings.items()))
+    def __init__(self, settings, work, **program):
+        port = servers.free_port()
+        settings = {"spark.history.ui.port": port} | settings
+        command = servers.command(work / f"{port}.conf", given.properties_file, settings, **program)
+        env = os.environ | {"SPARK_LOCAL_IP": "127.0.0.1"} | ({"SPARK_HOME": given.spark} if given.spark else {})
         self.log = work / f"{port}.log"
         self.start = time.time()
         with open(self.log, "w") as log:
-            env = os.environ | {"SPARK_LOCAL_IP": "127.0.0.1"}
-            self.process = subprocess.Popen([part or conf for part in command], stdout=log, stderr=log, env=env)
+            self.process = subprocess.Popen(command, stdout=log, stderr=log, env=env)
         self.url = f"http://127.0.0.1:{port}"
 
     def __enter__(self):
         try:
+            seen = asked = time.time()
             while not self.listed():
                 time.sleep(0.005)
+                if (now := time.time()) - self.start > LONGEST:
+                    raise self.failed(f"the server doesn't list the application after {LONGEST} s")
+                # The page would slow down what is measured, so this looks at it rarely.
+                if now - asked > 1:
+                    asked = now
+                    if self.looks():
+                        seen = now
+                    elif now - seen > AFTER:
+                        raise self.failed("the server has looked at the log and doesn't list an application")
         except BaseException:
             self.__exit__()
             raise
         return self
 
+    def failed(self, problem):
+        return Failed(f"{problem}:\n{self.log.read_text(errors='replace')[-2000:]}")
+
+    def looks(self):
+        """Whether it still looks at the log, or doesn't answer yet."""
+        try:
+            return servers.busy(get(self.url)[0].decode(errors="replace"))
+        except (urllib.error.URLError, ConnectionError):
+            return True
+
     def listed(self):
         if self.process.poll() is not None:
-            raise Failed("the server stopped:\n" + self.log.read_text(errors="replace")[-2000:])
+            raise self.failed("the server stopped")
         try:
-            apps = json.loads(get(f"{self.url}/api/v1/applications?minDate=1960-01-01&minEndDate=1960-01-01")[0])
+            apps = json.loads(get(self.url + servers.ALL)[0])
         except urllib.error.URLError as error:
             # Until the server listens. Anything else would never end, such as a redirect to HTTPS.
             if isinstance(error.reason, ConnectionError):
@@ -177,16 +185,15 @@ def measure(log, work):
 
     size, zstd = sum(file.stat().st_size for file in files(out)), zstd_size(log)
     shutil.rmtree(out)
-    ours = [given.shs, "--properties-file", None, "serve"]
     settings = {"spark.history.fs.logDirectory": logs.as_uri(), "spark.fasthistory.store": f"{given.store}/{log.name}" if given.store else store}
-    with Server(ours, settings, work) as server:
+    with Server(settings, work, shs=given.shs) as server:
         server.open()  # converts it
         stages = json.loads(get(f"{server.url}/api/v1/applications/{server.app}/stages?details=false")[0])
     opened = []
     for _ in range(given.runs):
         if not given.store:
             forget(store)
-        with Server(ours, settings, work) as server:
+        with Server(settings, work, shs=given.shs) as server:
             opened.append(server.opened())
     limit = 1 if given.store else 0.5
     tell("start and open the converted job, from " + ("storage" if given.store else "disk"), f"{max(opened) * 1000:.0f} ms", f"under {limit * 1000:.0f} ms", max(opened) < limit)
@@ -194,7 +201,7 @@ def measure(log, work):
         # A log can have more tasks than its stage was said to have.
         tasks, _, stage = max((max(stage["numTasks"], stage["numCompleteTasks"]), -at, stage) for at, stage in enumerate(stages))
         sorted_in = []
-        with Server(ours, settings, work) as server:
+        with Server(settings, work, shs=given.shs) as server:
             for run in range(given.runs):
                 for column in ("Duration", "Executor ID", "Shuffle Read Size / Records"):
                     query = {"numTasks": tasks, "columnNameToSort": column, "order[0][dir]": ("asc", "desc")[run % 2], "start": tasks // 2, "length": 20, "search[value]": ""}
@@ -205,9 +212,7 @@ def measure(log, work):
     tell("size of the history file", f"{size / 1000:,.0f} KB", f"at most {zstd / 1000:,.0f} KB, the zstd log" if zstd else "(no zstd log to compare)", size <= zstd if zstd and (size <= zstd or zstd >= SMALL) else None)
     if given.spark:
         (work / "spark").mkdir()
-        # The heap comes first, because conf/spark-env.sh can set SPARK_DAEMON_MEMORY.
-        run = [f"{given.spark}/bin/spark-class", f"-Xmx{given.memory}", "org.apache.spark.deploy.history.HistoryServer", "--properties-file", None]
-        with Server(run, settings | {"spark.history.store.path": work / "spark"}, work) as server:
+        with Server(settings | {"spark.history.store.path": work / "spark"}, work, spark=given.spark, memory=given.memory) as server:
             spark = server.open()
         tell("convert the log", f"{took:.1f} s", f"under {spark / 3:.1f} s, a third of Spark's", took < spark / 3)
     else:
