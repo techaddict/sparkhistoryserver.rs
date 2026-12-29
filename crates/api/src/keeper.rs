@@ -9,7 +9,7 @@ use crate::settings::Settings;
 use crate::written::Written;
 use anyhow::{Context, Error, Result};
 use shs_format::container::{FILE_NAME, remove_left_overs};
-use shs_format::place::{Entry, Place, is_away, is_not_found};
+use shs_format::place::{Entry, Place, is_away, is_lost, is_not_found, is_short};
 use shs_format::proto::App;
 use shs_replay::convert::{convert_counted, read_start};
 use shs_replay::limits::Limits;
@@ -450,7 +450,7 @@ impl Keeper {
                     self.known().logs.insert(name.clone(), log);
                     left.push(name);
                 }
-                Err(error) if is_away(&error) => {
+                Err(error) if is_for_now(&error) => {
                     looks.unopened.insert(name);
                     away.get_or_insert(error);
                 }
@@ -517,13 +517,13 @@ impl Keeper {
         if stored {
             match misses.count(|| open_converted(&self.store.join(&found.name))) {
                 Ok(app) => return Before::Stored(Box::new(app)),
-                Err(error) if is_away(&error) => return Before::Unopened(error),
+                Err(error) if is_for_now(&error) => return Before::Unopened(error),
                 // It is not there, or has to be made again.
                 Err(_) => {}
             }
         }
         match misses.count(|| caught(|| read_start(&found.log))) {
-            Err(error) if is_away(&error) => Before::Unread(error),
+            Err(error) if is_for_now(&error) => Before::Unread(error),
             start => Before::Start(start.unwrap_or_default().map(Box::new)),
         }
     }
@@ -785,7 +785,7 @@ impl Keeper {
         entry.again = can_pass(error);
         // Once can be because the storage was away for a moment, or because Spark renamed the log. Then
         // the next look finds out.
-        if is_away(error) || is_not_found(error) {
+        if is_for_now(error) || is_not_found(error) {
             entry.missed += 1;
             if !away && entry.missed > 1 && entry.told.is_none() {
                 let text = format!("{shown} can't be read, and is tried again: {error:#}");
@@ -827,7 +827,7 @@ impl Keeper {
             }
         };
         match open_converted(&dir) {
-            Err(error) if !is_away(&error) => Err(error.context(Unusable)),
+            Err(error) if !is_for_now(&error) => Err(error.context(Unusable)),
             app => Ok((app?, stats.stopped)),
         }
     }
@@ -926,7 +926,8 @@ impl Keeper {
                 let of = one.log.clone().filter(|log| fits(&app.info, log));
                 one.converted = Some(Converted::new(app, of, &self.settings));
             }
-            Err(error) if is_away(&error) => return false,
+            // It is there, and only can't be read now.
+            Err(error) if !is_lost(&error) => return false,
             Err(_) => {
                 let start = one.converted.take().map(|converted| converted.info);
                 one.start = start;
@@ -951,13 +952,19 @@ impl std::fmt::Display for Unusable {
     }
 }
 
+/// Whether the storage didn't answer, or the server had no more open files or memory. The next look
+/// finds out more.
+fn is_for_now(error: &Error) -> bool {
+    is_away(error) || is_short(error)
+}
+
 /// Whether the same log can be converted later: when the storage is back, someone made room for the
 /// history files, or allowed us to read the log.
 fn can_pass(error: &Error) -> bool {
     use std::io::ErrorKind::{PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull};
     let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
     let passes = [PermissionDenied, QuotaExceeded, ReadOnlyFilesystem, StorageFull];
-    is_away(error) || is_not_found(error) || causes.any(|cause| passes.contains(&cause.kind()))
+    is_for_now(error) || is_not_found(error) || causes.any(|cause| passes.contains(&cause.kind()))
 }
 
 /// Whether the history file was made from this state of the log.

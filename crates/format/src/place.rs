@@ -54,6 +54,19 @@ pub fn is_not_found(error: &anyhow::Error) -> bool {
     kind(error) == Some(ErrorKind::NotFound)
 }
 
+/// Whether the system had no more open files or memory for us. The same may go well later.
+pub fn is_short(error: &anyhow::Error) -> bool {
+    let codes = [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS, libc::EAGAIN];
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
+    causes.any(|cause| cause.raw_os_error().is_some_and(|code| codes.contains(&code)))
+}
+
+/// Whether a file is gone or damaged. Any other error says nothing about the file.
+pub fn is_lost(error: &anyhow::Error) -> bool {
+    use ErrorKind::{InvalidData, NotFound, UnexpectedEof};
+    kind(error).is_none_or(|kind| [InvalidData, NotFound, UnexpectedEof].contains(&kind))
+}
+
 /// An error can have others as its causes, as when a log is unpacked while it is read.
 fn kind(error: &anyhow::Error) -> Option<ErrorKind> {
     error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).map(|cause| cause.kind())

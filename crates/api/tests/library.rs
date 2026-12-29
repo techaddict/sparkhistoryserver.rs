@@ -1299,3 +1299,47 @@ fn a_history_file_with_other_blocks_is_opened_again() {
     assert!(server.keeper.renew(&used, "app", None));
     assert!(!server.keeper.renew(&server.keeper.library(), "app", None));
 }
+
+/// Such as when too many clients are connected. The history file is fine then.
+#[test]
+fn a_moment_without_open_files_loses_nothing() {
+    const TOO_MANY_OPEN_FILES: i32 = 24;
+    let too_many = |_: &str| Some(std::io::Error::from_raw_os_error(TOO_MANY_OPEN_FILES));
+    let (fake, base) = Fake::new();
+    let (logs, store) = (base.join("logs"), base.join("store"));
+    let real = fake.dir.path().join("logs");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let server = Server::new(&logs, &store, None);
+
+    // The log can be converted later, and stays in the list until then.
+    fake.fail(move |asked| (asked == "open /logs/app").then(|| too_many(asked)).flatten());
+    for _ in 0..3 {
+        assert!(server.refresh().find("app", None).is_some_and(|app| app.app.is_none()));
+    }
+    let problems = server.problems();
+    assert!(problems.len() == 1 && problems[0].contains("is tried again"), "{problems:?}");
+    fake.fail(|_| None);
+    let used = server.refresh_well();
+    assert!(used.attempt("app", None).is_some());
+
+    // The same for a page, with the log and without it.
+    for _ in 0..2 {
+        for kind in [None, Some(ErrorKind::PermissionDenied), Some(ErrorKind::Other)] {
+            fake.fail(move |asked| kind.map_or_else(|| too_many(asked), |kind| Some(kind.into())));
+            assert!(!server.keeper.renew(&used, "app", None));
+            let library = server.keeper.library();
+            assert!(library.attempt("app", None).is_some() && library.in_work() == 0, "{kind:?}");
+        }
+        fake.fail(|_| None);
+        let _ = fs::remove_file(real.join("app"));
+        server.refresh_well();
+    }
+
+    // Also when the server starts just then.
+    let server = Server::new(&logs, &store, None);
+    fake.fail(move |asked| (asked == "list /store/app").then(|| too_many(asked)).flatten());
+    assert!(server.refresh().is_empty());
+    fake.fail(|_| None);
+    assert!(server.refresh_well().attempt("app", None).is_some());
+}
