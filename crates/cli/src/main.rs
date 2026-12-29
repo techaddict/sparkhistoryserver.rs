@@ -18,7 +18,6 @@ use shs_storage::Storage;
 use shs_web::server::{Server, serve};
 use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,15 +27,32 @@ use tokio::sync::oneshot::Sender;
 
 /// How often the server looks for new logs, as Spark's.
 const INTERVAL: Duration = Duration::from_secs(10);
+/// Where Spark's server looks for event logs without a setting.
+const LOGS: &str = "file:/tmp/spark-events";
+/// Without the setting for the port, or for the address of the machine that Spark's scripts use too.
+const PORT: i32 = 18080;
+const HOST: &str = "127.0.0.1";
 /// How often the server checks whether it has converted all logs, to say so.
 const READY: Duration = Duration::from_millis(100);
 /// How many requests can wait for conversions at once, if there can be enough open files.
 const MOST_WAITS: usize = 1000;
 
+/// What `serve` needs besides the settings of the pages.
+struct Serve {
+    logs: Folders,
+    store: Place,
+    address: String,
+    written: Option<Place>,
+    interval: Duration,
+}
+
 const USAGE: &str = "usage:
   shs convert <event log> <output folder>
   shs bench <output folder>
   shs serve <folder of event logs> <folder for history files> [address, 127.0.0.1:18080]
+  shs --properties-file <file> serve [address]
+The last form takes the folders and the port from the settings spark.history.fs.logDirectory,
+spark.fasthistory.store and spark.history.ui.port, and the address of this machine from SPARK_LOCAL_IP.
 Put --properties-file <file> first to use the settings of Spark's history server for its limits and
 pages, such as spark.ui.retainedJobs, and to reach S3, such as spark.hadoop.fs.s3a.endpoint. Event
 logs and history files can be on a disk, on S3 (s3a://bucket/folder), or on HDFS. For HDFS, set
@@ -45,29 +61,21 @@ HADOOP_CONF_DIR.";
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut args: Vec<_> = args.iter().map(String::as_str).collect();
-    let (mut written, mut hadoop, mut interval) = (None, HashMap::new(), INTERVAL);
-    let (mut limits, mut settings) =
-        (Limits::default(), (ApiSettings::default(), WebSettings::default()));
+    let mut text = String::new();
     if let ["--properties-file", file, ..] = args[..] {
-        let text = std::fs::read(file).with_context(|| format!("read {file}"))?;
-        let text = String::from_utf8_lossy(&text);
-        limits = Limits::from_properties(&text)?;
-        settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
-        let all = Properties::parse(&text)?;
-        written = all.text("spark.fasthistory.dir").map(str::to_owned);
-        interval = all.time("spark.history.fs.update.interval", INTERVAL)?;
-        hadoop = all.under("spark.hadoop.");
+        let bytes = std::fs::read(file).with_context(|| format!("read {file}"))?;
+        text = String::from_utf8_lossy(&bytes).into_owned();
         args.drain(..2);
     }
-    let storage = Storage::new(hadoop);
-    let written = written.map(|dir| storage.place(&dir)).transpose()?;
+    let limits = Limits::from_properties(&text)?;
+    let settings = (ApiSettings::from_properties(&text)?, WebSettings::from_properties(&text)?);
+    let all = Properties::parse(&text)?;
+    let storage = Storage::new(all.under("spark.hadoop."));
     match args[..] {
         ["convert", log, out] => run_convert(&storage.place(log)?, Path::new(out), &limits),
         ["bench", dir] => run_bench(&storage.place(dir)?),
-        ["serve", logs, store, ref address @ ..] if address.len() < 2 => {
-            let address = address.first().unwrap_or(&"127.0.0.1:18080");
-            let (logs, store) = (storage.place(logs)?, storage.place(store)?);
-            run_serve(&logs, &store, address, &limits, settings, written, interval)
+        ["serve", ref given @ ..] if given.len() < 4 => {
+            run_serve(serve_settings(given, &all, &storage)?, &limits, settings)
         }
         _ => bail!("{USAGE}"),
     }
@@ -116,36 +124,80 @@ fn run_bench(dir: &Place) -> Result<()> {
     Ok(())
 }
 
+/// Takes what is not given from the settings.
+fn serve_settings(given: &[&str], all: &Properties, storage: &Storage) -> Result<Serve> {
+    // Without a value it is as if it wasn't there, for a file that includes another one.
+    let folder = |name| all.text(name).filter(|dir| !dir.is_empty());
+    let (logs, store, address) = match given {
+        [logs, store, address @ ..] => (Some(logs), Some(*store), address.first()),
+        address => (None, folder("spark.fasthistory.store"), address.first()),
+    };
+    let store =
+        store.context("spark.fasthistory.store, the folder for history files, is not set")?;
+    let logs = match logs {
+        Some(logs) => Folders::one(storage.place(logs)?)?,
+        None => {
+            let logs = all.text("spark.history.fs.logDirectory").unwrap_or(LOGS);
+            let logs = logs.split(',').map(str::trim).filter(|address| !address.is_empty());
+            let logs =
+                logs.map(|address| Ok((storage.place_in_spark(address)?, address.to_owned())));
+            let names = all.text("spark.history.fs.logDirectory.names");
+            Folders::new(logs.collect::<Result<_>>()?, names)?
+        }
+    };
+    let address = match address {
+        Some(address) => address.to_string(),
+        None => {
+            let host = std::env::var("SPARK_LOCAL_IP").ok().filter(|host| !host.is_empty());
+            let port = all.number("spark.history.ui.port", PORT)?;
+            let port = u16::try_from(port)
+                .ok()
+                .with_context(|| format!("spark.history.ui.port is {port}, which is no port"))?;
+            let host = host.unwrap_or_else(|| HOST.to_owned());
+            // Java takes an address of IPv6 with and without brackets.
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+        }
+    };
+    if all.flag("spark.history.fs.cleaner.enabled", false)? {
+        report("spark.history.fs.cleaner.enabled has no effect here: old jobs are kept");
+    }
+    Ok(Serve {
+        logs,
+        store: storage.place(store)?,
+        address,
+        written: folder("spark.fasthistory.dir").map(|dir| storage.place(dir)).transpose()?,
+        interval: all.time("spark.history.fs.update.interval", INTERVAL)?,
+    })
+}
+
 fn run_serve(
-    logs: &Place,
-    store: &Place,
-    address: &str,
+    Serve { logs, store, address, written, interval }: Serve,
     limits: &Limits,
     (api, mut web): (ApiSettings, WebSettings),
-    written: Option<Place>,
-    interval: Duration,
 ) -> Result<()> {
     // Spark also takes this from the environment, where YARN puts it.
     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
     if let Some(dir) = &written {
-        keep_apart(store, dir)?;
+        keep_apart(&store, dir)?;
     }
     // Spark's scripts set it.
     web.log_dir = std::env::var("SPARK_LOG_DIR").ok().filter(|dir| !dir.is_empty());
-    let keeper =
-        Keeper::new(Folders::one(logs.clone())?, store.clone(), written, limits, api, report)?;
+    // On S3 and HDFS most of the threads only wait.
+    let remote = store.local().is_none() || logs.iter().any(|logs| logs.place.local().is_none());
+    let keeper = Keeper::new(logs, store, written, limits, api, report)?;
     let keeper = Arc::new(keeper);
     // The other files are for everyone else, for the conversions and for the looks.
     let waits = Arc::new(Semaphore::new((open_files() / 4).clamp(1, MOST_WAITS)));
     let (settings, clock) = (Arc::new(web), Clock::system());
     let server = Server { keeper: keeper.clone(), settings, clock, waits };
     tokio::runtime::Runtime::new()?.block_on(async {
-        let listener = tokio::net::TcpListener::bind(address).await?;
+        let listener = tokio::net::TcpListener::bind(&address)
+            .await
+            .with_context(|| format!("listen on {address}"))?;
         say(&format!("listening on http://{}", listener.local_addr()?));
         let (failed, failure) = tokio::sync::oneshot::channel();
-        // One is only for logs that someone waits for, and starts more threads for them. On S3 and
-        // HDFS the others mostly wait.
-        let remote = logs.local().is_none() || store.local().is_none();
+        // One is only for logs that someone waits for, and starts more threads for them.
         for asked in [true].into_iter().chain(vec![false; if remote { 4 } else { 2 }]) {
             let keeper = keeper.clone();
             std::thread::spawn(move || keeper.convert_forever(asked));

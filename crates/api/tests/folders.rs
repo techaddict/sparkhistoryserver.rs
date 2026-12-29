@@ -129,6 +129,8 @@ fn names_of_folders_are_as_in_spark() {
     assert_eq!(text(Some("x")), "/a, /b");
     assert_eq!(text(Some(" x ,y")), "x (/a), y (/b)");
     assert!(Folders::new(given(), Some("x,x")).is_err());
+    let twice = given().into_iter().take(1).cycle().take(2).collect();
+    assert_eq!(Folders::new(twice, Some("x,y")).unwrap().text(), "y (/a), y (/a)");
     assert!(Folders::new(Vec::new(), None).is_err());
 }
 

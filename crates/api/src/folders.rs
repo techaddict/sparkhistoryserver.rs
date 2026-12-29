@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use shs_format::place::Place;
 use shs_replay::log::EventLog;
+use std::collections::HashMap;
 
 pub struct Folder {
     pub place: Place,
@@ -44,6 +45,12 @@ impl Folders {
                 "spark.history.fs.logDirectory.names has {name} twice"
             );
             all.push(Folder { place, address, name });
+        }
+        // Spark keeps the names by address, so the last one counts for a folder that is there twice.
+        let names: HashMap<_, _> =
+            all.iter().map(|folder| (folder.address.clone(), folder.name.clone())).collect();
+        for folder in &mut all {
+            folder.name.clone_from(&names[&folder.address]);
         }
         Ok(Self(all))
     }

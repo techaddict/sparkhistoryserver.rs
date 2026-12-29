@@ -31,6 +31,24 @@ fn reads_values_like_spark() {
     assert!(settings.number("c", 1).is_err());
 }
 
+/// As Spark's `ConfigReader`.
+#[test]
+fn a_value_can_have_other_values_in_it() {
+    let settings = "spark.dir s3a://${env:CARGO_PKG_NAME}/${spark.end}/${system:spark.end}\n\
+        spark.end ${spark.last}\nspark.last x\nother y\n\
+        spark.none ${spark.no} ${env:SHS_NONE} ${a b} ${other} ${} $${spark.last} ${\n\
+        spark.round a${spark.round}\n\
+        spark.hadoop.a ${spark.last}\n";
+    let settings = Properties::parse(settings).unwrap();
+    assert_eq!(settings.text("spark.dir"), Some("s3a://shs-replay/x/x"));
+    let none = "${spark.no} ${env:SHS_NONE} ${a b} ${other} ${} $x ${";
+    assert_eq!(settings.text("spark.none"), Some(none));
+    // Spark doesn't start with this one.
+    assert_eq!(settings.text("spark.round"), Some("aa${spark.round}"));
+    // Hadoop looks among its own settings.
+    assert_eq!(settings.under("spark.hadoop.")["a"], "${spark.last}");
+}
+
 #[test]
 fn a_time_can_have_a_unit() {
     let settings = "a 10s\nb 3\nc 250MS\nd 2min\ne 1h\nf 5 s\ng -1\nh 1w\ni 1d\nk +5s\nj 9000us\n";

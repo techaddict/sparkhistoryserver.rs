@@ -54,6 +54,22 @@ impl Storage {
         Self { settings, cache: Arc::new(cache::Cache::new(CACHE_BYTES)), opened: Mutex::default() }
     }
 
+    /// Like `place`, but a path alone is on the storage in `fs.defaultFS`, as in Spark's settings.
+    pub fn place_in_spark(&self, address: &str) -> Result<Place> {
+        if address.split('/').next().is_some_and(|start| start.contains(':')) {
+            return self.place(address);
+        }
+        let settings =
+            Settings::read(&self.settings).context("read the files of HADOOP_CONF_DIR")?;
+        let default = settings.get("fs.defaultFS")?.and_then(|url| url.split_once("://"));
+        let Some((scheme, rest)) = default.filter(|(scheme, _)| *scheme != "file") else {
+            return self.place(address);
+        };
+        ensure!(address.starts_with('/'), "{address} is neither a whole path nor an address");
+        let host = rest.split('/').next().unwrap_or_default();
+        self.place(&format!("{scheme}://{host}{address}"))
+    }
+
     /// Finds a file or folder by an address with `s3a:`, `hdfs:` or `file:`, or by a path on a disk.
     /// Doesn't check that it is there.
     pub fn place(&self, address: &str) -> Result<Place> {
@@ -159,6 +175,26 @@ mod tests {
         assert_eq!(place("/a:/b"), Place::from("/a:/b"));
         assert!(storage.place("ftp://host/a").is_err() && storage.place("s3a:///a").is_err());
         assert!(storage.place("s3a:/a").is_err());
+    }
+
+    /// Checked on a Spark server built from branch-4.4 at 972cdf7a.
+    #[test]
+    fn a_path_in_sparks_settings_is_on_the_default_storage() {
+        let place = |default: &str, address: &str| {
+            let settings = [("fs.defaultFS".to_owned(), default.to_owned())];
+            let place = Storage::new(settings.into()).place_in_spark(address);
+            place.map(|place| place.to_string()).map_err(|error| format!("{error:#}"))
+        };
+        let hdfs = "hdfs://127.0.0.1:1/any";
+        assert_eq!(place(hdfs, "/logs").unwrap(), "hdfs://127.0.0.1:1/logs");
+        assert_eq!(place(hdfs, "file:/logs").unwrap(), "/logs");
+        assert_eq!(place(hdfs, "hdfs://127.0.0.1:2/logs").unwrap(), "hdfs://127.0.0.1:2/logs");
+        assert!(place(hdfs, "logs").is_err());
+        for default in ["file:///", "file:/", ""] {
+            assert_eq!(place(default, "/logs").unwrap(), "/logs");
+        }
+        let error = place("s3a://KEY:SECRET@bucket", "/logs").unwrap_err();
+        assert!(!error.contains("KEY") && !error.contains("SECRET"), "{error}");
     }
 
     #[test]

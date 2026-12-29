@@ -7,7 +7,13 @@ pub struct Properties(BTreeMap<String, String>);
 
 impl Properties {
     pub fn parse(text: &str) -> Result<Self> {
-        read(text).map(Self)
+        let all = read(text)?;
+        let filled = all.iter().map(|(name, value)| {
+            // Hadoop has variables of its own, and Spark leaves them to it.
+            let own = !name.starts_with("spark.hadoop.");
+            (name.clone(), if own { fill(value, &all, &mut Vec::new()) } else { value.clone() })
+        });
+        Ok(Self(filled.collect()))
     }
 
     pub fn text(&self, name: &str) -> Option<&str> {
@@ -53,6 +59,40 @@ impl Properties {
         let number = number.with_context(|| format!("{name} is {value:?}"))?;
         Ok(Duration::from_micros(number.saturating_mul(micros)))
     }
+}
+
+/// Puts other settings and the environment in place of `${spark.name}` and `${env:NAME}`, as Spark's
+/// `ConfigReader`. What is not there stays, and so does a value that `within` already has.
+fn fill(value: &str, all: &BTreeMap<String, String>, within: &mut Vec<String>) -> String {
+    let (mut filled, mut rest) = (String::new(), value);
+    while let Some(start) = rest.find("${") {
+        filled.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let name = rest.find('}').map(|end| &rest[2..end]);
+        let name = name.filter(|name| !name.is_empty() && !name.contains(char::is_whitespace));
+        let Some(name) = name else {
+            filled.push_str("${");
+            rest = &rest[2..];
+            continue;
+        };
+        let found = match name.strip_prefix("env:") {
+            Some(name) => std::env::var(name).ok(),
+            // Spark also makes each setting a system property.
+            None => Some(name.strip_prefix("system:").unwrap_or(name))
+                .filter(|name| name.starts_with("spark."))
+                .and_then(|name| all.get(name).cloned()),
+        };
+        match found.filter(|_| !within.iter().any(|outer| outer == name)) {
+            Some(found) => {
+                within.push(name.to_owned());
+                filled.push_str(&fill(&found, all, within));
+                within.pop();
+            }
+            None => filled.push_str(&rest[..name.len() + 3]),
+        }
+        rest = &rest[name.len() + 3..];
+    }
+    filled + rest
 }
 
 /// After Java's `Properties.load`.
