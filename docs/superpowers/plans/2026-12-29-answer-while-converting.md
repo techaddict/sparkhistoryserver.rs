@@ -61,7 +61,7 @@ The code was tried out as a whole before this plan was split into tasks. We ran 
 
 Deleting event logs automatically is in the spec, off by default, but was in no plan until now. It deletes the only original, so it should come after the full match run, in plan 8.
 
-What we measured with the trial code, on one machine with 4 cores:
+What we measured with the trial code, on one machine with 4 cores. The numbers of the finished program are in the section "Results" at the end:
 
 | Test | Result |
 | --- | --- |
@@ -5338,3 +5338,89 @@ Expected: no differences in the REST API and the server log pages, and no new ki
 ```bash
 git add -A && git commit -m "docs: describe the conversion in the background"
 ```
+
+## Results
+
+Measured at the end of this plan, on one machine with 4 cores. S3 was MinIO, and HDFS had one name node and one data node. Where the code blocks above and the code in the repository differ, the repository counts. The section after this one says why it changed.
+
+With the final program:
+
+| Test | Result |
+| --- | --- |
+| All tests | 335 pass. One more needs S3 or HDFS, and was run by hand on both before the last fixes. |
+| 5,000 logs (548 MB), first start | answers after 0.04 s, all ready after 4.3 s, 80 MB of memory |
+| The home page and the list of jobs meanwhile | 1 ms, and 5 to 20 ms |
+| The same 5,000 jobs, started again | ready after 0.2 s, 59 MB of memory |
+| A log of 34 GB while the server runs | ready after 33 s, 112 MB of memory |
+| Pages of another job meanwhile | 1 to 5 ms |
+| 19 changes to the logs with both servers running | 17 are the same as Spark 4.4. The other two are the deleted log and the step after it, where Spark has forgotten the job and we have not. |
+| Server log page, 95 pages | the same as Spark 4.4 |
+| 29,337 REST requests | 3 differences, all of a kind listed in plan 5 |
+| Random changes to the logs while 4 clients read, with `kill -9` in between, 2 runs | 203,281 requests. 25 got an error 503, because the server had just started and had not looked at all logs yet. At the end each server showed the same as a new one. |
+
+Shortly before the last fixes, which don't touch the pages of applications or how a log is converted:
+
+| Test | Result |
+| --- | --- |
+| About 180,000 pages of all sample applications | only differences of the two kinds from the plans before |
+| 41,022 REST requests | 3 differences, the same as above |
+| History files from the server of plan 6 | all 26 are used as they are |
+| 1,000 logs on S3 | ready after 2.4 s, in 2.2 to 3.0 s with the trial code |
+| 24 logs on HDFS | ready after 3.5 s. New, growing and renamed logs are picked up. |
+| S3 or HDFS away for 30 s, also at the start, and S3 that answers only some requests | reported once, then it goes on. Nothing was converted twice. |
+| Two servers that share a folder for history files, 5,000 logs | both show all jobs |
+| Three large logs in work, and someone opens a small one | ready after 0.01 s, and 15.3 s with the plan's code |
+| 8 logs of 34 GB at once | 626 MB of memory, and the home page takes at most 27 ms |
+| 1,000 clients that wait for 1,000 jobs | all get their answer after 5.5 s at the latest |
+| Progress page and server log page in Chromium | no errors |
+
+What still differs or is missing, beyond the list before the tasks:
+
+- After `kill -9`, the temporary file of a conversion stays for 10 minutes, as another server could be writing it. With history files on S3 or HDFS, temporary files stay there and in the system's temporary folder until someone deletes them.
+- While the first look at a slow storage runs, jobs of the Spark plugin appear only at its end. Until then requests for them get an error 503.
+- A log with two starts of an application is listed under the first ID until it is converted, and then under the second.
+- When a job has a complete file of the plugin and an event log, the log is converted too, though the result isn't shown.
+- Amazon's S3, a high-availability HDFS and NFS are not tried yet.
+
+## What the reviews changed
+
+Eight reviews looked at the code. These are the changes against the code blocks above.
+
+Many logs and slow ones:
+
+- A log that someone opens gets a thread of its own when the others are busy, up to 8 conversions at once. The plan had one thread for all of them, so three large logs held up everyone.
+- The queue finds a log by its name. With 50,000 logs the plan's code was still busy after 95 s, and now all are ready after 48 s.
+- Results that many clients wait for are shown together, at most every 20 ms.
+- The first look shows what it knows already while it waits for the rest. Before, the list stayed empty for 40 s when S3 held up some requests.
+
+Storage that fails:
+
+- A storage that fails at the start, or for only some files, no longer makes the server convert logs again whose history files are fine.
+- A log is tried once at each look, not again and again while someone waits for it. After failures it rests longer each time.
+- Errors that can pass, such as a full disk, missing rights or too many open files, are tried again without a restart. Before, a moment without free files could drop a job from the list.
+- The start of a log is read from S3 without the cache. That is a quarter of the bytes, and the pieces of history files stay in memory.
+
+Several servers and crashes:
+
+- Two servers can share a folder for history files. With the plan's code each lost some jobs, because both wrote the same temporary file.
+- Left-over files are removed, but none that another server may still be writing.
+
+What people see:
+
+- At most 1,000 REST requests wait, or a quarter of the files that the server may have open. The others get an error 503. The server raises its limit of open files at the start.
+- A job whose log was renamed at its end shows its older state until it is converted again. It had an error 503.
+- The reason why a log can't be converted is kept for each attempt, and is in the answer of the REST API too.
+- A request for an unknown job gets an error 503 until the first look is done, not 404.
+
+The server log page:
+
+- Without `SPARK_LOG_DIR` it always shows the server's own messages. The plan looked into a folder `logs` first, which is often the one with the event logs.
+- One bad log can no longer push all other messages out, and a message has only one line.
+- An S3 address with a key in it is refused, as everyone who opens the page could read the key.
+- A page has at most 1 MB of the log, so that many clients don't fill the memory.
+- Only regular files are read, and all parts of a `.gz` file.
+
+What matters for plan 8:
+
+- `tools/compare_live.py`, `tools/compare_api.py` and `tools/compare_pages.py` cover the match run. The three REST differences and the two kinds on the pages belong on the reviewed list.
+- Deleting event logs needs a history file that was opened again and checked. The keeper already opens each new file before it shows the job.
