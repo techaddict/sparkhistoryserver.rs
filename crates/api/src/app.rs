@@ -45,7 +45,15 @@ pub struct Sections {
 
 impl OpenApp {
     pub fn open(dir: impl Into<Place>) -> Result<Self> {
-        let reader = Reader::open(dir)?;
+        Self::new(Reader::open(dir)?)
+    }
+
+    /// Reads all of the file when there is another one that can count in its place.
+    pub fn open_checked(dir: impl Into<Place>) -> Result<Self> {
+        Self::new(Reader::open_checked(dir)?)
+    }
+
+    fn new(reader: Reader) -> Result<Self> {
         let info = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
         // Only `dropped_tasks` and `dropped_graphs`, as the stages can take much memory.
         let stages: Stages = reader.fields(BlockKind::Stages, &[2, 4])?.unwrap_or_default();

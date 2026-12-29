@@ -1,10 +1,13 @@
 mod common;
 
 use common::Fake;
-use shs_format::container::{BlockKind, LEFT_OVER, Reader, Writer, pack, remove_left_overs};
-use shs_format::place::Place;
+use shs_format::container::{
+    BlockKind, LEFT_OVER, Reader, Writer, kept_name, pack, remove_left_overs,
+};
+use shs_format::place::{Place, is_denied};
 use shs_format::proto::{App, JobData, Jobs, RddGraph, SharedBlock, SqlDetail, StageId, Stages};
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 
 fn write_sample(dir: &std::path::Path) {
     let mut writer = Writer::create(dir).unwrap();
@@ -685,4 +688,68 @@ fn writers_that_start_and_fail_at_once_do_not_disturb_each_other() {
         }
     });
     assert!(!dir.exists());
+}
+
+/// Writes this whole file with one block of each kind.
+fn write_whole(dir: &std::path::Path, name: &str, tasks: &[u8]) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(temp.path()).unwrap();
+    writer.add(BlockKind::App, 0, 0, name.as_bytes()).unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, tasks).unwrap();
+    writer.finish().unwrap();
+    fs::copy(temp.path().join("app.shs"), dir.join(name)).unwrap();
+}
+
+/// Bytes 6 and on have the name, and the index is at the end.
+fn damage(path: &std::path::Path, at: impl Fn(usize) -> usize) {
+    let mut bytes = fs::read(path).unwrap();
+    let at = at(bytes.len());
+    bytes[at] ^= 1;
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn the_newest_kept_file_counts_unless_it_is_damaged() {
+    let (fake, base) = Fake::new();
+    let disk = tempfile::tempdir().unwrap();
+    for (dir, place) in [(disk.path(), Place::from(disk.path())), (fake.dir.path(), base)] {
+        let names = [kept_name(2, 1), kept_name(1, 9), "app.shs".into()];
+        names.iter().for_each(|name| write_whole(dir, name, b"tasks"));
+        let opened = |reader: anyhow::Result<Reader>| {
+            let reader = reader.unwrap();
+            let app = reader.read(BlockKind::App, 0, 0).unwrap().unwrap();
+            assert_eq!(reader.path(), place.join(String::from_utf8(app.clone()).unwrap()));
+            let instead_of = reader.instead_of.map(|(damaged, _)| damaged);
+            (String::from_utf8(app).unwrap(), instead_of)
+        };
+        let newest = Some(place.join(&names[0]));
+        assert_eq!(opened(Reader::open(&place)), (names[0].clone(), None));
+        // The tasks are only read when someone asks for them.
+        damage(&dir.join(&names[0]), |_| 6 + names[0].len());
+        assert_eq!(opened(Reader::open(&place)), (names[0].clone(), None));
+        assert_eq!(opened(Reader::open_checked(&place)), (names[1].clone(), newest.clone()));
+        damage(&dir.join(&names[0]), |_| 6);
+        assert_eq!(opened(Reader::open(&place)), (names[1].clone(), newest.clone()));
+        damage(&dir.join(&names[1]), |len| len - 13);
+        assert_eq!(opened(Reader::open(&place)), (names[2].clone(), newest.clone()));
+        damage(&dir.join("app.shs"), |len| len - 13);
+        let error = Reader::open(&place).err().unwrap().to_string();
+        assert!(error.contains(&names[0]) && error.contains("damaged"), "{error}");
+    }
+}
+
+/// Else a job would seem to be gone, or an older file of it would be shown.
+#[test]
+fn a_folder_that_cannot_be_listed_is_an_error_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = dir.path().join("job");
+    fs::create_dir(&job).unwrap();
+    write_whole(&job, &kept_name(1, 1), b"tasks");
+    fs::set_permissions(dir.path(), Permissions::from_mode(0o711)).unwrap();
+    fs::set_permissions(&job, Permissions::from_mode(0o311)).unwrap();
+    // Nobody else is asked for rights here but this thread, also when the test runs as root.
+    unsafe { libc::setfsuid(65534) };
+    let error = Reader::open(&job).err().unwrap();
+    unsafe { libc::setfsuid(libc::geteuid()) };
+    assert!(is_denied(&error), "{error:#}");
 }

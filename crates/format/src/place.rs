@@ -62,7 +62,15 @@ pub fn is_denied(error: &anyhow::Error) -> bool {
 
 /// Whether the system had no more open files or memory for us. The same may go well later.
 pub fn is_short(error: &anyhow::Error) -> bool {
-    let codes = [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS, libc::EAGAIN];
+    has_code(error, &[libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS, libc::EAGAIN])
+}
+
+/// Whether a disk could not read something, as one that is on the network when that has a problem.
+pub fn is_broken(error: &anyhow::Error) -> bool {
+    has_code(error, &[libc::EIO, libc::ESTALE])
+}
+
+fn has_code(error: &anyhow::Error, codes: &[i32]) -> bool {
     let mut causes = error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
     causes.any(|cause| cause.raw_os_error().is_some_and(|code| codes.contains(&code)))
 }

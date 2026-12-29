@@ -52,7 +52,7 @@ The server never deletes an event log, unless you add this:
 spark.fasthistory.deleteEventLogsAfter   7d
 ```
 
-Then a log goes this long after its last change, once it is converted. The time needs a unit, such as `7d` or `12h`, and `0s` means at once. Before it deletes a log, the server reads the history file again from the storage and checks all of it. Then it reads the log once more, and compares how many applications, jobs, stages and tasks both have. A copy of the checked file goes next to `app.shs` under a name of its own, `kept-<numbers>.shs`, and is read again. Only then the log goes, and `app.shs` too. No server ever replaces a kept file, so another one that is slow or was paused can't put an older state in its place, whatever the storage is. On HDFS the log goes a minute after the copy is made.
+Then a log goes this long after its last change, once it is converted. The time needs a unit, such as `7d` or `12h`, and `0s` means at once. Before it deletes a log, the server reads the history file again from the storage and checks all of it. Then it reads the log once more, and compares how many applications, jobs, stages and tasks both have. A copy of the checked file goes next to `app.shs` under a name of its own, `kept-<numbers>.shs`, and is read again. Only then the log goes, and `app.shs` too. Each server makes its own copy, and when it may not delete the log, it removes that copy again. No server ever replaces a kept file, so another one that is slow or was paused can't put an older state in its place, whatever the storage is. On HDFS the log goes a minute after the copy is made.
 
 A log stays when
 
@@ -61,9 +61,16 @@ A log stays when
 - an earlier version of this server made the history file. To convert the log again, delete its folder there and open the job.
 - one of the folders of event logs is missing or can't be listed, or another one has a log of the same name.
 - the history file has jobs, stages or tasks that the log lacks. Spark can compact a log after its end.
-- a log of the same name was deleted before, such as of another cluster, or of an earlier run with the same `spark.app.id`. The first job stays, and the new one is not shown. Don't turn this on if you set `spark.app.id` yourself and use it again.
+- there is a kept file of another log with that name, such as of another cluster, or of an earlier run with the same `spark.app.id`. The first job stays, and the new one is not shown. Don't turn this on if you set `spark.app.id` yourself and use it again.
+- the disk has no room for the copy. So a full disk for the history files doesn't get logs deleted, until you make room.
 
-When a deletion stops in the middle, the server deletes the rest of that log later. It leaves alone what it isn't sure about, and says so.
+A kept file can also be there while its log still is: when the server was killed between the two, when the log changed just then, or when the storage gave no clear answer whether the log was deleted. If that log changes after that, it is not converted again. The server says so, and names the file that you can move away.
+
+When a deletion stops in the middle, the server deletes the rest of that log later. It leaves alone what it isn't sure about, and says so. The empty folder of a rolling log can stay, or one with only a `.crc` file. Spark makes such a folder before it writes a log, so the server can't tell whether it is in use. You can delete it when no application with that ID runs.
+
+**Disk use.** While a log is deleted, the folder for history files needs room for one more copy of its history file. After that a job mostly has one file. But two servers that delete at the same time can each leave a kept file, and so can one that was killed. `app.shs` can stay next to them too, when a server was killed or another one wrote it late. The server doesn't remove these, because another server could count on just that file. To get the room back, stop all servers. Then, for a job whose log is gone, move all files but the kept one whose name sorts last to another place, start a server, and delete them only when all pages of the job work.
+
+When a history file is damaged and there is another whole one of the job, the server shows that one, and says so.
 
 When a log stays although its time has come, the server's log mostly says why, once. It doesn't for jobs that still run or were killed.
 

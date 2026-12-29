@@ -3,13 +3,14 @@
 //! `Upload.scala` of the plugin makes an `index.shs` from the first `HEADER_LEN` bytes of an `app.shs`
 //! and everything from its index on, and reads the length of the index for that. A change here must
 //! be made there too.
-use crate::place::{Entry, Place, is_away, is_not_found, open_file, open_file_with};
+use crate::place::{Entry, Place, is_away, is_lost, is_not_found, open_file, open_file_with};
 use crate::proto::{BlockRef, Index, SharedBlock};
 use crate::sizes::{Known, decode};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Error, Result, bail, ensure};
 use prost::Message;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -429,6 +430,8 @@ pub struct Reader {
     blocks: HashMap<(u32, u64, u64), BlockRef>,
     /// What to do about a damaged file. An error has it at its end.
     pub advice: &'static str,
+    /// The file that would count before this one, but is damaged.
+    pub instead_of: Option<(Place, Error)>,
 }
 
 /// None of the files stay open, because a server can have more readers than it may have open files.
@@ -452,32 +455,75 @@ struct Part {
 impl Reader {
     /// Opens the kept file or `app.shs`, or what was saved while the application ran.
     pub fn open(dir: impl Into<Place>) -> Result<Self> {
-        let place = dir.into();
-        let open_once = || match place.local() {
-            Some(dir) => Self::open_once(dir),
-            None => Self::open_remote(&place),
-        };
-        let first = match open_once() {
+        // Only this block, as a server reads it for each application anyway.
+        Self::open_with(dir.into(), &|file| file.read(BlockKind::App, 0, 0).map(drop))
+    }
+
+    /// The same, but when there are several whole files, this takes one without any damage.
+    pub fn open_checked(dir: impl Into<Place>) -> Result<Self> {
+        Self::open_with(dir.into(), &Self::check)
+    }
+
+    fn open_with(dir: Place, check: &dyn Fn(&Self) -> Result<()>) -> Result<Self> {
+        let first = match Self::open_once(&dir, check) {
             Err(error) if is_not_found(&error) => error,
             found => return found,
         };
         // If the application ended just now, there is an `app.shs` this time, and it stays.
-        match open_once() {
+        match Self::open_once(&dir, check) {
             Err(error) if is_not_found(&error) => Err(first),
             found => found,
         }
     }
 
-    fn open_once(dir: &Path) -> Result<Self> {
-        let names = std::fs::read_dir(dir).into_iter().flatten().flatten();
-        let kept = names.map(|file| file.file_name()).filter(|name| is_kept(name)).max();
-        match Self::open_file(dir.join(kept.as_deref().unwrap_or(OsStr::new(FILE_NAME)))) {
-            Err(error) if is_not_found(&error) => match Self::open_saved(dir) {
-                Err(other) if is_not_found(&other) => Err(error),
-                found => found,
-            },
-            found => found,
+    /// Any error but that nothing is there says nothing about the job. `check` is only for when there
+    /// is another file to take.
+    fn open_once(dir: &Place, check: &dyn Fn(&Self) -> Result<()>) -> Result<Self> {
+        let mut whole = dir.list()?;
+        whole.retain(is_whole);
+        whole.sort_by(newest_first);
+        let mut damaged = None;
+        for entry in &whole {
+            let path = dir.join(&entry.name);
+            let opened = Self::open_entry(dir, entry);
+            let opened = opened.and_then(|file| match whole.len() {
+                1 => Ok(file),
+                _ => check(&file).map(|()| file),
+            });
+            match opened {
+                Ok(file) => return Ok(Self { instead_of: damaged, ..file }),
+                Err(error) if is_lost(&error) && !is_not_found(&error) => {
+                    damaged.get_or_insert((path, error));
+                }
+                Err(error) => return Err(error),
+            }
         }
+        match damaged {
+            Some((_, error)) => Err(error),
+            None => match dir.local() {
+                Some(dir) => Self::open_saved(dir),
+                None => Self::open_remote(dir),
+            },
+        }
+    }
+
+    /// Opens this whole file, and no other one of its folder.
+    pub fn open_one(path: &Place) -> Result<Self> {
+        let dir = path.parent().context("not a file")?;
+        let entry = dir.list()?.into_iter().find(|entry| dir.join(&entry.name) == *path);
+        let entry = entry.ok_or_else(|| std::io::Error::from(ErrorKind::NotFound));
+        Self::open_entry(&dir, &entry.with_context(|| format!("open {path}"))?)
+    }
+
+    fn open_entry(dir: &Place, entry: &Entry) -> Result<Self> {
+        let path = dir.join(&entry.name);
+        if let Some(path) = path.local() {
+            return Self::open_file(path.to_owned());
+        }
+        let blocks = read_index(&path, &[entry.size], |at, len| path.read(entry, at, len))?;
+        let parts = RwLock::new(vec![Part { start: 0, entry: entry.clone() }]);
+        let files = Files::Remote { dir: dir.clone(), parts, index: Vec::new() };
+        Ok(Self { files, blocks, advice: "", instead_of: None })
     }
 
     /// Opens a whole file on a disk, whatever its name is.
@@ -485,7 +531,7 @@ impl Reader {
         let file = open_file(&path).with_context(|| format!("open {}", path.display()))?;
         let sizes = [file.metadata()?.len()];
         let blocks = read_index(&path.display(), &sizes, |at, len| read(&file, at, len))?;
-        Ok(Self { files: Files::Done(path), blocks, advice: "" })
+        Ok(Self { files: Files::Done(path), blocks, advice: "", instead_of: None })
     }
 
     fn open_saved(dir: &Path) -> Result<Self> {
@@ -497,28 +543,26 @@ impl Reader {
         let sizes = [part.metadata()?.len(), index.metadata()?.len()];
         let blocks = read_index(&path.display(), &sizes, |at, len| read(&index, at, len))?;
         let index = read(&index, 0, end_in_index(&blocks))?;
-        Ok(Self { files: Files::Saved(dir.to_owned(), index), blocks, advice: "" })
+        Ok(Self {
+            files: Files::Saved(dir.to_owned(), index),
+            blocks,
+            advice: "",
+            instead_of: None,
+        })
     }
 
+    /// The same on other storage.
     fn open_remote(dir: &Place) -> Result<Self> {
-        let mut parts = parts(dir)?;
-        let (blocks, mut index);
-        if let Some(done) = done(&parts) {
-            let path = dir.join(&done.name);
-            index = Vec::new();
-            blocks = read_index(&path, &[done.size], |at, len| path.read(done, at, len))?;
-        } else {
-            let path = dir.join(INDEX_NAME);
-            index = read_whole(&path)?;
-            // After the index, as the blocks that an index needs are there before it.
-            parts = self::parts(dir)?;
-            let sizes = [end(&parts), index.len() as u64];
-            blocks = read_index(&path, &sizes, |at, len| Ok(index[at as usize..][..len].to_vec()))?;
-            index.truncate(end_in_index(&blocks));
-            index.shrink_to_fit();
-        }
+        let path = dir.join(INDEX_NAME);
+        let mut index = read_whole(&path)?;
+        // After the index, as the blocks that an index needs are there before it.
+        let parts = parts(dir)?;
+        let sizes = [end(&parts), index.len() as u64];
+        let blocks = read_index(&path, &sizes, |at, len| Ok(index[at as usize..][..len].to_vec()))?;
+        index.truncate(end_in_index(&blocks));
+        index.shrink_to_fit();
         let files = Files::Remote { dir: dir.clone(), parts: RwLock::new(parts), index };
-        Ok(Self { files, blocks, advice: "" })
+        Ok(Self { files, blocks, advice: "", instead_of: None })
     }
 
     /// Whether both are of the same file, or of two with the same blocks.
@@ -705,8 +749,9 @@ fn read_part(dir: &Path, block: &BlockRef) -> Result<Vec<u8>> {
 /// The kept file, or those that have what the writer has in `app.shs.tmp` or `app.shs`, in their order.
 fn parts(dir: &Place) -> Result<Vec<Part>> {
     let found = dir.list()?;
-    let kept = found.iter().filter(|entry| is_kept(&entry.name)).max_by_key(|entry| &entry.name);
-    if let Some(entry) = kept.or_else(|| found.iter().find(|entry| entry.name == FILE_NAME)) {
+    if let Some(entry) =
+        found.iter().filter(|entry| is_whole(entry)).min_by(|a, b| newest_first(a, b))
+    {
         return Ok(vec![Part { start: 0, entry: entry.clone() }]);
     }
     let start = |name: &OsStr| {
@@ -720,8 +765,16 @@ fn parts(dir: &Place) -> Result<Vec<Part>> {
 
 /// The kept file or `app.shs`, if there is one.
 fn done(parts: &[Part]) -> Option<&Entry> {
-    let is_whole = |entry: &&Entry| entry.name == FILE_NAME || is_kept(&entry.name);
-    parts.first().map(|part| &part.entry).filter(is_whole)
+    parts.first().map(|part| &part.entry).filter(|entry| is_whole(entry))
+}
+
+pub fn is_whole(entry: &Entry) -> bool {
+    entry.name == FILE_NAME || is_kept(&entry.name)
+}
+
+/// The order in which whole files count: kept ones of the latest state first, and `app.shs` last.
+fn newest_first(a: &Entry, b: &Entry) -> Ordering {
+    (is_kept(&b.name), &b.name).cmp(&(is_kept(&a.name), &a.name))
 }
 
 /// Up to where there is no gap between the parts.

@@ -243,6 +243,12 @@ impl Site {
         self.start_with(self.base.join("store"), &Limits::default())
     }
 
+    fn start_and_refresh(&self) -> Keeper {
+        let keeper = self.start();
+        refresh(&keeper);
+        keeper
+    }
+
     fn start_with(&self, store: Place, limits: &Limits) -> Keeper {
         let given = |name: &str| (self.base.join(name), name.to_owned());
         let folders = Folders::new(vec![given("one"), given("two")], None).unwrap();
@@ -587,6 +593,8 @@ fn another_log_with_the_name_of_a_deleted_one_replaces_nothing_and_stays() {
                 matches!(&told[..], [one] if one.contains("all that is left of a deleted log")),
                 "{told:?}"
             );
+            let kept = store.join("app").join(&*files(&site.path("store/app"))[0]);
+            assert!(told[0].contains(&format!("Move {kept} to another place")), "{told:?}");
         }
     }
 }
@@ -754,4 +762,181 @@ fn of_two_logs_with_the_same_name_there_one_stays() {
         keeper.delete_logs(DAY);
     }
     assert_eq!(fs::read_dir(&logs).unwrap().count(), 1);
+}
+
+/// The names, in their order.
+fn files(dir: &Path) -> Vec<String> {
+    let names = fs::read_dir(dir).unwrap().map(|file| file.unwrap().file_name());
+    let mut names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// Such as a log of another user in a folder where only they can delete it.
+#[test]
+fn a_log_that_nobody_may_delete_can_still_change() {
+    for on_disk in [false, true] {
+        let site = Site::new();
+        let store =
+            if on_disk { Place::from(&site.path("store")) } else { site.base.join("store") };
+        let keeper = site.start_with(store, &Limits::default());
+        refresh(&keeper);
+        site.fail("remove /one/app", ErrorKind::PermissionDenied);
+        keeper.delete_logs(DAY);
+        assert!(site.has_log() && has_job(&keeper));
+        assert_eq!(files(&site.path("store/app")), ["app.shs"]);
+        write(&site.path("one/app"), &log_of(900, 3));
+        site.told();
+        refresh(&keeper);
+        assert_eq!(jobs(&keeper), 3);
+        assert_eq!(site.told(), [""; 0]);
+        site.fail("", ErrorKind::Other);
+        keeper.delete_logs(Duration::ZERO);
+        refresh(&keeper);
+        assert!(!site.has_log() && jobs(&keeper) == 3);
+        assert_eq!(files(&site.path("store/app")).len(), 1);
+    }
+}
+
+#[test]
+fn the_copy_stays_when_the_log_may_still_go_or_app_shs_is_not_sure() {
+    let less = |site: &Site| {
+        write(&site.path("one/app"), &log_of(1, 0));
+        let log = fs::File::options().append(true).open(site.path("one/app")).unwrap();
+        log.set_modified(SystemTime::now() - DAY).unwrap();
+    };
+    type Change = fn(&Path);
+    let cases: [(&str, ErrorKind, Change); 6] = [
+        ("no answer", ErrorKind::TimedOut, |_| {}),
+        ("some error", ErrorKind::Other, |_| {}),
+        ("gone", ErrorKind::PermissionDenied, |app| fs::remove_file(app).unwrap()),
+        ("damaged", ErrorKind::PermissionDenied, |app| {
+            let mut bytes = fs::read(app).unwrap();
+            bytes[8] ^= 1;
+            fs::write(app, bytes).unwrap();
+        }),
+        ("replaced", ErrorKind::PermissionDenied, |app| {
+            fs::copy(app.ancestors().nth(3).unwrap().join("other/app/app.shs"), app).unwrap();
+        }),
+        ("another log", ErrorKind::PermissionDenied, |_| {}),
+    ];
+    for (name, kind, change) in cases {
+        let site = Site::new();
+        less(&site);
+        refresh(&site.start_with((&site.path("other")).into(), &Limits::default()));
+        write(&site.path("one/app"), &log());
+        let keeper = site.start_with((&site.path("store")).into(), &Limits::default());
+        refresh(&keeper);
+        site.fail("remove /one/app", kind);
+        let log = site.path("one/app");
+        site.fake.before(move |dir, asked| {
+            let is_it = asked == "remove /one/app";
+            if is_it {
+                change(&dir.join("store/app/app.shs"));
+                if name == "another log" {
+                    write(&log, "other");
+                }
+            }
+            is_it
+        });
+        keeper.delete_logs(DAY);
+        assert!(site.has_log() && has_job(&keeper), "{name}");
+        let kept = files(&site.path("store/app"));
+        assert_eq!(kept.iter().filter(|name| name.starts_with("kept-")).count(), 1, "{name}");
+        // So the job stays when the log goes after all, whatever comes then.
+        less(&site);
+        refresh(&keeper);
+        assert_eq!(jobs(&keeper), 1, "{name}");
+    }
+}
+
+/// The other one takes it back when it can't delete the log.
+#[test]
+fn a_server_does_not_count_on_the_copy_of_another_one() {
+    let site = Site::new();
+    let (first, second) = (site.start(), site.start());
+    refresh(&first);
+    refresh(&second);
+    site.fail("remove /one/app", ErrorKind::TimedOut);
+    first.delete_logs(DAY);
+    let copy = files(&site.path("store/app")).pop().unwrap();
+    assert!(copy.starts_with("kept-"));
+    site.fail("", ErrorKind::Other);
+    site.fake.before(move |dir, asked| {
+        let is_it = asked == "remove /one/app";
+        if is_it {
+            fs::remove_file(dir.join("store/app").join(&copy)).unwrap();
+        }
+        is_it
+    });
+    second.delete_logs(DAY);
+    assert!(!site.has_log());
+    assert_eq!(files(&site.path("store/app")).len(), 1);
+    assert_eq!(jobs(&site.start_and_refresh()), 1);
+}
+
+/// It can be damaged in a part that is only read for some pages.
+#[test]
+fn another_file_counts_when_the_kept_one_is_damaged() {
+    for on_disk in [false, true] {
+        let site = Site::new();
+        let store =
+            if on_disk { Place::from(&site.path("store")) } else { site.base.join("store") };
+        let start = || {
+            let keeper = site.start_with(store.clone(), &Limits::default());
+            refresh(&keeper);
+            keeper
+        };
+        let keeper = start();
+        let (app, spare) = (site.path("store/app/app.shs"), site.path("spare"));
+        fs::copy(&app, &spare).unwrap();
+        keeper.delete_logs(DAY);
+        fs::copy(&spare, &app).unwrap();
+        site.told();
+        let kept = files(&site.path("store/app")).pop().unwrap();
+        let path = site.path("store/app").join(&kept);
+        let whole = fs::read(&path).unwrap();
+        let file = Reader::open_file(path.clone()).unwrap();
+        let block = file.read(BlockKind::Jobs, 0, 0).unwrap().unwrap();
+        let at = whole.windows(block.len()).position(|part| part == block).unwrap();
+        for at in [at, whole.len() - 13] {
+            let mut bytes = whole.clone();
+            bytes[at] ^= 1;
+            fs::write(&path, bytes).unwrap();
+            let keeper = start();
+            let used = keeper.library();
+            let is_ok =
+                |library| shs_api::get(library, "/api/v1/applications/app/jobs", "").status == 200;
+            assert!(is_ok(&used) || keeper.renew(&used, "app", None));
+            assert!(is_ok(&keeper.library()));
+            let told = site.told();
+            let is_told =
+                |text: &str| text.contains("app.shs counts now, as ") && text.contains(&kept);
+            assert!(matches!(&told[..], [one] if is_told(one)), "{told:?}");
+        }
+        // It can still be all that is left of the first log.
+        write(&site.path("one/app"), &log_of(900, 3));
+        assert_eq!(jobs(&start()), 1);
+        assert!(site.told().iter().any(|text| text.contains(&format!("{kept} to another place"))));
+    }
+}
+
+/// A disk on the network can give this error for a moment.
+#[test]
+fn a_job_without_its_log_is_tried_again_after_an_error() {
+    let site = Site::new();
+    let keeper = site.start();
+    refresh(&keeper);
+    keeper.delete_logs(DAY);
+    for code in [5, 24] {
+        let is_it = |asked: &str| asked == "list /store/app";
+        let error = move || std::io::Error::from_raw_os_error(code);
+        site.fake.fail(move |asked| is_it(asked).then(error));
+        let keeper = site.start();
+        keeper.look().unwrap();
+        assert!(!has_job(&keeper));
+        site.fail("", ErrorKind::Other);
+        keeper.look().unwrap();
+        assert!(has_job(&keeper), "{code}");
+    }
 }

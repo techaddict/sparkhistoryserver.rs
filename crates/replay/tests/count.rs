@@ -4,7 +4,7 @@ use common::*;
 use shs_format::container::{BlockKind, FILE_NAME, Reader, Writer, pack};
 use shs_format::proto::App;
 use shs_replay::convert::convert;
-use shs_replay::count::{Counts, in_file, in_log};
+use shs_replay::count::{Counts, Has, in_file, in_log};
 use shs_replay::limits::Limits;
 use shs_replay::log::EventLog;
 use std::fs;
@@ -225,4 +225,21 @@ fn a_log_that_is_deleted_in_part_is_no_log() {
         let left = EventLog::find(&folder);
         assert_eq!(left.is_ok_and(|log| log.completed && log.files.len() == 2), is_log, "{stuck}");
     }
+}
+
+/// Such as when Spark's queue had no room for some events.
+#[test]
+fn a_file_with_the_same_stages_and_fewer_tasks_lacks_some() {
+    let has = |tasks: u32| {
+        let mut lines = vec![app_start(), job_start(0, &[0]), stage_start(0, "")];
+        lines.extend((0..tasks).flat_map(|task| [task_start(0, task), task_end(0, task)]));
+        lines.extend([stage_end(0), job_end(0), app_end()]);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app-1");
+        fs::write(&log, lines.join("\n")).unwrap();
+        convert(&EventLog::find(&log).unwrap(), dir.path(), &Limits::default()).unwrap();
+        Has::of(&Reader::open(dir.path()).unwrap()).unwrap()
+    };
+    let (few, more) = (has(2), has(3));
+    assert!(few.lacks_some_of(&more) && !more.lacks_some_of(&few) && !few.lacks_some_of(&few));
 }
