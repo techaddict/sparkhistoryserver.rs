@@ -1,4 +1,8 @@
 //! File layout: MAGIC, version, blocks, index, index length, index checksum, MAGIC.
+//!
+//! `Upload.scala` of the plugin makes an `index.shs` from the first `HEADER_LEN` bytes of an `app.shs`
+//! and everything from its index on, and reads the length of the index for that. A change here must
+//! be made there too.
 use crate::place::{Entry, Place, is_away, is_not_found, open_file};
 use crate::proto::{BlockRef, Index, SharedBlock};
 use crate::sizes::{Known, decode};

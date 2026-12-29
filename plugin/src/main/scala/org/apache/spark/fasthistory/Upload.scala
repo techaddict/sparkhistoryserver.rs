@@ -214,12 +214,15 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
     thread.setDaemon(true)
     thread.start()
     merger = Some(thread)
+    // Read before the interrupt, after which an upload can end without all of its bytes.
+    var done = false
     try {
       while (!work.isDone && !ended.await(PollMillis / 20, TimeUnit.MILLISECONDS)) {}
+      done = work.isDone
     } finally {
-      thread.interrupt() // helps when it still sends something
+      if (!done) thread.interrupt() // helps when it still sends something
     }
-    try work.isDone && { work.get(); true } catch {
+    try done && { work.get(); true } catch {
       case error: ExecutionException => throw error.getCause
     }
   }
@@ -300,7 +303,13 @@ private class Upload(val local: Path, target: HPath, hadoopConf: Configuration)
       case error: Throwable =>
         // Closing it would make a file of what is there, which only does no harm before a rename.
         if (output.hasCapability(StreamCapabilities.ABORTABLE_STREAM)) output.abort()
-        else if (renames) IOUtils.closeStream(output)
+        else if (renames) {
+          // Hadoop refuses this to a thread that is interrupted, as at the end.
+          val interrupted = Thread.interrupted()
+          IOUtils.closeStream(output)
+          delete(to.getName)
+          if (interrupted) Thread.currentThread().interrupt()
+        }
         throw error
     }
     output.close()

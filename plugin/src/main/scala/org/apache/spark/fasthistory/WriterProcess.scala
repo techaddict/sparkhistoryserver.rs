@@ -14,8 +14,12 @@ import org.apache.hadoop.fs.{Path => HPath}
 import org.apache.spark.SparkConf
 import org.apache.spark.internal.Logging
 
-/** Our program, which turns events into a history file. `target` is where that is in the end. */
-private class WriterProcess(process: Process, val target: String) extends Logging {
+/**
+ * Our program, which turns events into a history file. `target` is where that is in the end. When its
+ * folder is `temporary`, it only ends after the driver or when it is killed, so that it can delete the
+ * files of a driver that was killed itself.
+ */
+private class WriterProcess(process: Process, val target: String, temporary: Boolean) extends Logging {
   val input: OutputStream = process.getOutputStream
   @volatile private var closed = false
 
@@ -41,7 +45,7 @@ private class WriterProcess(process: Process, val target: String) extends Loggin
   /** Whether the program got all that it needs to end well. */
   def hasAll: Boolean = closed
 
-  /** Waits for the program, which ends after its input does. Returns whether it got it, and all went well. */
+  /** Waits until the program is done with its input. Returns whether it got it, and all went well. */
   def finish(dropped: Long): Boolean = {
     try {
       input.write(s"""{"Event":"SparkFastHistoryEnd","Dropped Events":$dropped}\n""".getBytes(UTF_8))
@@ -50,10 +54,17 @@ private class WriterProcess(process: Process, val target: String) extends Loggin
     } catch {
       case _: IOException => // it ended before, and its own message says why
     }
-    val status = process.waitFor()
+    val well = if (temporary) isComplete else process.waitFor() == 0
     // The driver can end right after this. Not longer, as another process can have the same output.
     messages.join(1000)
-    closed && status == 0
+    closed && well
+  }
+
+  /** What it says about this. A read could wait for other processes, which can have the same output. */
+  private def isComplete: Boolean = {
+    val output = process.getInputStream
+    while (output.available() == 0 && process.isAlive) Thread.sleep(10)
+    output.available() > 0 && output.read() == '1'
   }
 }
 
@@ -92,8 +103,8 @@ private object WriterProcess {
     try {
       val command = Seq(program.toString, folder.toString) ++ Option.when(temporary)("--temporary") ++ settings
       val builder = new ProcessBuilder(command.asJava)
-      builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
-      new WriterProcess(startWithRetries(builder), target)
+      if (!temporary) builder.redirectOutput(ProcessBuilder.Redirect.DISCARD)
+      new WriterProcess(startWithRetries(builder), target, temporary)
     } catch {
       case error: IOException if own.isEmpty =>
         throw new IOException(s"could not start $program. If programs can't run in this folder, set " +

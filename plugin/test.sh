@@ -4,12 +4,16 @@
 # For Spark from the package `pyspark`, set PYTHONPATH as usual.
 # To test other storage too, set STORAGE to a folder that exists there, and STORAGE_SETTINGS to what Spark
 # needs for it, such as "spark.hadoop.fs.s3a.endpoint=...". For S3, STORAGE_JARS is the paths of hadoop-aws
-# and the SDK of AWS that it needs, with a comma between them.
+# and the SDK of AWS that it needs, with a comma between them. It then also reads parts of a history file with
+# our server, which is SHS or the one from `cargo build --release`.
 set -euo pipefail
 jar=$(realpath "$1")${STORAGE_JARS:+,$STORAGE_JARS}
 shift
+here=$(realpath "$(dirname "$0")")
+shs=$(realpath "${SHS:-${CARGO_TARGET_DIR:-$here/../target}/release/shs}")
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+proxy=
+trap 'rm -rf "$work"; [ -z "$proxy" ] || kill "$proxy"' EXIT
 failed=0
 cd "$work" # Spark makes a folder where it starts
 
@@ -43,6 +47,29 @@ from pyspark.sql import SparkSession
 spark = SparkSession.builder.getOrCreate()
 spark.range(0, 20, 1, 20).count()
 os.kill(spark._jvm.ProcessHandle.current().pid(), 9)
+END
+# Goes on until ten parts became one, and a bit longer.
+cat > "$work/parts.py" <<'END'
+import time
+from pyspark.sql import SparkSession
+spark = SparkSession.builder.getOrCreate()
+sc = spark.sparkContext
+path = spark._jvm.org.apache.hadoop.fs.Path(spark.conf.get("spark.fasthistory.dir"), sc.applicationId)
+storage = path.getFileSystem(sc._jsc.hadoopConfiguration())
+def parts():
+    names = [file.getPath().getName() for file in storage.listStatus(path)] if storage.exists(path) else []
+    return [name for name in names if name.startswith("part-")]
+tasks, most, start = 0, 0, time.time()
+while len(parts()) >= most and time.time() - start < 80:
+    most = max(most, len(parts()))
+    spark.range(0, 20, 1, 20).count()
+    tasks += 21
+    time.sleep(0.5)
+print("merged", most, "parts")
+time.sleep(3)
+spark.range(0, 20, 1, 20).count()
+print("tasks", tasks + 21)
+spark.stop()
 END
 program() {
   printf '#!/bin/sh\n%s\n' "$2" > "$work/$1"
@@ -138,6 +165,39 @@ check_kill() {
   rm -r "$work/tmp"
 }
 
+# When time runs out while the whole file is uploaded, its parts must be as good.
+check_parts() {
+  local out=$work/parts.txt result=$work/result problem= dir=$STORAGE/parts-$RANDOM$RANDOM settings=() setting
+  for setting in $STORAGE_SETTINGS; do settings+=(--conf "$setting"); done
+  # shellcheck disable=SC2086
+  { printf '%s\n' ${STORAGE_SETTINGS//=/ } | paste -d ' ' - -; echo "spark.fasthistory.dir $dir"; } > "$work/shs.conf"
+  local endpoint
+  endpoint=$(sed -n 's/^spark.hadoop.fs.s3a.endpoint //p' "$work/shs.conf")
+  python3 "$here/test_parts.py" proxy "$endpoint" > "$work/proxy" &
+  proxy=$!
+  while [ ! -s "$work/proxy" ] && kill -0 $proxy; do sleep 0.1; done
+  SPARK_LOCAL_IP=127.0.0.1 SPARK_HOME=$home timeout 150 "$home/bin/spark-submit" --master 'local[2]' \
+    --jars "$jar" --conf spark.plugins=org.apache.spark.fasthistory.FastHistoryPlugin "${settings[@]}" \
+    --conf spark.fasthistory.dir="$dir" --conf spark.fasthistory.saveSeconds=1s \
+    --conf spark.fasthistory.stopTimeout=8 --conf spark.hadoop.fs.s3a.endpoint="$(cat "$work/proxy")" \
+    --conf spark.ui.enabled=false "$work/parts.py" > "$result" 2> "$out" || problem="the job ended with $?"
+  kill $proxy
+  wait $proxy 2> /dev/null || true
+  proxy=
+  # The tenth can be there too shortly to be seen.
+  grep -qE "^merged (9|1[0-9]) parts$" "$result" || problem+=" no merge"
+  grep -q "has everything, but may stay in parts" "$out" || problem+=" no message"
+  python3 "$here/test_parts.py" read "$shs" "$work/shs.conf" "$(sed -n 's/^tasks //p' "$result")" \
+    > "$work/read" 2>&1 || problem+=" $(tail -1 "$work/read")"
+  if [ -n "$problem" ]; then
+    echo "FAIL parts: $problem"
+    grep -i "history" "$out" | cut -c1-300 | tail -5 || true
+    failed=1
+  else
+    echo "ok   parts"
+  fi
+}
+
 for home in "$@"; do
   echo "$home"
   check written "Wrote the history file in"
@@ -156,6 +216,8 @@ for home in "$@"; do
     CLOSE_ALL=1 check close-all "Wrote the history file in" spark.fasthistory.dir="$STORAGE" ${STORAGE_SETTINGS:-}
     if [[ $STORAGE == hdfs:* ]]; then
       check no-storage-folder "is not a folder" spark.fasthistory.dir="$STORAGE/nope"
+    elif [[ $STORAGE == s3a:* ]]; then
+      check_parts
     fi
   fi
   check no-program "No history file is written" spark.fasthistory.writer=/nope

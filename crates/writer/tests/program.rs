@@ -2,7 +2,7 @@
 use shs_format::container::{BlockKind, Reader};
 use shs_format::proto::App;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -48,7 +48,7 @@ fn says_what_is_wrong() {
     let bad = [
         ("spark.ui.retainedJobs=many", "spark.ui.retainedJobs is \"many\""),
         ("spark.sql.connect.ui.retainedSessions=5000000000", "retainedSessions is \"5000000000\""),
-        ("spark.fasthistory.saveSeconds=5s", "spark.fasthistory.saveSeconds is \"5s\""),
+        ("spark.fasthistory.saveSeconds=5h", "spark.fasthistory.saveSeconds is \"5h\""),
         ("spark.fasthistory.memory=lots", "spark.fasthistory.memory is \"lots\""),
         ("spark.fasthistory.memory=1k", "spark.fasthistory.memory is \"1k\""),
     ];
@@ -58,6 +58,7 @@ fn says_what_is_wrong() {
         r"spark.x.retainedBar=\",
         "spark.ui.retainedStages= 7 ",
         "spark.fasthistory.memory=1g",
+        "spark.fasthistory.saveSeconds=5s",
         "spark.x=a\nspark.ui.retainedTasks=3",
         "nothing",
     ];
@@ -122,7 +123,8 @@ fn ends_the_file_also_when_its_messages_go_nowhere() {
     assert!(dir.path().join("app/app.shs").exists());
 }
 
-/// Then nobody else would delete them. They stay as long as the driver can copy them.
+/// Then nobody else would delete them. They stay as long as the driver can copy them, also when it is
+/// killed only then.
 #[test]
 fn deletes_its_files_in_a_temporary_folder_when_the_driver_was_killed() {
     for killed in [false, true] {
@@ -130,7 +132,8 @@ fn deletes_its_files_in_a_temporary_folder_when_the_driver_was_killed() {
         let app = dir.path().join("app");
         let mut driver = Command::new("sh");
         driver.args(["-c", r#"exec 3<&0; "$0" "$1" --temporary <&3 & wait"#]);
-        driver.arg(env!("CARGO_BIN_EXE_shs-writer")).arg(&app).stdin(Stdio::piped());
+        driver.arg(env!("CARGO_BIN_EXE_shs-writer")).arg(&app);
+        driver.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut driver = driver.spawn().unwrap();
         let mut input = driver.stdin.take().unwrap(); // else `wait` closes it
         let wait_for = |what: &dyn Fn() -> bool| {
@@ -146,13 +149,16 @@ fn deletes_its_files_in_a_temporary_folder_when_the_driver_was_killed() {
         }
         writeln!(input, "{START}\n{END}").unwrap();
         drop(input);
-        let status = driver.wait().unwrap();
-        if killed {
-            wait_for(&|| !app.exists());
-        } else {
-            assert!(status.success());
+        if !killed {
+            let mut complete = [0];
+            driver.stdout.as_mut().unwrap().read_exact(&mut complete).unwrap();
+            assert_eq!(complete, *b"1");
+            std::thread::sleep(Duration::from_secs(1));
             assert!(app.join("app.shs").exists());
+            driver.kill().unwrap();
         }
+        driver.wait().unwrap();
+        wait_for(&|| !app.exists());
     }
 }
 

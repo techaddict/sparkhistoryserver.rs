@@ -8,19 +8,22 @@ use shs_replay::limits::Limits;
 use shs_replay::memory::Counted;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Write, stderr, stdin, stdout};
 use std::os::unix::process::parent_id;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::thread::sleep;
 use std::time::Duration;
 
 /// That of musl, with which we link, keeps up to 20 times what is in use.
 #[global_allocator]
 static ALLOCATOR: Counted<MiMalloc> = Counted(MiMalloc);
 
-/// The driver copies the files from the folder and then deletes it. If it was killed, we do that.
+/// The driver copies the files from the folder, then stops us and deletes it. If it was killed, we
+/// delete it. So we can't tell by our end that the file is complete, and write `COMPLETE` instead.
 const TEMPORARY: &str = "--temporary";
+const COMPLETE: &[u8] = b"1";
 const INTERVAL: &str = "spark.fasthistory.saveSeconds";
 const MEMORY: &str = "spark.fasthistory.memory";
 /// In MB, as in the other settings. A container has at least 384 MB beside the heap of the driver,
@@ -50,7 +53,7 @@ fn main() -> Result<()> {
     // When memory runs out, the kernel should stop us and not the driver.
     let _ = std::fs::write("/proc/self/oom_score_adj", "1000");
     // Not `eprintln`, which would end us when the driver was killed and nobody reads this.
-    let report = |problem: &str| drop(writeln!(std::io::stderr(), "{problem}"));
+    let report = |problem: &str| drop(writeln!(stderr(), "{problem}"));
 
     let (mut limits, mut seconds, mut memory) = (Limits::default(), 5, DEFAULT_MEMORY);
     for setting in settings {
@@ -66,10 +69,21 @@ fn main() -> Result<()> {
         }
     }
     let (dir, interval) = (PathBuf::from(dir), Duration::from_secs(seconds));
-    let result = follow(std::io::stdin(), &dir, &limits, interval, memory << 20, report)
+    let result = follow(stdin(), &dir, &limits, interval, memory << 20, report)
         .with_context(|| format!("write the history file in {}", dir.display()));
-    if temporary && is_gone(driver) {
-        delete(&dir);
+    if temporary {
+        if result.is_ok() {
+            let _ = stdout().write_all(COMPLETE).and_then(|()| stdout().flush());
+            // The driver reads our messages until their end.
+            // SAFETY: nothing is written there any more, and no file is opened that could take its place.
+            unsafe { libc::close(libc::STDERR_FILENO) };
+            while !is_gone(driver) && dir.exists() {
+                sleep(Duration::from_millis(500));
+            }
+        }
+        if is_gone(driver) {
+            delete(&dir);
+        }
     }
     result
 }
@@ -100,8 +114,11 @@ fn keep_little_memory() {
     }
 }
 
+/// Such as `5` or `5s`, as in `spark.fasthistory.stopTimeout`.
 fn parse_seconds(value: &str) -> Result<u64> {
-    let seconds: u32 = value.trim().parse().with_context(|| format!("{INTERVAL} is {value:?}"))?;
+    let text = value.trim();
+    let digits = text.strip_suffix('s').unwrap_or(text);
+    let seconds: u32 = digits.parse().with_context(|| format!("{INTERVAL} is {value:?}"))?;
     Ok(seconds.max(1).into())
 }
 
