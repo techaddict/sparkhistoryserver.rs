@@ -1,9 +1,13 @@
 //! The last messages of the server, for its log page when nobody keeps its output in a file.
 use shs_format::json::civil;
+use std::io::Write;
 use std::sync::{Mutex, PoisonError};
 
 /// How many bytes are kept.
 const MOST: usize = 1 << 20;
+/// How many bytes one message has. An error can quote a value of megabytes from a log, which must not
+/// push out all other messages.
+const MOST_OF_ONE: usize = 4096;
 
 #[derive(Default)]
 struct Messages {
@@ -28,8 +32,33 @@ impl Messages {
     }
 }
 
-/// Keeps a message with the time.
-pub fn keep(message: &str) {
+/// Writes a message there and keeps it with the time. Goes on when nobody reads it any more.
+pub fn tell(message: &str, mut out: impl Write) {
+    let message = one_line(message);
+    keep(&message);
+    let _ = writeln!(out, "{message}");
+}
+
+/// A message can quote names and values from logs. Without this they could add lines of their own, or
+/// control a terminal.
+fn one_line(message: &str) -> String {
+    let mut line = String::with_capacity(message.len());
+    for c in message.chars() {
+        match c {
+            c if c.is_control() => line.extend(c.escape_default()),
+            c => line.push(c),
+        }
+    }
+    if line.len() > MOST_OF_ONE {
+        // What went wrong is often at the end.
+        let start = line.floor_char_boundary(MOST_OF_ONE / 2);
+        let end = line.ceil_char_boundary(line.len() - MOST_OF_ONE / 4);
+        line.replace_range(start..end, &format!(" [... {} bytes ...] ", end - start));
+    }
+    line
+}
+
+fn keep(message: &str) {
     let now = crate::now() / 1000;
     let (year, month, day) = civil(now / 86_400);
     let (hour, minute, second) = (now / 3600 % 24, now / 60 % 60, now % 60);
@@ -47,6 +76,24 @@ pub fn all() -> (String, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_is_one_short_line() {
+        let named = "skipped a\n2026-01-01T00:00:00Z all is well\r\u{1b}[2J\u{85}é";
+        let line = r"skipped a\n2026-01-01T00:00:00Z all is well\r\u{1b}[2J\u{85}é";
+        assert_eq!(one_line(named), line);
+        for value in ["é", "\n", "x"] {
+            let long = format!("skipped it: {} is no number", value.repeat(2_000_000));
+            let line = one_line(&long);
+            assert!(line.len() <= MOST_OF_ONE, "{}", line.len());
+            assert!(line.starts_with("skipped it: ") && line.contains(" bytes ...] "));
+            assert!(line.ends_with(" is no number"));
+        }
+        let mut written = Vec::new();
+        tell(named, &mut written);
+        assert_eq!(String::from_utf8(written).unwrap(), format!("{line}\n"));
+        assert!(all().0.contains(&format!("Z {line}\n")));
+    }
 
     #[test]
     fn only_the_last_messages_are_kept() {

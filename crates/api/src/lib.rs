@@ -26,7 +26,6 @@ use query::Query;
 pub use response::Response;
 use response::{Reply, json, not_found, unavailable};
 use serde::Serialize;
-use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -110,8 +109,7 @@ const PAGES: [&str; 12] = [
 
 /// Tells whoever runs the server. Unlike `eprintln`, this goes on when nobody reads it any more.
 pub fn report(problem: &str) {
-    messages::keep(problem);
-    let _ = writeln!(std::io::stderr(), "{problem}");
+    messages::tell(problem, std::io::stderr());
 }
 
 /// Turns a panic into an error, so that one odd file doesn't end more than its own work.

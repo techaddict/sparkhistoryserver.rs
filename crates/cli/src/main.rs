@@ -18,7 +18,6 @@ use shs_web::server::{Server, serve};
 use shs_web::settings::Settings as WebSettings;
 use shs_web::text::Clock;
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -181,8 +180,7 @@ fn open_files() -> usize {
 
 /// Like `println`, but the server also starts when nobody reads this.
 fn say(text: &str) {
-    shs_api::messages::keep(text);
-    let _ = writeln!(std::io::stdout(), "{text}");
+    shs_api::messages::tell(text, std::io::stdout());
 }
 
 /// Looks for new logs and files of our Spark plugin until the process ends. Only when the first look
