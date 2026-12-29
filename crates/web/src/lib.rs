@@ -21,7 +21,7 @@ use include_dir::{Dir, include_dir};
 use maud::Markup;
 use pages::{
     clients, environment, executors, home, job, jobs, query, sql, stage, stages, statistics,
-    storage, streaming,
+    storage, streaming, waiting,
 };
 use percent_encoding::percent_decode_str;
 use request::{Problem, Request, Result};
@@ -77,6 +77,23 @@ impl Site {
         }
     }
 
+    /// The application attempt whose history file a request needs, by its ID.
+    pub fn needs(&self, path: &str) -> Option<(String, Option<String>)> {
+        if path.starts_with("/api/") {
+            return shs_api::needs(path);
+        }
+        let mut parts = path.split('/').skip(1);
+        let mut next = || Some(percent_decode_str(parts.next()?).decode_utf8_lossy().into_owned());
+        if next()? != "history" {
+            return None;
+        }
+        // An address that ends here is only redirected.
+        let (id, attempt) = (next()?, next()?);
+        let attempt = self.library.find(&id, None).is_none().then_some(attempt);
+        self.library.find(&id, attempt.as_deref())?;
+        Some((id, attempt))
+    }
+
     fn application(
         &self,
         request: &Request,
@@ -88,8 +105,8 @@ impl Site {
         let not_found = || page(404, Ok(home::not_found(request, id)));
         let Some((newest, name)) = self.library.newest(id) else { return not_found() };
         // An application without attempts comes first, and then the first part is an attempt.
-        let (app, rest) = match (self.library.attempt(id, None), rest) {
-            (Some(app), rest) => (app, rest),
+        let (attempt, rest) = match (self.library.find(id, None), rest) {
+            (Some(attempt), rest) => (attempt, rest),
             (None, [] | [""]) => {
                 let newest = app_path("", newest).split_off("/history/".len());
                 let path = format!("{}{newest}", path.trim_end_matches('/'));
@@ -98,8 +115,8 @@ impl Site {
                     permanent: false,
                 };
             }
-            (None, [attempt, rest @ ..]) => match self.library.attempt(id, Some(attempt)) {
-                Some(app) => (app, rest),
+            (None, [attempt, rest @ ..]) => match self.library.find(id, Some(attempt)) {
+                Some(attempt) => (attempt, rest),
                 None => return not_found(),
             },
         };
@@ -108,6 +125,7 @@ impl Site {
             [] => return with_slash(),
             [tab, page_name @ ..] => (*tab, page_name),
         };
+        let Some(app) = &attempt.app else { return page(200, Ok(waiting::show(request, attempt))) };
         let sections = match app.sections() {
             Ok(sections) => sections,
             Err(error) => return failed(error.into()),

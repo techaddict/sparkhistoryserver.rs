@@ -111,12 +111,16 @@ impl Queue {
         let mut tasks = self.lock();
         let tasks = &mut *tasks;
         let all = tasks.running.iter_mut().chain(&mut tasks.waiting);
+        let before = tasks.asked;
         for task in all.filter(|task| task.name == name && task.asked.is_none()) {
             tasks.asked += 1;
             task.asked = Some(tasks.asked);
         }
-        tasks.sort();
-        self.changed.notify_all();
+        // Everyone who waits asks again after each change, and there can be very many.
+        if tasks.asked > before {
+            tasks.sort();
+            self.changed.notify_all();
+        }
     }
 
     /// Takes out what is waiting and not in `there`, as those logs are gone.

@@ -13,3 +13,4 @@ pub mod stages;
 pub mod statistics;
 pub mod storage;
 pub mod streaming;
+pub mod waiting;

@@ -45,6 +45,11 @@ struct Patience {
 const PATIENCE: Patience =
     Patience { request: Duration::from_secs(30), answer: Duration::from_secs(600) };
 
+/// How long a page waits for a conversion before it tells how far that is.
+const SOON: Duration = Duration::from_secs(1);
+/// The client gives up before.
+const FOREVER: Duration = Duration::from_secs(86_400);
+
 /// The longest address. In Spark's web server it is the limit for all of a request's head.
 const MAX_ADDRESS: usize = 8192;
 
@@ -150,36 +155,73 @@ impl AsyncWrite for Client {
 }
 
 async fn answer(State(server): State<Server>, uri: Uri, headers: HeaderMap) -> HttpResponse {
-    let site = server.site(server.keeper.library());
     // Knox, a proxy for Hadoop clusters, sends its own path along.
     let root = headers.get("X-Forwarded-Context").and_then(|root| root.to_str().ok());
     let mut visit = Visit::new(root.unwrap_or_default());
-    if let Some(base) = &site.settings.proxy_base {
+    if let Some(base) = &server.settings.proxy_base {
         visit.root = utf8_percent_encode(base, NOT_IN_PAGES).to_string();
     }
     let policy = policy(&visit.nonce);
-    let work = move || {
-        let query = uri.query().unwrap_or_default();
-        let error = |status, message: &str| {
-            let answer = Answer::Error { status, message: message.into() };
+    let mut response = match plain_path(uri.path()) {
+        _ if uri.path().len() + uri.query().unwrap_or_default().len() > MAX_ADDRESS => {
+            let answer = Answer::Error { status: 414, message: "URI Too Long".into() };
             page_response(answer, uri.path(), &headers)
-        };
-        if uri.path().len() + query.len() > MAX_ADDRESS {
-            return error(414, "URI Too Long");
         }
-        let Some(path) = plain_path(uri.path()) else { return error(400, "Bad Request") };
-        if path.starts_with("/api/") {
-            return api_response(shs_api::get(&site.library, &path, query));
+        None => {
+            let answer = Answer::Error { status: 400, message: "Bad Request".into() };
+            page_response(answer, uri.path(), &headers)
         }
-        page_response(site.get(&visit, &path, query), &path, &headers)
+        Some(path) => answer_path(server, visit, path, uri, headers).await,
     };
-    // Reading a large stage takes a while, so it must not hold up other requests.
-    let mut response = tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, [(header::CONTENT_TYPE, "text/plain")], "")
-            .into_response()
-    });
     protect(response.headers_mut(), &policy);
     response
+}
+
+/// Waits for the application's history file first. A page tells how far that is, but a program that
+/// uses the REST API only wants the answer.
+async fn answer_path(
+    server: Server,
+    visit: Visit,
+    path: String,
+    uri: Uri,
+    headers: HeaderMap,
+) -> HttpResponse {
+    let needs = server.site(server.keeper.library()).needs(&path);
+    let is_api = path.starts_with("/api/");
+    let patience = if is_api { FOREVER } else { SOON };
+    let request = Arc::new((visit, path, uri, headers));
+    let mut again = true;
+    loop {
+        let library = match &needs {
+            Some((id, attempt)) => server.keeper.ready(id, attempt.as_deref(), patience).await,
+            None => server.keeper.library(),
+        };
+        let (site, request) = (server.site(library), request.clone());
+        let (needs, keeper) = (needs.clone().filter(|_| again), server.keeper.clone());
+        let work = move || {
+            let (visit, path, uri, headers) = &*request;
+            let query = uri.query().unwrap_or_default();
+            let response = match is_api {
+                true => api_response(shs_api::get(&site.library, path, query)),
+                false => page_response(site.get(visit, path, query), path, headers),
+            };
+            // The history file can have been replaced since we opened it.
+            let failed = response.status() == StatusCode::INTERNAL_SERVER_ERROR;
+            let renewed = needs
+                .filter(|_| failed)
+                .is_some_and(|(id, attempt)| keeper.renew(&site.library, &id, attempt.as_deref()));
+            (!renewed).then_some(response)
+        };
+        // Reading a large stage takes a while, so it must not hold up other requests.
+        match tokio::task::spawn_blocking(work).await {
+            Ok(Some(response)) => return response,
+            Ok(None) => again = false,
+            Err(_) => {
+                let plain = [(header::CONTENT_TYPE, "text/plain")];
+                return (StatusCode::INTERNAL_SERVER_ERROR, plain, "").into_response();
+            }
+        }
+    }
 }
 
 /// Nothing here can be changed.
