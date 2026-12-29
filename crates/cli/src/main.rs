@@ -1,4 +1,5 @@
 use anyhow::{Context, Error, Result, bail, ensure};
+use rustix::fs::statfs;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
@@ -44,6 +45,8 @@ struct Serve {
     address: String,
     written: Option<Place>,
     interval: Duration,
+    /// How long after its last change an event log is deleted. `None` for never.
+    delete_after: Option<Duration>,
 }
 
 const USAGE: &str = "usage:
@@ -159,6 +162,8 @@ fn serve_settings(given: &[&str], all: &Properties, storage: &Storage) -> Result
             if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
         }
     };
+    let after = "spark.fasthistory.deleteEventLogsAfter";
+    let deletes = folder(after).is_some_and(|after| after != "never");
     if all.flag("spark.history.fs.cleaner.enabled", false)? {
         report("spark.history.fs.cleaner.enabled has no effect here: old jobs are kept");
     }
@@ -168,16 +173,28 @@ fn serve_settings(given: &[&str], all: &Properties, storage: &Storage) -> Result
         address,
         written: folder("spark.fasthistory.dir").map(|dir| storage.place(dir)).transpose()?,
         interval: all.time("spark.history.fs.update.interval", INTERVAL)?,
+        delete_after: deletes.then(|| all.time(after, Duration::ZERO)).transpose()?,
     })
 }
 
 fn run_serve(
-    Serve { logs, store, address, written, interval }: Serve,
+    Serve { logs, store, address, written, interval, delete_after }: Serve,
     limits: &Limits,
     (api, mut web): (ApiSettings, WebSettings),
 ) -> Result<()> {
     // Spark also takes this from the environment, where YARN puts it.
     web.proxy_base = web.proxy_base.or_else(|| std::env::var("APPLICATION_WEB_PROXY_BASE").ok());
+    if let Some(after) = delete_after {
+        ensure!(
+            !store.local().is_some_and(is_in_memory),
+            "{store} is in memory, so the jobs would be lost with the next start of this machine. Choose \
+             another folder for history files, or don't set spark.fasthistory.deleteEventLogsAfter"
+        );
+        let hours = after.as_secs_f64() / 3600.0;
+        report(&format!(
+            "event logs are deleted {hours} hours after they last changed, once converted"
+        ));
+    }
     if let Some(dir) = &written {
         keep_apart(&store, dir)?;
     }
@@ -204,6 +221,15 @@ fn run_serve(
         }
         let looking = keeper.clone();
         std::thread::spawn(move || look(&looking, interval, failed));
+        if let Some(after) = delete_after {
+            let keeper = keeper.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(interval.max(READY));
+                    keeper.delete_logs(after);
+                }
+            });
+        }
         let mut stop = signal(SignalKind::terminate())?;
         let done = tokio::select! {
             done = serve(listener, server) => done,
@@ -221,6 +247,15 @@ fn run_serve(
             }
         }
     })
+}
+
+/// Whether the folder is on a disk that is none, as `/dev/shm` and often `/tmp`. When it is not there yet,
+/// this is about the one above it.
+fn is_in_memory(folder: &Path) -> bool {
+    let folder = std::path::absolute(folder).unwrap_or_else(|_| folder.to_owned());
+    let found = folder.ancestors().find_map(|folder| statfs(folder).ok());
+    // From Linux's `magic.h`: tmpfs and ramfs.
+    found.is_some_and(|found| [0x0102_1994, 0x8584_58f6].contains(&(found.f_type as u32)))
 }
 
 /// How many files we may have open, after raising that as far as we can. Each connection is one, and

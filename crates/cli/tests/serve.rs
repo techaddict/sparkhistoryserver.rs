@@ -145,3 +145,58 @@ fn a_wrong_port_or_address_ends_it_with_a_reason() {
         assert!(text.contains("listen on [2001:db8::1]:4040"), "{text}");
     }
 }
+
+#[test]
+fn it_deletes_logs_only_when_told_and_never_for_files_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let log = "{\"Event\":\"SparkListenerApplicationStart\",\"App Name\":\"a\",\"App ID\":\"app\",\
+               \"Timestamp\":1,\"User\":\"u\"}\n\
+               {\"Event\":\"SparkListenerApplicationEnd\",\"Timestamp\":9}\n";
+    std::fs::create_dir(path("logs")).unwrap();
+    std::fs::write(path("logs/app"), log).unwrap();
+    let start = |store: &str, after: &str| {
+        let settings = format!(
+            "spark.history.fs.logDirectory {}\nspark.fasthistory.store {store}\n\
+             spark.history.fs.update.interval 100ms\n\
+             spark.fasthistory.deleteEventLogsAfter {after}\n",
+            path("logs")
+        );
+        std::fs::write(path("conf"), settings).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_shs"));
+        command.args(["--properties-file", &path("conf"), "serve", "127.0.0.1:0"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    };
+    // A wrong value doesn't mean anything else.
+    for (store, after, reason) in [(path("store"), "7x", "7x"), (path("store"), "-1s", "-1s")] {
+        let output = start(&store, after).wait_with_output().unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && text.contains(reason), "{text}");
+    }
+    let is_memory = std::fs::read_to_string("/proc/mounts").unwrap().contains(" /dev/shm tmpfs ");
+    if is_memory {
+        let output = start("/dev/shm/shs/not/there", "0s").wait_with_output().unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success() && text.contains("is in memory"), "{text}");
+    }
+    let store = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let store = store.path().to_str().unwrap();
+    for (after, is_deleted) in [("never", false), ("", false), ("0s", true)] {
+        let mut server = start(store, after);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+        while !lines.next().unwrap().unwrap().starts_with("1 applications ready") {}
+        match is_deleted {
+            true => {
+                while std::path::Path::new(&path("logs/app")).exists() {
+                    assert!(std::time::Instant::now() < end);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            false => std::thread::sleep(std::time::Duration::from_millis(500)),
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert_eq!(std::path::Path::new(&path("logs/app")).exists(), !is_deleted);
+    }
+}

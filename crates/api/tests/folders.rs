@@ -124,6 +124,25 @@ fn a_folder_that_can_not_be_listed_keeps_its_jobs_and_holds_up_no_other() {
 }
 
 #[test]
+fn a_log_is_not_deleted_while_another_folder_has_one_of_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    for name in ["one", "two"] {
+        fs::create_dir(place(name)).unwrap();
+        fs::write(place(name).join("a"), log("a", name)).unwrap();
+    }
+    let given = |name: &str| (Place::from(&place(name)), name.to_owned());
+    let folders = Folders::new(vec![given("one"), given("two")], None).unwrap();
+    let told = Arc::default();
+    let keeper = keeper(folders, &place("store"), &told);
+    refresh(&keeper);
+    keeper.delete_logs(std::time::Duration::ZERO);
+    assert!(place("one/a").exists() && place("two/a").exists());
+    let told = told.lock().unwrap();
+    assert!(matches!(&told[..], [one] if one.ends_with("/a is there too")), "{told:?}");
+}
+
+#[test]
 fn names_of_folders_are_as_in_spark() {
     let given = || ["/a", "/b"].map(|path| (Place::from(path), path.to_owned())).to_vec();
     let text = |names| Folders::new(given(), names).unwrap().text();

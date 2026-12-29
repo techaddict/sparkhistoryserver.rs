@@ -1,5 +1,7 @@
 //! Keeps the server up to date: looks for new and changed event logs, converts them, and gives out a
 //! `Library` with what there is.
+mod delete;
+
 use crate::app::OpenApp;
 use crate::caught;
 use crate::folders::{Folder, Folders};
@@ -26,8 +28,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::sync::watch;
 
-/// For the files of logs only. What our Spark plugin wrote is the only copy.
-const ADVICE: &str = ". Delete this file to convert the event log again";
+/// For the files of logs only. What our Spark plugin wrote is the only copy. So is this file when the log
+/// is gone, and that can be long after it was opened.
+const ADVICE: &str = ". Delete this file to convert the event log again, unless that log is gone";
 /// For a history file that is kept although there is another log.
 const ANYWAY: &str = ". Delete this file to convert that log anyway";
 /// How much of what a look has read it takes in at once. The requests wait meanwhile.
@@ -64,6 +67,9 @@ const LOOKS: usize = 3;
 /// it, or an older server, which gives its temporary file no name of its own, can have replaced it.
 const TRIES: usize = 3;
 
+/// How each history file starts.
+const MAGIC: &[u8] = b"SHSF";
+
 type Report = Box<dyn Fn(&str) + Send + Sync>;
 
 pub struct Keeper {
@@ -90,13 +96,27 @@ struct Looks {
     odd: Odd,
     /// The same for folders of logs that can't be listed, by their address.
     odd_folders: Odd,
-    /// History files without a log that could not be opened because the storage gave no answer.
+    /// History files without a log that could not be opened because the storage gave no answer. Also
+    /// logs that went before we converted them, as another server can have done that.
     unopened: HashSet<OsString>,
+    stored: Stored,
     /// How many looks in a row could not open all history files.
     lacking: usize,
     /// When to look again for what killed servers left. A new file can't be told from one that is
     /// written, and servers on other hosts can be killed too.
     clean_at: Instant,
+}
+
+/// What was in the folder of the history files. Another server can convert a log and delete it between
+/// two looks, so that its history file is all that we can see.
+#[derive(Default)]
+struct Stored {
+    names: HashSet<OsString>,
+    /// When the folder had changed before it was listed. Only for a disk, as others take a request.
+    modified: i64,
+    at: Option<Instant>,
+    /// Files that can't be used, which was reported.
+    told: HashSet<OsString>,
 }
 
 /// By the path.
@@ -120,6 +140,8 @@ struct Known {
     show_at: Option<Instant>,
     /// Whether some logs rest after `QUICK` failures.
     resting: bool,
+    /// Whether the last look could list all folders of event logs.
+    all_listed: bool,
 }
 
 /// An event log, or the history file that is left of one.
@@ -160,6 +182,8 @@ struct Log {
     unusable: usize,
     /// What was reported last.
     told: Option<String>,
+    /// Why it was not deleted, though it is time.
+    stays: Option<delete::Stays>,
 }
 
 struct Converted {
@@ -351,6 +375,7 @@ impl Keeper {
             odd: HashMap::new(),
             odd_folders: HashMap::new(),
             unopened: HashSet::new(),
+            stored: Stored::default(),
             lacking: 0,
             clean_at: Instant::now(),
         };
@@ -465,10 +490,11 @@ impl Keeper {
             kept: Vec::new(),
         };
         let old = self.old();
-        let Listed { there, found, unlisted } = self.list(looks, &old, first, &mut look.away)?;
-        let mut stored = HashSet::new();
+        let listed = self.list(looks, &old, first, &mut look.away);
+        self.known().all_listed = listed.is_ok() && looks.odd_folders.is_empty();
+        let Listed { there, found, unlisted } = listed?;
+        let stored = self.new_in_store(&mut looks.stored, first)?;
         if first {
-            stored = self.stored()?;
             self.queue.found(found.len());
         }
         {
@@ -478,7 +504,7 @@ impl Keeper {
                 if log.log.take().is_some() {
                     look.left.push(name.clone());
                 }
-                if log.unopened.take().is_some() {
+                if log.unopened.take().is_some() || log.converted.is_none() {
                     looks.unopened.insert(name.clone());
                 }
             }
@@ -511,7 +537,11 @@ impl Keeper {
         }
         // Logs that were deleted when their history files were there. Those are all that is left.
         let without = stored.into_iter().chain(looks.unopened.drain());
-        let without: HashSet<_> = without.filter(|name| !there.contains(name)).collect();
+        let known = self.known();
+        let has = |name: &OsString| known.logs.get(name).is_some_and(|log| log.converted.is_some());
+        let without: HashSet<_> =
+            without.filter(|name| !there.contains(name) && !has(name)).collect();
+        drop(known);
         files.extend(without.into_iter().map(|name| File::new(name, None, false)));
         let mut count = files.iter().filter(|file| file.log.is_some()).count() + starts.len();
         let mut take = |reads: Vec<Read>| {
@@ -672,7 +702,10 @@ impl Keeper {
         let mut told = std::mem::take(&mut looks.odd);
         for (path, name, error) in problems {
             let shown = name.to_string_lossy().into_owned();
-            listed.there.insert(name);
+            // Of one that is no log, a history file still counts, as that of a log that is gone.
+            if is_away(&error) {
+                listed.there.insert(name);
+            }
             let path = OsString::from(path.to_string());
             let mut before = told.remove(&path);
             if !is_away(&error) {
@@ -812,6 +845,29 @@ impl Keeper {
         }
     }
 
+    /// The names in the folder of the history files that were not there the last time. That is all of
+    /// them now and then, as a history file can come long after its folder.
+    fn new_in_store(&self, last: &mut Stored, first: bool) -> Result<HashSet<OsString>> {
+        let entry = if self.store.local().is_some() { self.store.entry() } else { Ok(None) };
+        let listed = entry.map(|entry| entry.map_or(0, |entry| entry.modified));
+        let is_old = last.at.is_none_or(|at| at.elapsed() >= LEFT_OVER);
+        let listed = match listed {
+            Ok(modified) if !is_old && modified == last.modified => return Ok(HashSet::new()),
+            Ok(modified) => self.stored().map(|names| (modified, names)),
+            Err(error) => Err(error),
+        };
+        let (modified, names) = match listed {
+            // Only the first look needs it.
+            Err(_) if !first => return Ok(HashSet::new()),
+            listed => listed?,
+        };
+        let new = names.iter().filter(|name| is_old || !last.names.contains(*name)).cloned();
+        let new = new.collect();
+        let at = if is_old { Some(Instant::now()) } else { last.at };
+        (last.names, last.modified, last.at) = (names, modified, at);
+        Ok(new)
+    }
+
     /// The names of the folders with history files.
     fn stored(&self) -> Result<HashSet<OsString>> {
         let there = self.store.entry()?.map(|_| self.store.list()).transpose()?;
@@ -934,8 +990,16 @@ impl Keeper {
                 looks.unopened.insert(name);
                 look.away.get_or_insert(error);
             }
-            // Not ours, or damaged, and nothing can be done.
-            Err(_) => {}
+            // Not ours, or not there yet.
+            Err(error) if is_not_found(&error) => {}
+            // Nothing can be done, but it can be all that is left of a job.
+            Err(error) => {
+                let file = self.store.join(&name).join(FILE_NAME);
+                let is_ours = file.start(MAGIC.len()).is_ok_and(|start| start == MAGIC);
+                if is_ours && looks.stored.told.insert(name.clone()) {
+                    (self.report)(&format!("skipped {}: {error:#}", name.to_string_lossy()));
+                }
+            }
         }
     }
 
@@ -1241,6 +1305,9 @@ impl Keeper {
                 let why = format!("it is of a later log than {}", log.path);
                 return Ok((before, kept(why)));
             }
+            // From another server, which may delete the log now. Then this file is all there is, so it is
+            // not replaced, not even by the same from a server with other limits.
+            Ok(before) if fits(&before.info, log) => return Ok((before, Made::New(None))),
             Ok(before) => Some(before),
             Err(error) => {
                 let is_lost = self.known().logs.get(name).is_some_and(|one| one.lost);
@@ -1254,7 +1321,11 @@ impl Keeper {
             if before.as_ref().is_some_and(|before| lacks_end(new, &before.info)) {
                 bail!(Less);
             }
-            Ok(())
+            // The same, when another server was faster than this one.
+            match open_converted(&dir) {
+                Ok(now) if fits(&now.info, log) => bail!(Less),
+                _ => Ok(()),
+            }
         };
         let made = match dir.local() {
             // The folder is new when the log could never be converted. This keeps one with files.
@@ -1267,12 +1338,16 @@ impl Keeper {
                 Ok(stats)
             }),
         };
-        let stats = match (made, before) {
-            (Err(error), Some(before)) if error.is::<Less>() => {
+        let stats = match made {
+            Err(error) if error.is::<Less>() => {
+                if let Some(now) = open_converted(&dir).ok().filter(|now| fits(&now.info, log)) {
+                    return Ok((now, Made::New(None)));
+                }
+                let Some(before) = before else { return Err(error) };
                 let why = format!("{} lacks the end of the application", log.path);
                 return Ok((before, kept(why)));
             }
-            (made, _) => made?,
+            made => made?,
         };
         match open_converted(&dir) {
             Err(error) if self.can_be_fine(&error) => Err(error.context(Unopened { new: true })),

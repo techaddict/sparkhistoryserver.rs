@@ -11,6 +11,7 @@ base64.workspace = true
 fancy-regex.workspace = true
 form_urlencoded.workspace = true
 percent-encoding.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shs-format = { path = "../format" }

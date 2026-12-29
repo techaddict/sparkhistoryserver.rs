@@ -2345,6 +2345,7 @@ dependencies = [
  "fancy-regex",
  "form_urlencoded",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "shs-format",
