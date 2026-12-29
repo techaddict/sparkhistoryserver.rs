@@ -16,8 +16,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 const CHUNK_BYTES: usize = 4 << 20;
-/// Spark skips longer lines.
-pub(crate) const MAX_LINE_BYTES: usize = 256 << 20;
 /// `spark.history.fs.endEventReparseChunkSize`. Spark takes it off the size of the file on disk,
 /// also when that is compressed.
 const LIST_TAIL_BYTES: u64 = 1 << 20;
@@ -78,7 +76,8 @@ pub fn convert_checked(
     std::thread::scope(|scope| -> Result<()> {
         scope.spawn(move || {
             for file in &log.files {
-                if let Err(error) = read_file(file, !log.completed, read, &send_chunk) {
+                let sent = read_file(file, !log.completed, limits.max_line, read, &send_chunk);
+                if let Err(error) = sent {
                     // The receiver only goes away after its own error, which is reported instead.
                     let _ = send_chunk.send(Err(error));
                     return;
@@ -98,7 +97,8 @@ pub fn convert_checked(
                         }
                     }
                 }
-                let batch = batch.into_par_iter().map(|chunk| parse_chunk(&chunk)).collect();
+                let batch = batch.into_par_iter();
+                let batch = batch.map(|chunk| parse_chunk(&chunk, limits.max_line)).collect();
                 if send_parsed.send(Ok(batch)).is_err() {
                     return;
                 }
@@ -146,7 +146,7 @@ pub fn convert_checked(
     // Of a log in progress, Spark's list needs no more than the start and the environment.
     if stats.stopped.is_some()
         && log.completed
-        && let Some(end) = find_end(log)?
+        && let Some(end) = find_end(log, limits.max_line)?
     {
         state.listed_end(end);
     }
@@ -193,15 +193,15 @@ pub fn read_start(log: &EventLog) -> Result<Option<App>> {
 
 /// Finds the application's end as Spark does for its list of applications: near the end of the last
 /// file, or else by reading the whole log.
-fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
+fn find_end(log: &EventLog, max_line: usize) -> Result<Option<AppEnd>> {
     let mut end = None;
     if let Some(last) = log.files.last() {
         let size = last.entry()?.with_context(|| format!("{last} is gone"))?.size;
-        last_end(last, size.saturating_sub(LIST_TAIL_BYTES), &mut end)?;
+        last_end(last, size.saturating_sub(LIST_TAIL_BYTES), max_line, &mut end)?;
     }
     if end.is_none() {
         for file in &log.files {
-            if !last_end(file, 0, &mut end)? {
+            if !last_end(file, 0, max_line, &mut end)? {
                 break;
             }
         }
@@ -211,12 +211,12 @@ fn find_end(log: &EventLog) -> Result<Option<AppEnd>> {
 
 /// Looks only at the events that Spark's list needs. Returns false if one of them is bad, as Spark
 /// then reads no further.
-fn last_end(path: &Place, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
+fn last_end(path: &Place, skip: u64, max_line: usize, end: &mut Option<AppEnd>) -> Result<bool> {
     let mut input = log::open(path, false)?;
     let context = || format!("read {path}");
     std::io::copy(&mut (&mut input).take(skip), &mut std::io::sink()).with_context(context)?;
     let (mut carry, mut text) = (Vec::new(), Vec::new());
-    while log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
+    while log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, max_line)
         .with_context(context)?
     {
         for line in text.split(|&byte| byte == b'\n') {
@@ -237,6 +237,7 @@ fn last_end(path: &Place, skip: u64, end: &mut Option<AppEnd>) -> Result<bool> {
 fn read_file(
     path: &Place,
     cut_off_is_end: bool,
+    max_line: usize,
     read: &Arc<AtomicU64>,
     send: &SyncSender<Result<Chunk>>,
 ) -> Result<()> {
@@ -245,7 +246,7 @@ fn read_file(
     let mut carry = Vec::new();
     loop {
         let mut text = Vec::with_capacity(CHUNK_BYTES + (64 << 10));
-        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, MAX_LINE_BYTES)
+        let more = log::next_chunk(&mut *input, &mut carry, &mut text, CHUNK_BYTES, max_line)
             .with_context(|| format!("read {path}"))?;
         if !more || send.send(Ok(Chunk { path: path.clone(), text })).is_err() {
             return Ok(());
@@ -276,7 +277,7 @@ pub(crate) enum Kind {
     Unexpected,
 }
 
-pub(crate) fn parse_chunk(chunk: &Chunk) -> Parsed {
+pub(crate) fn parse_chunk(chunk: &Chunk, max_line: usize) -> Parsed {
     let bytes = chunk.text.len() as u64;
     let mut parsed =
         Parsed { path: chunk.path.clone(), bytes, events: Vec::new(), lines: 0, problem: None };
@@ -292,7 +293,7 @@ pub(crate) fn parse_chunk(chunk: &Chunk) -> Parsed {
     };
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
-        if !line.is_empty() && line.len() <= MAX_LINE_BYTES {
+        if !line.is_empty() && line.len() <= max_line {
             match parse(line) {
                 Ok(event) => parsed.events.extend(event),
                 Err(error) => {

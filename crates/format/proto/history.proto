@@ -84,8 +84,9 @@ message App {
   // How many events Spark dropped before our plugin got them, because its queue was full.
   int64 dropped_events = 19;
   // Why no more events were read before the end, if that is so. Of a converted log, files of older
-  // versions don't tell.
+  // versions don't tell, and don't have the next one.
   string stopped = 21;
+  bool stopped_known = 22;
 }
 
 message Jobs {

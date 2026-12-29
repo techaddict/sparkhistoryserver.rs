@@ -4,6 +4,11 @@ use crate::properties::Properties;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
+pub const LINE_SETTING: &str = "spark.history.fs.eventLog.maxLineLength";
+/// How long a line can be without the setting, and with any.
+pub const MAX_LINE: usize = 256 << 20;
+const MOST_MAX_LINE: usize = 512 << 20;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     pub jobs: i32,
@@ -19,6 +24,8 @@ pub struct Limits {
     pub connect_operations: i32,
     pub thrift_sessions: i32,
     pub thrift_operations: i32,
+    /// Longer lines of a log are left out. In bytes, without the line end.
+    pub max_line: usize,
 }
 
 impl Default for Limits {
@@ -36,6 +43,7 @@ impl Default for Limits {
             connect_operations: 200,
             thrift_sessions: 200,
             thrift_operations: 200,
+            max_line: MAX_LINE,
         }
     }
 }
@@ -62,7 +70,9 @@ impl Limits {
     pub fn by_name(&self) -> BTreeMap<String, i32> {
         let mut limits = self.clone();
         let settings = limits.settings().into_iter();
-        settings.map(|(name, limit)| (name.to_owned(), *limit)).collect()
+        let settings = settings.map(|(name, limit)| (name, *limit));
+        let max_line = (LINE_SETTING, self.max_line as i32);
+        settings.chain([max_line]).map(|(name, limit)| (name.to_owned(), limit)).collect()
     }
 
     /// Changes one limit. Other settings are ignored.
@@ -81,6 +91,9 @@ impl Limits {
         for (name, limit) in limits.settings() {
             *limit = properties.number(name, *limit)?;
         }
+        let max_line = properties.bytes(LINE_SETTING, MAX_LINE as i64)?;
+        let max_line = usize::try_from(max_line).ok().filter(|max_line| *max_line > 0);
+        limits.max_line = max_line.unwrap_or(MOST_MAX_LINE).min(MOST_MAX_LINE);
         Ok(limits)
     }
 }

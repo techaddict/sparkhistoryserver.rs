@@ -104,11 +104,20 @@ impl EventLog {
         Ok(now == *self)
     }
 
-    /// Deletes all its files for good.
+    /// Deletes all its files for good. Fails before that when there is an event file that is not one
+    /// of `files`, as nobody has checked it.
     pub fn delete(&self) -> Result<()> {
         let mut files: Vec<_> = self.all_files()?.into_iter().map(|(file, _)| file).collect();
-        let is_own = |name: &str| name.starts_with("appstatus_") || name.starts_with("events_");
-        files.retain(|file| self.folder.is_none() || is_own(&file.name()));
+        if self.folder.is_some() {
+            let is_event = |file: &Place| file.name().starts_with("events_");
+            let is_known = |file: &Place| !is_event(file) || self.files.contains(file);
+            ensure!(
+                files.iter().all(is_known),
+                "{} has files that were not there when it was checked",
+                self.path
+            );
+            files.retain(|file| is_event(file) || file.name().starts_with("appstatus_"));
+        }
         // A folder without this file is no log any more. So when we don't get to the end, nobody takes
         // the rest for the whole log. On S3 there can be one from when it was in progress too, and that
         // must not be left alone.

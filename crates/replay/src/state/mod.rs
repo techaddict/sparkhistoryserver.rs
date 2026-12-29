@@ -872,7 +872,7 @@ impl State {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
         app.log_modified = self.log_modified.unwrap_or(now);
         app.dropped_events = self.dropped_events;
-        app.stopped = self.stopped;
+        (app.stopped, app.stopped_known) = (self.stopped, true);
         app.log_completed = self.log_completed;
         app.log_size = self.log_size as i64;
         app.limits = self.limits.by_name();

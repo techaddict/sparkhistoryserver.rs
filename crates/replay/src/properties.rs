@@ -39,6 +39,28 @@ impl Properties {
         lower.parse().with_context(|| format!("{name} is {value:?}"))
     }
 
+    /// A size such as `10m`, or in bytes when it has no unit.
+    pub fn bytes(&self, name: &str, default: i64) -> Result<i64> {
+        let Some(value) = self.text(name) else { return Ok(default) };
+        let lower = value.to_ascii_lowercase();
+        let (sign, size) = lower.strip_prefix('-').map_or((1, &lower[..]), |size| (-1, size));
+        let (number, unit) = size.split_at(size.trim_end_matches(char::is_alphabetic).len());
+        let shift = match unit {
+            "" | "b" => 0,
+            "k" | "ki" | "kb" | "kib" => 10,
+            "m" | "mi" | "mb" | "mib" => 20,
+            "g" | "gi" | "gb" | "gib" => 30,
+            "t" | "ti" | "tb" | "tib" => 40,
+            "p" | "pi" | "pb" | "pib" => 50,
+            _ => bail!("{name} is {value:?}"),
+        };
+        // Rust would take a sign.
+        let number = Some(number).filter(|number| !number.starts_with(['+', '-']));
+        let number = number.and_then(|number| number.parse::<i64>().ok());
+        let bytes = number.and_then(|number| number.checked_mul(sign << shift));
+        bytes.with_context(|| format!("{name} is {value:?}"))
+    }
+
     /// A time such as `10s`, or in seconds when it has no unit.
     pub fn time(&self, name: &str, default: Duration) -> Result<Duration> {
         let Some(value) = self.text(name) else { return Ok(default) };

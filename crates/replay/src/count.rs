@@ -1,6 +1,6 @@
 //! Counts what an event log and its history file hold, by ways that share no code with the
 //! conversion, except for what unpacks a log. The log may only be deleted when both are the same.
-use crate::convert::MAX_LINE_BYTES;
+use crate::limits::{LINE_SETTING, MAX_LINE};
 use crate::log::{self, EventLog};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -73,7 +73,9 @@ fn parse<'a, T: Deserialize<'a>>(line: &'a [u8]) -> Result<T> {
     event.context("an event about stages can't be read")
 }
 
-pub fn in_log(log: &EventLog) -> Result<Counts> {
+/// Fails for a line that the conversion left out, which `made` from the history file tells. The counts
+/// can be the same without it.
+pub fn in_log(log: &EventLog, made: &App) -> Result<Counts> {
     if log.folder.is_some() {
         // Spark deletes the files that it made a compacted one of, but can be stopped before that.
         // They have more than the compacted one, and nobody read them.
@@ -82,6 +84,7 @@ pub fn in_log(log: &EventLog) -> Result<Counts> {
         let all_read = events == log.files.len();
         ensure!(all_read, "{} has files that are not read, as another replaces them", log.path);
     }
+    let max_line = made.limits.get(LINE_SETTING).map_or(MAX_LINE, |limit| *limit as usize);
     let mut counts = Counts::default();
     let (mut stages, mut submitted) = (HashSet::<StageKey>::new(), HashSet::new());
     for file in &log.files {
@@ -102,10 +105,17 @@ pub fn in_log(log: &EventLog) -> Result<Counts> {
             counts.tasks += u64::from(has(b"TaskStart\""));
             let (is_job, is_stage) = (has(b"JobStart\""), has(b"StageSubmitted\""));
             if (is_job || is_stage) && start.last() != Some(&b'\n') {
-                // Of a longer line the end is missing, so it is an error below.
-                let mut rest = lines.by_ref().take(MAX_LINE_BYTES as u64);
+                let mut rest = lines.by_ref().take(max_line as u64);
                 rest.read_until(b'\n', &mut start).with_context(|| format!("read {file}"))?;
             }
+            let mut len = start.len();
+            if start.last() != Some(&b'\n') {
+                len += lines.skip_until(b'\n').with_context(|| format!("read {file}"))?;
+            }
+            // The last line can be without its end. This may be a byte too strict for that one, and for
+            // one with a `\r`.
+            let is_long = len > max_line + 1 || (len > max_line && lines.fill_buf()?.is_empty());
+            ensure!(!is_long, "{file} has a line of more than {max_line} bytes");
             if is_job {
                 counts.jobs += 1;
                 let job: Job = parse(&start)?;
@@ -120,9 +130,6 @@ pub fn in_log(log: &EventLog) -> Result<Counts> {
                 // Spark 1.0 has no numbers for the attempts, so the file only has the last one.
                 counts.stages += u64::from(!submitted.insert(key));
             }
-            if start.last() != Some(&b'\n') {
-                lines.skip_until(b'\n').with_context(|| format!("read {file}"))?;
-            }
         }
     }
     counts.stages += stages.len() as u64;
@@ -134,6 +141,10 @@ pub fn in_log(log: &EventLog) -> Result<Counts> {
 pub fn in_file(file: &Reader) -> Result<Counts> {
     file.check()?;
     let app: App = file.message(BlockKind::App, 0, 0)?.context("no application block")?;
+    ensure!(
+        app.stopped_known,
+        "an earlier version made it. Delete it, so that the log is converted again"
+    );
     ensure!(app.stopped.is_empty(), "the rest of the events was not read: {}", app.stopped);
     let jobs: Jobs = file.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
     let stages: Stages = file.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();

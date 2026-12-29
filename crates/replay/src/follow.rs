@@ -77,7 +77,7 @@ pub fn follow(
                 } else {
                     let cut_off = !text.ends_with(b"\n");
                     let chunk = Chunk { path: path.clone(), text };
-                    let parsed = parse_chunk(&chunk);
+                    let parsed = parse_chunk(&chunk, usize::MAX); // `read_lines` has a limit
                     for event in parsed.events {
                         state.apply(event, &mut writer)?;
                     }

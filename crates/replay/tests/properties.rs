@@ -50,6 +50,18 @@ fn a_value_can_have_other_values_in_it() {
 }
 
 #[test]
+fn a_size_can_have_a_unit() {
+    let settings = "a 10\nb 3K\nc 256m\nd 1gib\ne -1\nf -2kb\ng 1.5m\nh 5 m\ni 1x\nj +5\nk\nl 1ti\n\
+        m 1p\nn 9b\no 99999999999999999999\n";
+    let settings = Properties::parse(settings).unwrap();
+    let size = |name| settings.bytes(name, 7).ok();
+    let sizes = ["a", "b", "c", "d", "e", "f", "l", "m", "n", "none"].map(size);
+    let expected = [10, 3 << 10, 256 << 20, 1 << 30, -1, -2048, 1 << 40, 1 << 50, 9, 7];
+    assert_eq!(sizes, expected.map(Some));
+    assert_eq!(["g", "h", "i", "j", "k", "o"].map(size), [None; 6]);
+}
+
+#[test]
 fn a_time_can_have_a_unit() {
     let settings = "a 10s\nb 3\nc 250MS\nd 2min\ne 1h\nf 5 s\ng -1\nh 1w\ni 1d\nk +5s\nj 9000us\n";
     let settings = Properties::parse(settings).unwrap();

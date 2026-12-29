@@ -16,6 +16,36 @@ fn reads_the_limits_from_sparks_settings() {
     assert!(error.contains("spark.ui.retainedJobs"), "{error}");
 }
 
+/// As Spark, which has a limit also when the setting asks for none.
+#[test]
+fn reads_how_long_a_line_can_be() {
+    let limit = |value: &str| {
+        let text = format!("spark.history.fs.eventLog.maxLineLength {value}");
+        Limits::from_properties(&text).map(|limits| limits.max_line)
+    };
+    let most = 512 << 20;
+    assert_eq!(Limits::from_properties("").unwrap().max_line, 256 << 20);
+    for (value, expected) in
+        [("300m", 300 << 20), ("100", 100), ("512m", most), ("2g", most), ("0", most), ("-1", most)]
+    {
+        assert_eq!(limit(value).unwrap(), expected, "{value}");
+    }
+    assert!(limit("long").unwrap_err().to_string().contains("maxLineLength"));
+}
+
+#[test]
+fn a_longer_line_is_left_out() {
+    let long = job_start(7, &(0..100).collect::<Vec<_>>());
+    let lines = [app_start(), job_start(0, &[]), long.clone(), format!("{long}\r"), app_end()];
+    for (max_line, jobs) in [(long.len(), 2), (long.len() - 1, 1)] {
+        let history = limited(&lines, Limits { max_line, ..Limits::default() });
+        assert_eq!(history.message::<Jobs>(BlockKind::Jobs).jobs.len(), jobs);
+        let app: App = history.message(BlockKind::App);
+        let limit = app.limits["spark.history.fs.eventLog.maxLineLength"];
+        assert_eq!((limit as usize, app.end_time), (max_line, 40));
+    }
+}
+
 /// Spark takes any whole number. It then keeps no more than with 0.
 #[test]
 fn a_negative_limit_keeps_nothing_that_ended() {

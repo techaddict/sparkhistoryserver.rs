@@ -1,7 +1,8 @@
 //! What says that a history file has all of a log, so that the log can be deleted.
 mod common;
 use common::*;
-use shs_format::container::{FILE_NAME, Reader};
+use shs_format::container::{BlockKind, FILE_NAME, Reader, Writer, pack};
+use shs_format::proto::App;
 use shs_replay::convert::convert;
 use shs_replay::count::{Counts, in_file, in_log};
 use shs_replay::limits::Limits;
@@ -26,19 +27,25 @@ fn a_log_and_its_history_file_have_the_same_counts() {
         convert(&log, out.path(), &Limits::default()).unwrap();
         let [applications, jobs, stages, tasks] = expected;
         let expected = Counts { applications, jobs, stages, tasks };
-        assert_eq!(in_log(&log).unwrap(), expected, "{name}");
+        assert_eq!(in_log(&log, &App::default()).unwrap(), expected, "{name}");
         assert_eq!(in_file(&Reader::open(out.path()).unwrap()).unwrap(), expected, "{name}");
     }
 }
 
 /// What the log and its history file have.
 fn both(lines: &[String]) -> [anyhow::Result<Counts>; 2] {
+    both_with(lines, &Limits::default())
+}
+
+fn both_with(lines: &[String], limits: &Limits) -> [anyhow::Result<Counts>; 2] {
     let dir = tempfile::tempdir().unwrap();
     let (log, out) = (dir.path().join("app-1"), dir.path().join("out"));
     fs::write(&log, lines.join("\n")).unwrap();
     let log = EventLog::find(&log).unwrap();
-    convert(&log, &out, &Limits::default()).unwrap();
-    [in_log(&log), in_file(&Reader::open(&out).unwrap())]
+    convert(&log, &out, limits).unwrap();
+    let file = Reader::open(&out).unwrap();
+    let app = file.message(BlockKind::App, 0, 0).unwrap().unwrap();
+    [in_log(&log, &app), in_file(&file)]
 }
 
 fn fits(lines: &[String]) -> bool {
@@ -53,7 +60,7 @@ fn an_odd_log_can_be_complete() {
     let no_time = |line: String| line.replace(r#","Submission Time":5"#, "");
     let attempt = |line: String| line.replace(r#""Stage Attempt ID":0"#, r#""Stage Attempt ID":1"#);
     let stage = |id| [stage_start(id, ""), task_start(id, id), task_end(id, id), stage_end(id)];
-    let cases: [(&str, Vec<String>); 9] = [
+    let cases: [(&str, Vec<String>); 10] = [
         // When there is nothing to compute, or the stage can't be sent.
         ("submitted without a time", vec![no_time(stage_start(0, "")), no_time(stage_end(0))]),
         ("never submitted", vec![job_start(0, &[0, 1]), stage_start(1, ""), job_end(0)]),
@@ -66,6 +73,9 @@ fn an_odd_log_can_be_complete() {
         ("tasks without a stage", vec![task_start(7, 1), task_start(7, 2), task_end(7, 1)]),
         ("a task without a start", vec![stage_start(0, ""), task_end(0, 1), stage_end(0)]),
         ("a task without an end", vec![stage_start(0, ""), task_start(0, 1), stage_end(0)]),
+        ("a task that ends in another stage", {
+            vec![stage_start(0, ""), stage_start(1, ""), task_start(0, 1), task_end(1, 1)]
+        }),
         ("in another order", {
             vec![stage_end(0), task_end(0, 1), task_start(0, 1), stage_start(0, ""), job_end(0)]
                 .into_iter()
@@ -107,6 +117,38 @@ fn a_log_with_more_than_its_history_file_is_noticed() {
     assert!(error.contains("line 4: missing field"), "{error}");
 }
 
+/// The conversion leaves such a line out, whatever it is. So the counts can be the same.
+#[test]
+fn a_line_that_is_too_long_is_noticed() {
+    let long = format!(r#"{{"Event":"SparkListenerEnvironmentUpdate","x":"{}"}}"#, "x".repeat(900));
+    let job = job_start(1, &(0..20).collect::<Vec<_>>());
+    for line in [long, job] {
+        let lines = [app_start(), line.clone(), app_end()];
+        let with = |max_line| both_with(&lines, &Limits { max_line, ..Limits::default() });
+        let [log, file] = with(line.len());
+        assert_eq!(log.unwrap(), file.unwrap());
+        let [log, _] = with(line.len() - 1);
+        let error = log.unwrap_err().to_string();
+        assert!(error.contains("app-1 has a line of more than"), "{error}");
+        // Also at the end of the file.
+        let max_line = line.len() - 1;
+        let [log, _] = both_with(&lines[..2], &Limits { max_line, ..Limits::default() });
+        assert!(log.is_err());
+    }
+}
+
+/// Earlier versions did not write down that they stopped before the end of a log.
+#[test]
+fn a_file_of_an_earlier_version_is_not_taken_for_complete() {
+    let out = tempfile::tempdir().unwrap();
+    let mut writer = Writer::create(out.path()).unwrap();
+    let app = App { id: "app-1".into(), completed: true, ..App::default() };
+    writer.replace(BlockKind::App, 0, 0, &pack(&app).unwrap()).unwrap();
+    writer.finish().unwrap();
+    let error = in_file(&Reader::open(out.path()).unwrap()).unwrap_err().to_string();
+    assert!(error.contains("an earlier version made it"), "{error}");
+}
+
 /// Spark deletes these files after it made a compacted one, but it can be stopped before that.
 #[test]
 fn files_that_are_not_read_are_noticed() {
@@ -118,10 +160,11 @@ fn files_that_are_not_read_are_noticed() {
     write("events_1_app", &[app_start(), job_start(0, &[]), job_end(0)]).unwrap();
     write("events_1_app.compact", &[app_start()]).unwrap();
     write("events_2_app", &[app_end()]).unwrap();
-    let error = in_log(&EventLog::find(&folder).unwrap()).unwrap_err().to_string();
+    let count = || in_log(&EventLog::find(&folder).unwrap(), &App::default());
+    let error = count().unwrap_err().to_string();
     assert!(error.ends_with("has files that are not read, as another replaces them"), "{error}");
     fs::remove_file(folder.join("events_1_app")).unwrap();
-    let counts = in_log(&EventLog::find(&folder).unwrap()).unwrap();
+    let counts = count().unwrap();
     assert_eq!((counts.applications, counts.jobs), (1, 0));
 }
 
@@ -154,9 +197,13 @@ fn a_changed_log_is_noticed_and_a_deleted_one_leaves_nothing_but_what_is_not_its
     fs::write(folder.join("events_3_app"), "").unwrap();
     assert!(!log.is_unchanged().unwrap());
     fs::write(folder.join(".other"), "").unwrap();
-    log.delete().unwrap();
-    let left: Vec<_> = fs::read_dir(&folder).unwrap().map(|one| one.unwrap().file_name()).collect();
-    assert_eq!(left, [".other"]);
+    let left = || fs::read_dir(&folder).unwrap().map(|one| one.unwrap().file_name());
+    // Nobody has checked the new file, so all of the log stays.
+    let error = log.delete().unwrap_err().to_string();
+    assert!(error.ends_with("has files that were not there when it was checked"), "{error}");
+    assert_eq!(left().count(), files.len() + 2);
+    EventLog::find(&folder).unwrap().delete().unwrap();
+    assert_eq!(left().collect::<Vec<_>>(), [".other"]);
 }
 
 /// A stop can come after each file. What is left is then all of the log, or no log.

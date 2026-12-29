@@ -30,6 +30,7 @@ Spark shows only the newest jobs, stages, tasks and queries. We keep every row i
 - `spark.history.custom.executor.log.url`, which leads to the logs of executors
 - `spark.ui.proxyBase`, the path under which a proxy shows this server
 - `spark.ui.groupSQLSubExecutionEnabled`, which shows SQL queries below the one that started them
+- `spark.history.fs.eventLog.maxLineLength`, above which a line of a log is left out
 - `spark.sql.streaming.ui.retainedProgressUpdates` and `spark.sql.streaming.ui.enabledCustomMetricList`, for the charts of streaming queries
 
 The limits count when a log is converted. To use new ones for old jobs, stop the server, delete the folders of those jobs in the folder for history files, and start again. Their event logs must still be there.
