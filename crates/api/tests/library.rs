@@ -984,3 +984,73 @@ fn a_log_that_can_not_be_converted_leaves_no_folder() {
     server.refresh();
     assert!(server.problems().len() == 1 && !store.join("app").exists());
 }
+
+/// A server that was killed, or an older one that writes the same file, can leave such a file.
+#[test]
+fn a_new_history_file_that_can_not_be_opened_is_made_again() {
+    let (fake, base) = Fake::new();
+    let logs = base.join("logs");
+    fs::create_dir_all(fake.dir.path().join("logs")).unwrap();
+    fs::write(fake.dir.path().join("logs/app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let damage = |times: usize| {
+        let mut left = times;
+        fake.before(move |dir, asked| {
+            let file = dir.join("store/app/app.shs");
+            if asked == "list /store/app" && file.exists() {
+                fs::write(file, "half").unwrap();
+                left -= 1;
+            }
+            left == 0
+        });
+    };
+    damage(1);
+    let server = Server::new(&logs, base.join("store"), None);
+    assert!(server.refresh_well().attempt("app", None).is_none());
+    assert!(server.refresh_well().attempt("app", None).is_some());
+
+    // But not without end.
+    fs::remove_dir_all(fake.dir.path().join("store")).unwrap();
+    damage(100);
+    let server = Server::new(&logs, base.join("store"), None);
+    fake.asked.lock().unwrap().clear();
+    (0..6).for_each(|_| drop(server.refresh()));
+    let asked = fake.asked.lock().unwrap();
+    assert_eq!(asked.iter().filter(|asked| *asked == "open /logs/app").count(), 3);
+    assert_eq!(server.problems().len(), 1);
+}
+
+#[test]
+fn what_a_killed_server_left_goes_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, END].concat()).unwrap();
+    Server::new(&logs, &store, None).refresh_well();
+    let left = "app.shs.0123456789abcdef.tmp";
+    fs::create_dir(store.join("gone")).unwrap();
+    for name in ["app", "gone"] {
+        fs::write(store.join(name).join(left), "half").unwrap();
+    }
+    Server::new(&logs, &store, None).refresh_well();
+    assert!(store.join("app/app.shs").exists() && !store.join("app").join(left).exists());
+    assert!(!store.join("gone").exists());
+}
+
+/// Two servers can have read a different part of a log that was growing.
+#[test]
+fn a_history_file_with_other_blocks_is_opened_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (logs, store) = (dir.path().join("logs"), dir.path().join("store"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::write(logs.join("app"), [START, ENVIRONMENT, END].concat()).unwrap();
+    let server = Server::new(&logs, &store, None);
+    let used = server.refresh_well();
+    let mut writer = Writer::create_own(&store.join("app")).unwrap();
+    let app = &used.attempt("app", None).unwrap().reader;
+    let app = app.read(BlockKind::App, 0, 0).unwrap().unwrap();
+    writer.add(BlockKind::Tasks, 1, 0, b"more").unwrap();
+    writer.add(BlockKind::App, 0, 0, &app).unwrap();
+    writer.finish().unwrap();
+    assert!(server.keeper.renew(&used, "app", None));
+    assert!(!server.keeper.renew(&server.keeper.library(), "app", None));
+}

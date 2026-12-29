@@ -47,6 +47,9 @@ const PATIENCE: Patience =
 
 /// How long a page waits for a conversion before it tells how far that is.
 const SOON: Duration = Duration::from_secs(1);
+/// How often a history file is opened that was replaced while it was read. Several servers can do that
+/// for a running application.
+const TRIES: usize = 5;
 /// The client gives up before.
 const FOREVER: Duration = Duration::from_secs(86_400);
 
@@ -190,14 +193,14 @@ async fn answer_path(
     let is_api = path.starts_with("/api/");
     let patience = if is_api { FOREVER } else { SOON };
     let request = Arc::new((visit, path, uri, headers));
-    let mut again = true;
+    let mut tries = 1;
     loop {
         let library = match &needs {
             Some((id, attempt)) => server.keeper.ready(id, attempt.as_deref(), patience).await,
             None => server.keeper.library(),
         };
         let (site, request) = (server.site(library), request.clone());
-        let (needs, keeper) = (needs.clone().filter(|_| again), server.keeper.clone());
+        let (needs, keeper) = (needs.clone().filter(|_| tries < TRIES), server.keeper.clone());
         let work = move || {
             let (visit, path, uri, headers) = &*request;
             let query = uri.query().unwrap_or_default();
@@ -215,7 +218,7 @@ async fn answer_path(
         // Reading a large stage takes a while, so it must not hold up other requests.
         match tokio::task::spawn_blocking(work).await {
             Ok(Some(response)) => return response,
-            Ok(None) => again = false,
+            Ok(None) => tries += 1,
             Err(_) => {
                 let plain = [(header::CONTENT_TYPE, "text/plain")];
                 return (StatusCode::INTERNAL_SERVER_ERROR, plain, "").into_response();

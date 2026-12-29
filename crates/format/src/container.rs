@@ -8,16 +8,20 @@ use crate::proto::{BlockRef, Index, SharedBlock};
 use crate::sizes::{Known, decode};
 use anyhow::{Context, Result, bail, ensure};
 use prost::Message;
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Display;
-use std::fs::{File, Permissions};
+use std::fs::{File, Permissions, TryLockError};
+use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::ops::RangeInclusive;
-use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
+use std::time::Duration;
 use zstd::bulk::{Compressor, Decompressor};
 
 const MAGIC: &[u8; 4] = b"SHSF";
@@ -36,6 +40,13 @@ pub const INDEX_NAME: &str = "index.shs";
 const PART_START: &str = "part-";
 /// `index.shs` while it is written.
 pub const INDEX_TEMP_NAME: &str = "index.shs.tmp";
+/// `app.shs` while a server makes it from an event log, with a number between these. Several servers
+/// can do that in the same folder at the same time.
+const OWN_START: &str = "app.shs.";
+const OWN_END: &str = ".tmp";
+/// A temporary file that did not change for so long is left from a writer that was killed. This is
+/// for where that can't be found out with a lock.
+const LEFT_OVER: Duration = Duration::from_hours(24);
 const ZSTD_LEVEL: i32 = 3;
 /// The most that a message may take unpacked: this much, or so many times its packed size. The
 /// jobs and stages of an application with the same long description pack very well.
@@ -98,12 +109,12 @@ pub fn progress_id(query: u32, block: u32) -> i64 {
 
 /// Writes one `app.shs`. The file only appears under its real name after `finish`. Without that,
 /// nothing is left of it, unless `save` was used.
-/// Only one writer may use a folder at a time.
+/// Only one writer of `create` may use a folder at a time, but any number of `create_own`.
 pub struct Writer {
     out: BufWriter<File>,
     /// Where `out` is among the files of the index.
     file: u32,
-    name: &'static str,
+    name: Cow<'static, str>,
     dir: PathBuf,
     offset: u64,
     /// A long application has millions, and this grows without copying all of them.
@@ -138,7 +149,7 @@ impl Drop for Writer {
             self.name == PART_NAME && !matches!(self.dir.join(INDEX_NAME).try_exists(), Ok(false));
         if !self.finished && !saved {
             // There may be an error to report already, and the next writer starts the file over.
-            let _ = std::fs::remove_file(self.dir.join(self.name));
+            let _ = std::fs::remove_file(self.dir.join(&*self.name));
         }
     }
 }
@@ -162,12 +173,48 @@ impl Writer {
         Self::start(dir, PART_NAME)
     }
 
+    /// Like `create`, but the file has a name that no other writer uses until it is complete. This
+    /// can't `save`, and leaves alone what others did in the folder, but for what is left of killed
+    /// ones.
+    pub fn create_own(dir: &Path) -> Result<Self> {
+        remove_left_overs(dir);
+        // Another server can remove the folder while it is empty, and then either step fails.
+        let is_race = |error: &std::io::Error| {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists)
+        };
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match std::fs::create_dir_all(dir) {
+                Err(error) if is_race(&error) && tries < 100 => continue,
+                made => made.with_context(|| format!("create {}", dir.display()))?,
+            }
+            let name = format!("{OWN_START}{:016x}{OWN_END}", RandomState::new().hash_one(0));
+            let path = dir.join(&name);
+            let file = match options().create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(error) if is_race(&error) && tries < 100 => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("create {}", path.display()));
+                }
+            };
+            // Tells the others that the file is in use, until we end or are killed. One of them can
+            // have taken it for a left-over before that.
+            let locked = !matches!(file.try_lock(), Err(TryLockError::WouldBlock));
+            if (locked && file.metadata()?.nlink() > 0) || tries == 100 {
+                return Self::with_file(file, dir, name.into());
+            }
+        }
+    }
+
     fn start(dir: &Path, name: &'static str) -> Result<Self> {
         let path = dir.join(name);
-        let mut options = File::options();
-        // As Spark does for event logs. From the start, so that nobody else can open it before.
-        options.read(true).write(true).create(true).truncate(true).mode(0o660);
-        let file = options.open(&path).with_context(|| format!("create {}", path.display()))?;
+        let file = options().create(true).truncate(true).open(&path);
+        let file = file.with_context(|| format!("create {}", path.display()))?;
+        Self::with_file(file, dir, name.into())
+    }
+
+    fn with_file(file: File, dir: &Path, name: Cow<'static, str>) -> Result<Self> {
         // Again, whatever the umask is. Not every disk can do it.
         let _ = file.set_permissions(Permissions::from_mode(0o660));
         let mut out = BufWriter::new(file);
@@ -196,6 +243,7 @@ impl Writer {
         &mut self,
         readable: impl IntoIterator<Item = (BlockKind, u64, u64)>,
     ) -> Result<Self> {
+        ensure!(self.name == PART_NAME, "readers would not find {}", self.name);
         self.out.flush()?;
         let mut save = Self::start(&self.dir, INDEX_TEMP_NAME)?;
         save.file = 1;
@@ -301,13 +349,54 @@ impl Writer {
         }
         self.out.get_ref().sync_all()?;
         let target = self.dir.join(if saved { INDEX_NAME } else { FILE_NAME });
-        std::fs::rename(self.dir.join(self.name), target)?;
+        std::fs::rename(self.dir.join(&*self.name), target)?;
         self.finished = true;
-        if !saved {
+        if self.name == PART_NAME {
             // From when the application was running, if it was saved then.
             let _ = std::fs::remove_file(self.dir.join(INDEX_NAME));
         }
         Ok(())
+    }
+}
+
+/// As Spark does for event logs. From the start, so that nobody else can open the file before.
+fn options() -> std::fs::OpenOptions {
+    let mut options = File::options();
+    options.read(true).write(true).mode(0o660);
+    options
+}
+
+/// Removes what is left in a folder of killed writers, but nothing that a reader needs or that a
+/// living writer uses, also one of another server. Then removes the folder if it is empty.
+pub fn remove_left_overs(dir: &Path) {
+    // Nobody reads these files, so all of this may fail.
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    let mut removed = false;
+    for file in files.flatten() {
+        let (name, path) = (file.file_name(), file.path());
+        let is_own = name.to_str().is_some_and(|name| {
+            let number = name.strip_prefix(OWN_START).and_then(|name| name.strip_suffix(OWN_END));
+            number.is_some_and(|number| number.len() == 16)
+        });
+        // Older servers use `app.shs.tmp` without a lock. With an index, it is what was saved.
+        let is_part = name == PART_NAME && matches!(dir.join(INDEX_NAME).try_exists(), Ok(false));
+        if !is_own && !is_part {
+            continue;
+        }
+        let Ok(file) = open_file(&path) else { continue };
+        let is_old = || {
+            let modified = file.metadata().and_then(|meta| meta.modified());
+            modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > LEFT_OVER))
+        };
+        let is_left = match file.try_lock() {
+            Ok(()) => is_own || is_old(),
+            Err(TryLockError::WouldBlock) => false,
+            Err(TryLockError::Error(_)) => is_old(),
+        };
+        removed |= is_left && std::fs::remove_file(&path).is_ok();
+    }
+    if removed {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -404,6 +493,11 @@ impl Reader {
         }
         let files = Files::Remote { dir: dir.clone(), parts: RwLock::new(parts), index };
         Ok(Self { files, blocks, advice: "" })
+    }
+
+    /// Whether both are of the same file, or of two with the same blocks.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.blocks == other.blocks
     }
 
     /// Returns `None` when the job has no such block.

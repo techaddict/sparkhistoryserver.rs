@@ -56,7 +56,7 @@ pub fn convert_counted(
     limits: &Limits,
     read: &Arc<AtomicU64>,
 ) -> Result<Stats> {
-    let mut writer = Writer::create(out_dir)?;
+    let mut writer = Writer::create_own(out_dir)?;
     let mut state = State::new(log, limits.clone());
     let mut stats = Stats::default();
     let threads = rayon::current_num_threads();

@@ -8,7 +8,7 @@ use crate::queue::{Queue, Task};
 use crate::settings::Settings;
 use crate::written::Written;
 use anyhow::{Context, Error, Result};
-use shs_format::container::FILE_NAME;
+use shs_format::container::{FILE_NAME, remove_left_overs};
 use shs_format::place::{Entry, Place, is_away, is_not_found};
 use shs_format::proto::App;
 use shs_replay::convert::{convert_counted, read_start};
@@ -38,6 +38,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 /// A log that keeps growing is not converted again before this many times the last conversion's time
 /// went by.
 const REST: u32 = 5;
+/// How often a log is converted when its new history file can't be opened. Someone can have deleted
+/// it, or an older server, which gives its temporary file no name of its own, can have replaced it.
+const TRIES: usize = 3;
 
 type Report = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -98,6 +101,8 @@ struct Log {
     again: bool,
     /// How often the storage gave no answer for it.
     missed: usize,
+    /// How often its new history file could not be opened.
+    unusable: usize,
     /// What was reported last.
     told: Option<String>,
 }
@@ -412,6 +417,14 @@ impl Keeper {
                 remove_old(&self.store.join(old), &new);
             }
         }
+        // Of servers that were killed.
+        if self.store.local().is_some() {
+            at_once(stored.into_iter().collect(), |name| {
+                if let Some(dir) = self.store.join(name).local() {
+                    remove_left_overs(dir);
+                }
+            });
+        }
         // Also those that failed before, and those of which a conversion missed the change.
         let known = self.known();
         self.queue.add(known.logs.iter().filter_map(|(name, log)| log.due(name)).collect());
@@ -626,6 +639,11 @@ impl Keeper {
 
     fn failed(&self, entry: &mut Log, name: &OsStr, log: &EventLog, error: &Error, away: bool) {
         let shown = name.to_string_lossy();
+        if error.is::<Unusable>() && entry.unusable + 1 < TRIES {
+            entry.unusable += 1;
+            entry.again = true;
+            return;
+        }
         entry.again = can_pass(error);
         // Once can be because the storage was away for a moment, or because Spark renamed the log. Then
         // the next look finds out.
@@ -670,7 +688,10 @@ impl Keeper {
                 stats
             }
         };
-        Ok((open_converted(&dir)?, stats.stopped))
+        match open_converted(&dir) {
+            Err(error) if !is_away(&error) => Err(error.context(Unusable)),
+            app => Ok((app?, stats.stopped)),
+        }
     }
 
     /// All of these are in one folder, so that `stop` can remove them.
@@ -755,7 +776,8 @@ impl Keeper {
             return true;
         }
         match opened {
-            Ok(app) if app.info == used.info => return false,
+            // Another server can have made the same from a log that grew while it was read.
+            Ok(app) if app.info == used.info && app.reader.is_same(&used.reader) => return false,
             Ok(app) => {
                 let of = one.log.clone().filter(|log| fits(&app.info, log));
                 one.converted = Some(Converted::new(app, of, &self.settings));
@@ -772,6 +794,16 @@ impl Keeper {
         }
         self.show(&mut known);
         true
+    }
+}
+
+/// For the error of a new history file that can't be opened.
+#[derive(Debug)]
+struct Unusable;
+
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(out, "the new history file can't be used")
     }
 }
 

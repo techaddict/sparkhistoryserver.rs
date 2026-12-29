@@ -1,7 +1,7 @@
 mod common;
 
 use common::Fake;
-use shs_format::container::{BlockKind, Reader, Writer, pack};
+use shs_format::container::{BlockKind, Reader, Writer, pack, remove_left_overs};
 use shs_format::place::Place;
 use shs_format::proto::{App, JobData, Jobs, RddGraph, SharedBlock, SqlDetail, StageId, Stages};
 use std::fs;
@@ -586,4 +586,93 @@ fn odd_files_on_other_storage_are_errors() {
     fs::File::create(real.join("index.shs")).unwrap().set_len(1 << 40).unwrap();
     let error = Reader::open(&base).err().unwrap().to_string();
     assert!(error.contains("index.shs is over 1024 MB"), "{error}");
+}
+
+/// Two servers can convert the same event log at the same time.
+#[test]
+fn several_writers_can_use_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |text: &[u8]| {
+        let mut writer = Writer::create_own(dir.path()).unwrap();
+        writer.add(BlockKind::Tasks, 1, 0, text).unwrap();
+        writer
+    };
+    let read = || Reader::open(dir.path()).unwrap().read(BlockKind::Tasks, 1, 0).unwrap().unwrap();
+    let (first, second, third) = (write(b"first"), write(b"second"), write(b"third"));
+    first.finish().unwrap();
+    assert_eq!(read(), b"first");
+    second.finish().unwrap();
+    assert_eq!(read(), b"second");
+    // One that fails takes nothing from the others.
+    drop(third);
+    assert_eq!(read(), b"second");
+    let mut own = write(b"own");
+    assert!(own.save([]).is_err());
+    drop(own);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn what_is_left_of_a_killed_writer_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().join("app");
+    let names = || {
+        let names = fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name());
+        let mut names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+        names.sort();
+        names
+    };
+    let living = Writer::create_own(&dir).unwrap();
+    let mut expected = names();
+    let killed = "app.shs.0123456789abcdef.tmp";
+    fs::write(dir.join(killed), "half").unwrap();
+    fs::write(dir.join("app.shs.my.tmp"), "not ours").unwrap();
+    // An older server can still write this one.
+    fs::write(dir.join("app.shs.tmp"), "half").unwrap();
+    expected.extend(["app.shs.my.tmp", "app.shs.tmp"].map(String::from));
+    expected.sort();
+    remove_left_overs(&dir);
+    assert_eq!(names(), expected);
+    let part = fs::OpenOptions::new().append(true).open(dir.join("app.shs.tmp")).unwrap();
+    let day = std::time::Duration::from_hours(25);
+    part.set_modified(std::time::SystemTime::now() - day).unwrap();
+    // What our plugin saved is all there is of a killed application.
+    fs::write(dir.join("index.shs"), "").unwrap();
+    remove_left_overs(&dir);
+    assert!(dir.join("app.shs.tmp").exists());
+    fs::remove_file(dir.join("index.shs")).unwrap();
+    remove_left_overs(&dir);
+    assert!(!dir.join("app.shs.tmp").exists());
+
+    drop(living);
+    fs::remove_file(dir.join("app.shs.my.tmp")).unwrap();
+    fs::write(dir.join(killed), "half").unwrap();
+    remove_left_overs(&dir);
+    assert!(!dir.exists());
+}
+
+/// Each removes what looks like a left-over, and the folder when it is empty.
+#[test]
+fn writers_that_start_and_fail_at_once_do_not_disturb_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().join("app");
+    std::thread::scope(|scope| {
+        for number in 0..4 {
+            let dir = &dir;
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    let mut writer = Writer::create_own(dir).unwrap();
+                    writer.add(BlockKind::Tasks, 1, 0, b"text").unwrap();
+                    if number == 0 {
+                        writer.finish().unwrap();
+                        fs::remove_file(dir.join("app.shs")).unwrap();
+                    } else {
+                        drop(writer);
+                    }
+                    let _ = fs::remove_dir(dir);
+                }
+            });
+        }
+    });
+    assert!(!dir.exists());
 }
