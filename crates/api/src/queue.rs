@@ -1,8 +1,7 @@
 //! The event logs that wait for their conversion, and those that are converted now.
 use shs_replay::log::EventLog;
 use std::cmp::Reverse;
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -37,7 +36,10 @@ pub struct Queue {
 
 #[derive(Default)]
 struct Tasks {
-    waiting: Vec<Task>,
+    /// There can be very many, so nothing that a request does may look at all of them.
+    waiting: BTreeMap<Place, Task>,
+    /// Where each log is in `waiting`.
+    places: HashMap<OsString, Place>,
     running: Vec<Task>,
     asked: u64,
     /// While the storage is away.
@@ -46,27 +48,51 @@ struct Tasks {
     found: usize,
 }
 
-impl Tasks {
-    /// Those that someone asked for are first, then the logs of applications that have ended, and of
-    /// them the newest. What failed before must not keep us from the others.
-    fn sort(&mut self) {
-        self.waiting.sort_by_cached_key(|task| {
-            let asked = task.asked.unwrap_or(u64::MAX);
-            let log = &task.log;
-            (asked, task.tried, !log.completed, Reverse(log.modified), task.name.clone())
-        });
-    }
+/// Those that someone asked for are first, then the logs of applications that have ended, and of them
+/// the newest. What failed before must not keep us from the others.
+type Place = (u64, bool, bool, Reverse<i64>, OsString);
 
+impl Task {
+    fn place(&self) -> Place {
+        let asked = self.asked.unwrap_or(u64::MAX);
+        let log = &self.log;
+        (asked, self.tried, !log.completed, Reverse(log.modified), self.name.clone())
+    }
+}
+
+impl Tasks {
     fn next(&mut self, asked: bool) -> Option<Task> {
+        if self.paused {
+            return None;
+        }
         // One that changed while it is converted waits until that is done.
-        let free = |task: &Task| {
-            !self.running.iter().any(|running| running.name == task.name)
-                && (!asked || task.asked.is_some())
-        };
-        let at = self.waiting.iter().position(free).filter(|_| !self.paused)?;
-        let task = self.waiting.remove(at);
+        let is_free = |task: &&Task| !self.running.iter().any(|running| running.name == task.name);
+        let mut first = self.waiting.values().take_while(|task| !asked || task.asked.is_some());
+        let task = first.find(is_free)?.clone();
+        self.take(&task.name);
         self.running.push(task.clone());
         Some(task)
+    }
+
+    fn put(&mut self, task: Task) {
+        let place = task.place();
+        self.places.insert(task.name.clone(), place.clone());
+        self.waiting.insert(place, task);
+    }
+
+    fn take(&mut self, name: &OsStr) -> Option<Task> {
+        self.waiting.remove(&self.places.remove(name)?)
+    }
+
+    fn add(&mut self, name: OsString, log: Arc<EventLog>, tried: bool) {
+        if self.running.iter().any(|task| task.name == name && task.log == log) {
+            return;
+        }
+        let task = match self.take(&name) {
+            Some(task) => Task { log, tried, ..task },
+            None => Task { name, log, asked: None, tried, read: Arc::default() },
+        };
+        self.put(task);
     }
 }
 
@@ -79,53 +105,48 @@ impl Queue {
     /// whether the storage gave no answer for it the last time.
     pub fn add(&self, logs: Vec<(OsString, Arc<EventLog>, bool)>) {
         let mut tasks = self.lock();
-        // Each look adds all that still wait, which can be very many.
-        let names = tasks.waiting.iter().enumerate();
-        let mut places: HashMap<_, _> = names.map(|(at, task)| (task.name.clone(), at)).collect();
         for (name, log, tried) in logs {
-            let same = |task: &Task| task.name == name && task.log == log;
-            if tasks.running.iter().any(same) {
-                continue;
-            }
-            match places.entry(name.clone()) {
-                Entry::Occupied(at) => {
-                    let task = &mut tasks.waiting[*at.get()];
-                    (task.log, task.tried) = (log, tried);
-                }
-                Entry::Vacant(place) => {
-                    place.insert(tasks.waiting.len());
-                    let read = Arc::default();
-                    tasks.waiting.push(Task { name, log, asked: None, tried, read });
-                }
-            }
+            tasks.add(name, log, tried);
         }
-        tasks.sort();
         self.changed.notify_all();
     }
 
     /// Puts a log before all that nobody asked for.
     pub fn ask(&self, name: &OsStr, log: &Arc<EventLog>) {
-        if self.position(name).is_none() {
-            self.add(vec![(name.to_owned(), log.clone(), false)]);
-        }
         let mut tasks = self.lock();
         let tasks = &mut *tasks;
-        let all = tasks.running.iter_mut().chain(&mut tasks.waiting);
-        let before = tasks.asked;
-        for task in all.filter(|task| task.name == name && task.asked.is_none()) {
-            tasks.asked += 1;
-            task.asked = Some(tasks.asked);
+        let mut asked = tasks.asked;
+        let is_running = tasks.running.iter().any(|task| task.name == name);
+        if !is_running && !tasks.places.contains_key(name) {
+            tasks.add(name.to_owned(), log.clone(), false);
         }
         // Everyone who waits asks again after each change, and there can be very many.
-        if tasks.asked > before {
-            tasks.sort();
+        if let Some(task) = tasks.running.iter_mut().find(|task| task.name == name)
+            && task.asked.is_none()
+        {
+            asked += 1;
+            task.asked = Some(asked);
+        }
+        if tasks.places.get(name).is_some_and(|(asked, ..)| *asked == u64::MAX)
+            && let Some(task) = tasks.take(name)
+        {
+            asked += 1;
+            tasks.put(Task { asked: Some(asked), ..task });
             self.changed.notify_all();
         }
+        tasks.asked = asked;
+    }
+
+    /// Takes out a log that needs no conversion after all.
+    pub fn forget(&self, name: &OsStr) {
+        self.lock().take(name);
     }
 
     /// Takes out what is waiting and not in `there`, as those logs are gone.
     pub fn keep(&self, there: impl Fn(&OsStr) -> bool) {
-        self.lock().waiting.retain(|task| there(&task.name));
+        let mut tasks = self.lock();
+        tasks.waiting.retain(|_, task| there(&task.name));
+        tasks.places.retain(|name, _| there(name));
     }
 
     /// Waits for a log to convert, with `asked` for one that someone asked for. `finish` must follow.
@@ -180,6 +201,8 @@ impl Queue {
             let read = task.read.load(Ordering::Relaxed);
             return Some(Position::Runs(read.min(task.log.size), task.log.size));
         }
-        tasks.waiting.iter().position(|task| task.name == name).map(Position::Waits)
+        // Mostly someone asked for it, and then few come before it.
+        let place = tasks.places.get(name)?;
+        Some(Position::Waits(tasks.waiting.range(..place).count()))
     }
 }

@@ -86,4 +86,19 @@ fn many_logs_are_added_again_fast() {
     // Comparing each with each takes far longer.
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     assert_eq!(queue.len(), 50_000);
+
+    // Nor may taking them out and asking for them take longer when there are many.
+    let start = Instant::now();
+    for number in 0..1000 {
+        let name = format!("application_1700000000000_{number}");
+        let log = log(&name, number);
+        queue.ask(name.as_ref(), &log);
+        queue.ask(name.as_ref(), &log);
+        assert_eq!(queue.position(name.as_ref()), Some(Position::Waits(number as usize)));
+    }
+    for number in 0..50_000 {
+        let expected = if number < 1000 { number } else { 50_999 - number };
+        assert_eq!(next(&queue), format!("application_1700000000000_{expected}"));
+    }
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
 }
