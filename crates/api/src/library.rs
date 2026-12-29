@@ -286,6 +286,29 @@ pub fn keep_apart(store: &Place, written: &Place) -> Result<()> {
     Ok(())
 }
 
+/// Fails when history files would go into a folder of event logs or into a rolling log. Another folder
+/// among the logs is fine, as neither Spark nor we look for logs there.
+pub fn keep_out(store: &Place, logs: &Folders) -> Result<()> {
+    for folder in logs.iter() {
+        let (store, logs) = match (store.local(), folder.place.local()) {
+            (Some(store), Some(logs)) => ((&real(store)?).into(), (&real(logs)?).into()),
+            _ => (store.clone(), folder.place.clone()),
+        };
+        // The one right in the folder of the logs.
+        let above = std::iter::successors(Some(store.clone()), Place::parent);
+        let mut above = above.take_while(|place| place.is_in(&logs));
+        let is_in_log = above.any(|place| {
+            place.parent().as_ref() == Some(&logs) && place.name().starts_with("eventlog_v2_")
+        });
+        ensure!(
+            store != logs && !is_in_log,
+            "the folder for history files, {store}, is among the event logs in {}. Use one of its own",
+            folder.address
+        );
+    }
+    Ok(())
+}
+
 /// The path without links, also when its end is not there yet.
 fn real(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;

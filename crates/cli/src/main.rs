@@ -3,7 +3,7 @@ use rustix::fs::statfs;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use shs_api::folders::Folders;
 use shs_api::keeper::Keeper;
-use shs_api::library::keep_apart;
+use shs_api::library::{keep_apart, keep_out};
 use shs_api::settings::Settings as ApiSettings;
 use shs_api::{caught, report};
 use shs_format::columns::{METRICS, TASK_ID, metric};
@@ -200,6 +200,7 @@ fn run_serve(
     }
     // Spark's scripts set it.
     web.log_dir = std::env::var("SPARK_LOG_DIR").ok().filter(|dir| !dir.is_empty());
+    keep_out(&store, &logs)?;
     // On S3 and HDFS most of the threads only wait.
     let remote = store.local().is_none() || logs.iter().any(|logs| logs.place.local().is_none());
     let keeper = Keeper::new(logs, store, written, limits, api, report)?;

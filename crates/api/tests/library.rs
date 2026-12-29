@@ -7,7 +7,7 @@ use serde_json::Value;
 use shs_api::folders::Folders;
 use shs_api::get;
 use shs_api::keeper::Keeper;
-use shs_api::library::{Later, Library, keep_apart};
+use shs_api::library::{Later, Library, keep_apart, keep_out};
 use shs_api::settings::Settings;
 use shs_format::container::{BlockKind, LEFT_OVER, PART_NAME, Writer};
 use shs_format::place::Place;
@@ -394,6 +394,43 @@ fn the_plugin_and_the_converted_logs_have_their_own_folders() {
     assert!(keep_apart(&remote.join("a"), &remote.join("a")).is_err());
     assert!(keep_apart(&remote.join("a"), &remote.join("b")).is_ok());
     assert!(keep_apart(&remote.join("a"), &"/a".into()).is_ok());
+}
+
+/// A history file would go into the folder of its rolling log, and could not be made for a log in one
+/// file. When a log is deleted, what is in its folder goes with it or stays alone.
+#[test]
+fn history_files_have_a_place_that_is_no_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    fs::create_dir(base.join("logs")).unwrap();
+    std::os::unix::fs::symlink("logs", base.join("link")).unwrap();
+    let (_, remote) = Fake::new();
+    let logs = [("logs", base.join("logs")), ("more", base.join("more"))];
+    let mut logs: Vec<_> =
+        logs.iter().map(|(name, path)| (path.into(), name.to_string())).collect();
+    logs.push((remote.join("logs"), "remote".into()));
+    let logs = Folders::new(logs, None).unwrap();
+    for (store, fine) in [
+        ("logs", false),
+        ("more", false),
+        ("link/../logs/", false),
+        ("link", false),
+        ("logs/eventlog_v2_app", false),
+        ("link/eventlog_v2_app/store", false),
+        // Spark and we look for logs only right in the folder, and leave out other folders.
+        ("logs/store", true),
+        ("logs/.store", true),
+        ("logs/store/eventlog_v2_app", true),
+        (".", true),
+        ("store", true),
+    ] {
+        assert_eq!(keep_out(&(&base.join(store)).into(), &logs).is_ok(), fine, "{store}");
+        if store != "." && !store.contains("link") {
+            let store = remote.join(store.trim_end_matches('/'));
+            let fine = fine || store == remote.join("more");
+            assert_eq!(keep_out(&store, &logs).is_ok(), fine, "{store}");
+        }
+    }
 }
 
 #[test]
