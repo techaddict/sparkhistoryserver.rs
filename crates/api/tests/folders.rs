@@ -548,6 +548,22 @@ fn of_two_logs_with_the_same_time_the_one_that_ended_counts() {
     assert_eq!(ended(&site.start()), (true, false));
 }
 
+/// Copies in one folder, such as from an archive.
+#[test]
+fn of_a_finished_and_an_unfinished_log_with_the_same_time_the_finished_one_is_shown() {
+    let whole = log("a", "a");
+    let start = whole.lines().next().unwrap().to_owned() + "\n";
+    let site = Site::new(&[]);
+    site.write("one/a", &whole, 0);
+    site.write("one/a.inprogress", &start, 0);
+    fs::create_dir(site.path("two")).unwrap();
+    let keeper = site.start();
+    refresh(&keeper);
+    let library = refresh(&keeper);
+    let one = library.find("a", None).unwrap();
+    assert!(one.app.as_ref().unwrap().info.log_completed);
+}
+
 #[test]
 fn a_renamed_log_without_the_end_removes_no_history_file_that_has_it() {
     let site = Site::new(&[]);

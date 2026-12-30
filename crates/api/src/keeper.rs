@@ -1042,7 +1042,9 @@ impl Keeper {
             // A killed run can have left one with the same ID as a later run.
             let alone = one.converted.as_ref().filter(|_| one.log.is_none());
             let alone = alone.map(|made| made.info.log_modified);
-            (one.log.is_some(), one.log.as_ref().map(|log| Reverse(log.modified)), alone, *name)
+            // Of the same age, the finished one.
+            let state = one.log.as_ref().map(|log| (Reverse(log.modified), log.completed));
+            (one.log.is_some(), state, alone, *name)
         });
         for (name, one) in logs {
             let (info, app) = match (&one.converted, &one.start) {
