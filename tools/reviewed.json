@@ -94,5 +94,13 @@
     "spark": "^Error 400 .*(base64|unit|bits)",
     "ours": "^Error 400 userId must be a base64url-encoded string\\.$",
     "reason": "The words of the error for an address that no page links to."
+  },
+  {
+    "parts": ["browser"],
+    "path": "/environment/$",
+    "what": "^open, in the column \"Default Value\"$",
+    "spark": "^\\s*file:/\\S*/spark-warehouse\\s*$",
+    "ours": "^\\s*spark-warehouse\\s*$",
+    "reason": "The default of spark.sql.warehouse.dir for a job that sets it. Spark's server shows the folder where the server itself was started."
   }
 ]

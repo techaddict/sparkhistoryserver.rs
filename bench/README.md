@@ -54,6 +54,16 @@ It never changes or deletes a log. It converts each log, opens it with a new ser
 
 The history file of a small log can be larger than the log: up to 2.5 times for logs of a few KB, and about the same from 150 KB. So the size is a target only for logs above 1 MB.
 
+## Large logs from a real one
+
+`repeat_log.py` makes a large log out of a real one, as if the application had run its queries and jobs again and again. Unlike `large_log.py`, it takes any log of Spark 2 or later, also with adaptive plans, and gives accumulators new IDs too. It needs the `zstandard` package.
+
+```bash
+/tmp/shs-venv/bin/python bench/repeat_log.py <event log> 150 /tmp/shs-real
+```
+
+Public logs of whole TPC-DS runs on real clusters are in the tests of [NVIDIA's Spark tools](https://github.com/NVIDIA/cudf-spark-tools), in `user_tools/tests/spark_rapids_tools_e2e/resources/event_logs/onprem/nds/power/eventlogs`.
+
 ## Results
 
 The finished program, on 2026-12-29 with `bench/targets.py`:
