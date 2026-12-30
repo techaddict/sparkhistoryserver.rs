@@ -1,9 +1,10 @@
-//! Jobs, stages or queries that ended. While an application runs, only the newest are kept as they
-//! are. The others are compressed, already as pieces of the block that they end up in.
+//! Jobs, stages or queries that ended. Only the newest are kept as they are. The others are compressed,
+//! already as pieces of the block that they end up in.
 use anyhow::{Context, Result};
 use prost::Message;
-use shs_format::container::{BlockKind, Writer, pack, unpack};
+use shs_format::container::{BlockKind, HIDDEN, Writer, pack, unpack};
 use shs_format::proto::{JobData, Jobs, SqlExecution, SqlExecutions, StageData, Stages};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -157,8 +158,8 @@ impl<K: Ord + Copy, R: Row> Ended<K, R> {
         self.pieces.remove(&first).map(|piece| piece.keys.clone())
     }
 
-    /// Writes the block with all rows. `last` makes the message with the newest ones, which can have
-    /// more than them.
+    /// Writes a block with the rows that Spark still has, and another one with the others if there are any.
+    /// `last` makes the message with the newest rows, which can have more than them.
     pub fn write(
         mut self,
         kind: BlockKind,
@@ -171,23 +172,43 @@ impl<K: Ord + Copy, R: Row> Ended<K, R> {
             let late = std::mem::replace(&mut self.rows, newest);
             self.add(late)?;
         }
-        let mark = |keys: &[K], rows: &mut [R]| {
-            for (key, row) in keys.iter().zip(rows) {
-                row.set_dropped(!is_kept(key));
-            }
-        };
-        for piece in self.pieces.values_mut().filter(|piece| !piece.dropped) {
-            let mut rows = R::rows(unpack(&piece.bytes)?);
-            mark(&piece.keys, &mut rows);
-            let bytes = pack(&R::all(rows))?;
-            *piece = Arc::new(Piece { keys: Vec::new(), dropped: false, bytes });
-        }
-        let (keys, mut rows): (Vec<K>, Vec<R>) = self.rows.into_iter().unzip();
-        mark(&keys, &mut rows);
-        let last = pack(&last(rows))?;
         // Compressed parts of a message, one after another, are the compressed message.
-        let pieces = self.pieces.values().map(|piece| &piece.bytes[..]);
-        writer.add_pieces(kind, &pieces.chain([&last[..]]).collect::<Vec<_>>())
+        let (mut shown, mut hidden) = (Vec::new(), Vec::new());
+        let mut hide = |mut rows: Vec<R>| -> Result<()> {
+            if !rows.is_empty() {
+                rows.iter_mut().for_each(|row| row.set_dropped(true));
+                hidden.push(Cow::Owned(pack(&R::all(rows))?));
+            }
+            Ok(())
+        };
+        let split = |keys: &[K], rows: Vec<R>| {
+            let (kept, dropped): (Vec<_>, Vec<_>) =
+                keys.iter().zip(rows).partition(|(key, _)| is_kept(key));
+            let rows = |found: Vec<(&K, R)>| found.into_iter().map(|(_, row)| row).collect();
+            (rows(kept), rows(dropped))
+        };
+        for piece in self.pieces.values().filter(|piece| !piece.dropped) {
+            let (kept, dropped): (Vec<R>, _) = split(&piece.keys, R::rows(unpack(&piece.bytes)?));
+            hide(dropped)?;
+            if !kept.is_empty() {
+                shown.push(pack(&R::all(kept))?);
+            }
+        }
+        let (keys, rows): (Vec<K>, Vec<R>) = self.rows.into_iter().unzip();
+        let (kept, dropped) = split(&keys, rows);
+        hide(dropped)?;
+        shown.push(pack(&last(kept))?);
+        hidden.extend(
+            self.pieces.values().filter(|piece| piece.dropped).map(|p| Cow::Borrowed(&p.bytes[..])),
+        );
+        if !hidden.is_empty() {
+            writer.add_pieces(
+                kind,
+                HIDDEN,
+                &hidden.iter().map(|part| &**part).collect::<Vec<_>>(),
+            )?;
+        }
+        writer.add_pieces(kind, 0, &shown.iter().map(|part| &part[..]).collect::<Vec<_>>())
     }
 }
 
@@ -209,8 +230,16 @@ mod tests {
         ended.clone().write(BlockKind::Jobs, kept, all, &mut writer).unwrap();
         writer.finish().unwrap();
         let reader = Reader::open(dir.path()).unwrap();
-        let all: Jobs = reader.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
-        all.jobs.into_iter().map(|job| (job.job_id, job.name, job.dropped)).collect()
+        let shown: Jobs = reader.message(BlockKind::Jobs, 0, 0).unwrap().unwrap();
+        let hidden: Jobs = reader.message(BlockKind::Jobs, HIDDEN, 0).unwrap().unwrap_or_default();
+        assert!(
+            shown.jobs.is_sorted_by_key(|job| job.job_id)
+                && shown.jobs.iter().all(|job| !job.dropped)
+        );
+        assert!(hidden.jobs.iter().all(|job| job.dropped));
+        let mut all = [hidden.jobs, shown.jobs].concat();
+        all.sort_by_key(|job| job.job_id);
+        all.into_iter().map(|job| (job.job_id, job.name, job.dropped)).collect()
     }
 
     #[test]

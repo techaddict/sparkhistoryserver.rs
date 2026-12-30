@@ -58,12 +58,18 @@ impl<'de> Deserialize<'de> for Accumulables {
                     {
                         list.updates.push((raw.id, text(update).parse().ok()));
                     }
+                    // Spark reads a list in one of its own metrics, and shows an empty one as this.
+                    let own = raw.name.as_ref().is_some_and(internal);
+                    let text = |value: &RawValue| match value.get() {
+                        "[]" if own => "[]".into(),
+                        _ => text(value).into_owned(),
+                    };
                     if raw.internal != Some(true) && raw.metadata.is_none_or(|m| m.0 != "sql") {
                         list.user.push(AccumulableInfo {
                             id: raw.id,
                             name: raw.name.map(|name| name.0.into_owned()),
-                            update: raw.update.map(|update| text(update).into_owned()),
-                            value: raw.value.map(|value| text(value).into_owned()),
+                            update: raw.update.map(text),
+                            value: raw.value.map(text),
                         });
                     }
                 }
@@ -82,5 +88,25 @@ fn text(value: &RawValue) -> Cow<'_, str> {
         }
         Some(b'[' | b'{') => Cow::Borrowed(""),
         _ => Cow::Borrowed(value.get()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_list_shows_only_in_sparks_own_metrics() {
+        let list = r#"[{"ID":1,"Name":"internal.metrics.ids","Update":[],"Value":[]},
+            {"ID":2,"Name":"mine","Update":[],"Value":"[]"},{"ID":3,"Update":[]}]"#;
+        let list: Accumulables = serde_json::from_str(list).unwrap();
+        let found: Vec<_> = list
+            .user
+            .iter()
+            .map(|one| (one.id, one.update.as_deref(), one.value.as_deref()))
+            .collect();
+        let expected =
+            [(1, Some("[]"), Some("[]")), (2, Some(""), Some("[]")), (3, Some(""), None)];
+        assert_eq!(found, expected);
     }
 }

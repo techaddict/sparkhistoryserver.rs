@@ -7,7 +7,7 @@ use shs_api::library::{keep_apart, keep_out};
 use shs_api::settings::Settings as ApiSettings;
 use shs_api::{caught, report};
 use shs_format::columns::{METRICS, TASK_ID, metric};
-use shs_format::container::{BlockKind, FILE_NAME, Reader, is_kept};
+use shs_format::container::{BlockKind, FILE_NAME, HIDDEN, Reader, is_kept};
 use shs_format::place::{Place, is_not_found};
 use shs_format::proto::{App, Stages};
 use shs_format::tasks::TaskBlock;
@@ -119,9 +119,12 @@ fn run_bench(dir: &Place) -> Result<()> {
     let app: App = reader.message(BlockKind::App, 0, 0)?.context("no application block")?;
     let stages: Stages = reader.message(BlockKind::Stages, 0, 0)?.context("no stages block")?;
     let open = start.elapsed().as_secs_f64() * 1e3;
-    println!("open {}: {open:.1} ms ({} stages)", app.id, stages.stages.len());
+    // Those that Spark dropped, which no page reads.
+    let hidden: Option<Stages> = reader.message(BlockKind::Stages, HIDDEN, 0)?;
+    let stages = [stages.stages, hidden.unwrap_or_default().stages].concat();
+    println!("open {}: {open:.1} ms ({} stages)", app.id, stages.len());
 
-    let stage = stages.stages.iter().max_by_key(|s| s.num_complete_tasks).context("no stages")?;
+    let stage = stages.iter().max_by_key(|s| s.num_complete_tasks).context("no stages")?;
     let start = Instant::now();
     let (id, attempt) = (stage.stage_id as u64, stage.attempt_id as u64);
     let block = TaskBlock::read(|kind, a, b| reader.read(kind, a, b), id, attempt)?;

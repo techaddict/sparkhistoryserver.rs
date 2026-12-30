@@ -1,6 +1,6 @@
 //! Small event logs for the tests, and the history files they turn into.
 #![allow(dead_code)] // each test file uses a part of this
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, HIDDEN, Reader};
 use shs_format::tasks::{Column, TaskBlock};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
@@ -32,6 +32,14 @@ impl History {
 
     pub fn message<T: shs_format::sizes::Known>(&self, kind: BlockKind) -> T {
         self.reader.message(kind, 0, 0).unwrap().unwrap()
+    }
+
+    /// With the rows that Spark dropped, which come first.
+    pub fn all<T: shs_format::sizes::Known>(&self, kind: BlockKind) -> T {
+        let hidden: Option<T> = self.reader.message(kind, HIDDEN, 0).unwrap();
+        let mut all = hidden.unwrap_or_default();
+        all.merge(&self.message::<T>(kind).encode_to_vec()[..]).unwrap();
+        all
     }
 
     pub fn tasks(&self, stage: u64, attempt: u64) -> TaskBlock {

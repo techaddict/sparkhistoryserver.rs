@@ -104,6 +104,11 @@ pub enum BlockKind {
     TaskPart = 18,
 }
 
+/// The first key of a second block of jobs, stages or queries, with those that Spark dropped. A long
+/// application has hundreds of thousands of them, and no page shows them. Files of earlier versions have
+/// them among the others.
+pub const HIDDEN: u64 = 1;
+
 /// The second key of a part of the stage's tasks.
 pub fn task_part(attempt: u64, part: u32) -> u64 {
     attempt << 32 | u64::from(part)
@@ -287,9 +292,9 @@ impl Writer {
         self.write(kind, keys, &[bytes])
     }
 
-    /// Adds the only block of its kind, in pieces.
-    pub fn add_pieces(&mut self, kind: BlockKind, pieces: &[&[u8]]) -> Result<()> {
-        self.write(kind, &[(0, 0)], pieces)
+    /// Adds a block in pieces.
+    pub fn add_pieces(&mut self, kind: BlockKind, key_a: u64, pieces: &[&[u8]]) -> Result<()> {
+        self.write(kind, &[(key_a, 0)], pieces)
     }
 
     fn write(&mut self, kind: BlockKind, keys: &[(u64, u64)], pieces: &[&[u8]]) -> Result<()> {

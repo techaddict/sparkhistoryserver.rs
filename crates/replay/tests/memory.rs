@@ -86,14 +86,13 @@ fn leaves_out_only_what_spark_drops() {
     let (less, problems) = run(&limits, 15 << 20);
     assert!(problems.len() == 1 && problems[0].contains("left out from now on"), "{problems:?}");
 
-    let (a, b): (Jobs, Jobs) = (all.message(BlockKind::Jobs), less.message(BlockKind::Jobs));
+    let (a, b): (Jobs, Jobs) = (all.all(BlockKind::Jobs), less.all(BlockKind::Jobs));
     assert_eq!(a.jobs.len(), JOBS as usize);
     assert!(b.jobs.len() < a.jobs.len() * 3 / 4, "{}", b.jobs.len());
     let kept = |all: Jobs| all.jobs.into_iter().filter(|job| !job.dropped).collect::<Vec<_>>();
     assert_eq!(kept(a), kept(b));
 
-    let (a, b): (Stages, Stages) =
-        (all.message(BlockKind::Stages), less.message(BlockKind::Stages));
+    let (a, b): (Stages, Stages) = (all.all(BlockKind::Stages), less.all(BlockKind::Stages));
     let gone = |stage: &StageData| !b.stages.iter().any(|other| other.stage_id == stage.stage_id);
     let gone: Vec<i32> = a.stages.iter().filter(|s| gone(s)).map(|s| s.stage_id).collect();
     assert!(gone.len() > JOBS as usize / 4 && b.dropped_graphs.iter().all(|id| !gone.contains(id)));
@@ -126,7 +125,7 @@ fn leaves_out_only_what_spark_drops() {
     }
 
     let read = |history: &History| {
-        let all: SqlExecutions = history.message(BlockKind::SqlExecutions);
+        let all: SqlExecutions = history.all(BlockKind::SqlExecutions);
         let (dropped, kept): (Vec<_>, Vec<_>) = all.executions.into_iter().partition(|e| e.dropped);
         let ids: Vec<i64> = kept.iter().map(|query| query.id).collect();
         let mut details = vec![None; ids.len()];
@@ -154,7 +153,7 @@ fn ends_the_file_early_when_that_is_not_enough() {
     let _alone = ALONE.lock();
     let (history, problems) = run(&Limits::default(), 6 << 20);
     assert!(problems.last().unwrap().contains("so it ends here"), "{problems:?}");
-    let jobs: Jobs = history.message(BlockKind::Jobs);
+    let jobs: Jobs = history.all(BlockKind::Jobs);
     assert!(!jobs.jobs.is_empty() && jobs.jobs.len() < JOBS as usize);
     let app: App = history.message(BlockKind::App);
     assert_eq!((app.completed, app.end_not_replayed, app.end_time), (true, true, 40));

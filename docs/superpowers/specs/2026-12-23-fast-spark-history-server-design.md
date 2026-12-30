@@ -78,6 +78,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 - A converted job has one file, `app.shs`, with the index at its end.
 - Before a server deletes an event log, it copies `app.shs` to `kept-<time>-<size>-<random>.shs` in the same folder, and checks the copy. The name has when the log last changed, in milliseconds, and its size in bytes, both with 16 digits, and a random number. Once the log is gone, `app.shs` is removed too. When both are there, the kept file counts, and of several the one whose name comes last, which is of the latest state. No server ever replaces a kept file or uses its name again. So one that still writes `app.shs`, however slow it is, can’t put an older state in place of the only record of a job.
 - While a job with the plugin runs, its blocks are in `app.shs.tmp`, and a separate `index.shs` has the newest state and says where the blocks are. The server reads this layout too. At the end of the job both become one `app.shs`. On S3 and HDFS, `app.shs.tmp` is in several `part-<start>.shs` files.
+- The jobs, stages and queries that Spark’s UI would drop are in a second block of their kind, with the key 1. No page reads it. The check before a log is deleted does. Older files have all rows in one block, and still work.
 - Files on a disk and on HDFS have the mode 0660, as Spark’s event logs.
 - `index.shs` is replaced as a whole with each save, so it always fits the blocks written before it. After a crash, the last save counts.
 
@@ -88,7 +89,7 @@ Each job attempt is one folder of blocks plus an index that says where every blo
 - All other records use a Protobuf schema of our own, because Rust and Scala can both generate code from it. It doesn’t use Spark’s internal records, so Spark can change those freely.
 - Rows with equal sort values are ordered by task ID, as Spark’s stores do.
 
-**Limits:** Spark’s UI drops older data past set limits: 1,000 jobs, 1,000 stages, 100,000 tasks per stage by default. We keep every row and mark the ones Spark would drop. Only the plugin’s program forgets the oldest of those, when its memory runs out. Pages leave out the marked rows, so they match Spark. The limits used are saved in the file, and changing them affects only jobs converted afterwards.
+**Limits:** Spark’s UI drops older data past set limits: 1,000 jobs, 1,000 stages, 100,000 tasks per stage by default. We keep every row and mark the ones Spark would drop. Only the plugin’s program forgets the oldest of those, when its memory runs out. Pages leave out the marked rows, so they match Spark. The marked jobs, stages and queries have blocks of their own, so that a job with 150,000 of them opens as fast as one with 1,000. The limits used are saved in the file, and changing them affects only jobs converted afterwards.
 
 **Versions:** the file starts with a format version. New fields can be added without breaking older servers. A new kind of block needs a higher version, but only in the files that have it. If a server can’t read a file’s version, it converts the event log again when there is one, and otherwise shows a clear error.
 

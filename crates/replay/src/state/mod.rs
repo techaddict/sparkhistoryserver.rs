@@ -112,7 +112,7 @@ impl State {
         Self::with(limits, true)
     }
 
-    /// With `running`, what ended takes as little memory as possible.
+    /// With `running`, the tasks that ended take as little memory as possible.
     fn with(limits: Limits, running: bool) -> Self {
         Self {
             app: None,
@@ -126,18 +126,18 @@ impl State {
             profiles: BTreeMap::new(),
             cpus_per_task: 1.0,
             jobs: BTreeMap::new(),
-            ended_jobs: Ended::new(running),
+            ended_jobs: Ended::new(true),
             running_jobs: BTreeSet::new(),
             stages: BTreeMap::new(),
             stage_order: ConcurrentKeys::default(),
-            ended_stages: Ended::new(running),
+            ended_stages: Ended::new(true),
             executors: BTreeMap::new(),
             dead_executors: BTreeMap::new(),
             removed_executors: BTreeMap::new(),
             processes: BTreeMap::new(),
             rdds: BTreeMap::new(),
             tasks: Tasks::new(running),
-            sql: Sql::new(limits.sql_executions, running),
+            sql: Sql::new(limits.sql_executions),
             streaming: Streaming::new(limits.streaming_queries),
             connect: ServerState::new(
                 Server::Connect,

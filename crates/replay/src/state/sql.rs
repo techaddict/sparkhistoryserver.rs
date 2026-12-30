@@ -274,12 +274,12 @@ impl StageMetrics {
 }
 
 impl Sql {
-    pub fn new(limit: i32, compress: bool) -> Self {
+    pub fn new(limit: i32) -> Self {
         Self {
             live: BTreeMap::new(),
             jobs: HashMap::new(),
             stages: HashMap::new(),
-            ended: Ended::new(compress),
+            ended: Ended::new(true),
             details: Shared::new(BlockKind::SqlDetail),
             kept: Kept::default(),
             limit,

@@ -4,7 +4,7 @@ use crate::limits::{LINE_SETTING, MAX_LINE};
 use crate::log::{self, EventLog};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use shs_format::container::{BlockKind, Reader, Writer, unpack};
+use shs_format::container::{BlockKind, HIDDEN, Reader, Writer, unpack};
 use shs_format::proto::{App, Jobs, Stages};
 use shs_format::tasks::TaskBlock;
 use std::collections::HashSet;
@@ -144,12 +144,14 @@ pub struct Has {
 }
 
 impl Has {
-    fn new(jobs: &Jobs, stages: &Stages, tasks: u64) -> Self {
-        Self {
-            jobs: jobs.jobs.iter().map(|job| job.job_id).collect(),
-            stages: stages.stages.iter().map(|stage| (stage.stage_id, stage.attempt_id)).collect(),
-            tasks,
-        }
+    fn new(tasks: u64) -> Self {
+        Self { jobs: HashSet::new(), stages: HashSet::new(), tasks }
+    }
+
+    fn add(&mut self, jobs: Option<Jobs>, stages: Option<Stages>) {
+        self.jobs.extend(jobs.unwrap_or_default().jobs.iter().map(|job| job.job_id));
+        let stages = stages.unwrap_or_default().stages.into_iter();
+        self.stages.extend(stages.map(|stage| (stage.stage_id, stage.attempt_id)));
     }
 
     pub fn of(file: &Reader) -> Result<Self> {
@@ -159,16 +161,26 @@ impl Has {
             let block = TaskBlock::read(|kind, a, b| file.read(kind, a, b), stage, attempt)?;
             tasks += block.map_or(0, |block| block.rows() as u64);
         }
-        let jobs = file.message(BlockKind::Jobs, 0, 0)?.unwrap_or_default();
-        let stages = file.message(BlockKind::Stages, 0, 0)?.unwrap_or_default();
-        Ok(Self::new(&jobs, &stages, tasks))
+        let mut has = Self::new(tasks);
+        for key in [0, HIDDEN] {
+            has.add(
+                file.message(BlockKind::Jobs, key, 0)?,
+                file.message(BlockKind::Stages, key, 0)?,
+            );
+        }
+        Ok(has)
     }
 
     /// Of a file that is all but complete.
     pub(crate) fn written(file: &mut Writer, tasks: u64) -> Result<Self> {
-        let jobs = file.read(BlockKind::Jobs, 0, 0)?.map(|all| unpack(&all)).transpose()?;
-        let stages = file.read(BlockKind::Stages, 0, 0)?.map(|all| unpack(&all)).transpose()?;
-        Ok(Self::new(&jobs.unwrap_or_default(), &stages.unwrap_or_default(), tasks))
+        let mut has = Self::new(tasks);
+        for key in [0, HIDDEN] {
+            let jobs = file.read(BlockKind::Jobs, key, 0)?.map(|all| unpack(&all)).transpose()?;
+            let stages =
+                file.read(BlockKind::Stages, key, 0)?.map(|all| unpack(&all)).transpose()?;
+            has.add(jobs, stages);
+        }
+        Ok(has)
     }
 
     pub fn lacks_some_of(&self, other: &Self) -> bool {

@@ -3,6 +3,7 @@ use common::*;
 use shs_format::columns::{DROPPED, TASK_ID};
 use shs_format::container::BlockKind;
 use shs_format::proto::{App, Executors, Jobs, StageDetail, Stages};
+use shs_replay::count::in_file;
 use shs_replay::limits::Limits;
 
 #[test]
@@ -39,7 +40,7 @@ fn a_longer_line_is_left_out() {
     let lines = [app_start(), job_start(0, &[]), long.clone(), format!("{long}\r"), app_end()];
     for (max_line, jobs) in [(long.len(), 2), (long.len() - 1, 1)] {
         let history = limited(&lines, Limits { max_line, ..Limits::default() });
-        assert_eq!(history.message::<Jobs>(BlockKind::Jobs).jobs.len(), jobs);
+        assert_eq!(history.all::<Jobs>(BlockKind::Jobs).jobs.len(), jobs);
         let app: App = history.message(BlockKind::App);
         let limit = app.limits["spark.history.fs.eventLog.maxLineLength"];
         assert_eq!((limit as usize, app.end_time), (max_line, 40));
@@ -65,8 +66,8 @@ fn a_negative_limit_keeps_nothing_that_ended() {
             .to_owned(),
     );
     let history = limited(&lines, limits);
-    let jobs: Jobs = history.message(BlockKind::Jobs);
-    let stages: Stages = history.message(BlockKind::Stages);
+    let jobs: Jobs = history.all(BlockKind::Jobs);
+    let stages: Stages = history.all(BlockKind::Stages);
     let executors: Executors = history.message(BlockKind::Executors);
     assert!(jobs.jobs[0].dropped && stages.stages[0].dropped && executors.executors[0].dropped);
 }
@@ -81,23 +82,33 @@ fn drops_the_oldest_jobs_and_stages_and_all_their_tasks() {
         lines.extend([task_end(id, id), stage_end(id), job_end(id)]);
     }
     let history = limited(&lines, Limits { jobs: 3, stages: 3, ..Limits::default() });
-    let jobs: Jobs = history.message(BlockKind::Jobs);
+    let jobs: Jobs = history.all(BlockKind::Jobs);
     let dropped: Vec<_> = jobs.jobs.iter().map(|job| job.dropped).collect();
     assert_eq!(dropped, [true, true, false, false, false]);
-    let stages: Stages = history.message(BlockKind::Stages);
+    let stages: Stages = history.all(BlockKind::Stages);
     let kept = stages.stages.iter().filter(|stage| !stage.dropped).map(|stage| stage.stage_id);
     assert_eq!(kept.collect::<Vec<_>>(), [2, 3, 4]);
     let tasks: Vec<_> = stages.dropped_tasks.iter().map(|stage| stage.stage_id).collect();
     assert_eq!(tasks, [0, 1]);
     let app: App = history.message(BlockKind::App);
     assert_eq!(app.limits["spark.ui.retainedJobs"], 3);
+
+    // What a page reads has only those that it shows.
+    let (jobs, stages): (Jobs, Stages) =
+        (history.message(BlockKind::Jobs), history.message(BlockKind::Stages));
+    assert_eq!(jobs.jobs.iter().map(|job| job.job_id).collect::<Vec<_>>(), [2, 3, 4]);
+    let shown: Vec<_> = stages.stages.iter().map(|stage| stage.stage_id).collect();
+    assert_eq!((shown, stages.dropped_tasks.len()), (vec![2, 3, 4], 2));
+    // The check before a log is deleted counts all of them.
+    let counts = in_file(&history.reader).unwrap();
+    assert_eq!((counts.jobs, counts.stages, counts.tasks), (5, 6, 5));
 }
 
 #[test]
 fn a_later_attempt_does_not_bring_the_graph_back() {
     let dropped = |lines: &[String]| {
         let history = limited(lines, Limits { stages: 2, ..Limits::default() });
-        let stages: Stages = history.message(BlockKind::Stages);
+        let stages: Stages = history.all(BlockKind::Stages);
         let kept = stages.stages.iter().any(|stage| stage.stage_id == 0 && !stage.dropped);
         (kept, stages.dropped_graphs)
     };
@@ -194,7 +205,7 @@ fn skipped_stages_are_saved_in_the_order_of_sparks_map() {
     let ids: Vec<u32> = (50..72).collect();
     let lines = [app_start(), job_start(0, &ids), job_end(0)];
     let history = limited(&lines, Limits { stages: 20, ..Limits::default() });
-    let stages: Stages = history.message(BlockKind::Stages);
+    let stages: Stages = history.all(BlockKind::Stages);
     let dropped = stages.stages.iter().filter(|stage| stage.dropped).map(|stage| stage.stage_id);
     assert_eq!(dropped.collect::<Vec<_>>(), [50, 52]);
 }

@@ -1,7 +1,7 @@
 //! SQL queries. The expected values are those of Spark's `SQLAppStatusListener` for the same logs.
 mod common;
 use common::*;
-use shs_format::container::{BlockKind, Reader};
+use shs_format::container::{BlockKind, HIDDEN, Reader};
 use shs_format::proto::{SqlDetail, SqlExecutions};
 use shs_replay::convert::convert;
 use shs_replay::limits::Limits;
@@ -94,7 +94,11 @@ fn queries(lines: &[String], limit: i32) -> Vec<Query> {
     let stats = convert(&EventLog::find(&log).unwrap(), &out, &limits).unwrap();
     assert_eq!(stats.stopped, None);
     let reader = Reader::open(&out).unwrap();
-    let all: SqlExecutions = reader.message(BlockKind::SqlExecutions, 0, 0).unwrap().unwrap();
+    let rows = |key| -> SqlExecutions {
+        reader.message(BlockKind::SqlExecutions, key, 0).unwrap().unwrap_or_default()
+    };
+    let mut all = [rows(0).executions, rows(HIDDEN).executions].concat();
+    all.sort_by_key(|query| query.id);
     let query = |e: shs_format::proto::SqlExecution| {
         let mut found = None;
         reader
@@ -110,7 +114,7 @@ fn queries(lines: &[String], limit: i32) -> Vec<Query> {
             detail: found.unwrap(),
         }
     };
-    all.executions.into_iter().map(query).collect()
+    all.into_iter().map(query).collect()
 }
 
 #[test]
